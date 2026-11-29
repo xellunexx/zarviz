@@ -5,7 +5,8 @@
 ### Added (after 401977c)
 - **A launcher for Windows: `Start Jarvis.cmd` (double-click), which runs `start-jarvis.ps1`.** It starts this
   checkout's debug build (`showcase/tauri/src-tauri/target/debug/jarvis.exe`), building it first with Git Bash
-  (`./build.sh dev`) when it isn't built yet.
+  (`./build.sh dev`) when it isn't built yet. On a fresh checkout it installs the sidecar's packages first
+  (`npm ci`), because the build needs esbuild from them.
   - `-Restart` stops this checkout's Jarvis first. `-Build` rebuilds first. `-Shortcut` also puts a "Jarvis"
     shortcut on the desktop; `-ShortcutDir` puts it elsewhere.
   - Already running: it says so and changes nothing.

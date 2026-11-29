@@ -47,6 +47,17 @@ function Find-GitBash {
 function Invoke-Build {
     $bash = Find-GitBash
     if (-not $bash) { throw "Git Bash wasn't found, and the build needs it. Install Git for Windows (https://git-scm.com), then run this again." }
+    # A fresh checkout has no sidecar packages yet, and the build needs them (esbuild bundles the sidecar).
+    $sidecar = Join-Path $tauri 'sidecar'
+    if (-not (Test-Path (Join-Path $sidecar 'node_modules'))) {
+        if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw "Node.js (npm) wasn't found, and the first build needs it. Install Node.js 22 or newer, then run this again." }
+        Write-Step "Installing the sidecar's packages (npm ci), once..."
+        Push-Location $sidecar
+        try {
+            & npm ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed (exit code $LASTEXITCODE). The lines above say why." }
+        } finally { Pop-Location }
+    }
     Write-Step "Building (./build.sh dev); the first build takes a few minutes..."
     Push-Location $tauri
     try {
