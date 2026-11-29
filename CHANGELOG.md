@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed (after e4c8eb1)
+- **Jarvis gave up in the middle of screen-heavy requests on Claude Opus 5.5.** It happened 4 times on 29 Nov. After a
+  few screenshots, Anthropic refused the next step: "Invalid `signature` in `thinking` block. The block is bound to a
+  different conversation… Content before this block differs from when it was created."
+  - Cause: on models with preserved thinking, each thinking block is signed against everything sent before it.
+    `fitContext` kept only the newest three screenshots, so every new one in the same request turned an older image
+    into a text note underneath a block already signed. gg-agent's one repair (strip all thinking, retry) hid the
+    first break, and the next one ended the turn.
+  - Matched against the saved conversation: each refused block (`messages.69`, `.84`, `.91`) was the first one signed
+    while an older screenshot still had its image, refused on the call where three newer screenshots pushed that one
+    out.
+  - Nothing changes while a request runs now. The three-screenshot cap is decided when a request starts (the newest
+    three up to and including it), and that request's own screenshots all stay until the next one. gg-ai already
+    leaves out thinking from earlier requests, so changes made at that point are safe.
+  - When something before the running request's thinking must change, that thinking is left out instead, while text
+    and tool calls stay. That covers the chat going over its budget (older exchanges cut) and a background agent's
+    trim (`trimRun`, which shrinks old results on every call once a run outgrows its budget).
+  - Tests: `thinkingbind.test.mjs` replays a request loop and checks every signed block against the prefix it was
+    made with. On the old code, blocks went out changed from the third screenshot on, and the old `trimRun` failed
+    the same check. Two `store.test.mjs` checks now expect the running request's own screenshots to stay.
+
 ### Fixed (after cebb381)
 - **A scheduled job that needs the screen got an agent that can't see it.** On 29 Nov a job to watch a Figma tab every
   5 minutes and type corrections into it was made as an organizer, because `schedule_job` offered only maker,

@@ -14,6 +14,7 @@ import { DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
+import { withoutThinking } from './store.mjs';
 import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
 
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
@@ -63,7 +64,9 @@ export function trimRun(msgs, budgetChars) {
   if (msgs.reduce((n, m) => n + msgSize(m), 0) <= budgetChars) return msgs;
   const keep = msgs.length - 12;
   const short = (c) => { const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : ''); return t.length > 300 ? `${t.slice(0, 300)}\n…(trimmed to save space; read it again if you need it)` : t; };
-  return msgs.map((m, i) => (m.role === 'tool' && i > 1 && i < keep ? { ...m, content: m.content.map((r) => ({ ...r, content: short(r.content) })) } : m));
+  // A run is one request, and each shrunk result changes what came before the thinking signed after it (refused by the
+  // API: preserved thinking), so a trimmed run goes on without its earlier thinking; text and tool calls stay.
+  return msgs.map((m, i) => (m.role === 'tool' && i > 1 && i < keep ? { ...m, content: m.content.map((r) => ({ ...r, content: short(r.content) })) } : withoutThinking(m)));
 }
 
 async function run({ agent: a, model: md, content }) {

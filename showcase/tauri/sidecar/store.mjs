@@ -133,12 +133,19 @@ const READ_TOOLS = new Set(['read_window']);
 const OLD_READ = "[The full list of this window's controls was shown for an earlier request and has been trimmed since to save space; your answer then was based on all of it. The screen has likely changed: read it again if you need it now.]";
 const textOfResult = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : '');
 
+const isThinking = (p) => p?.type === 'thinking' || (p?.type === 'raw' && (p.data?.type === 'thinking' || p.data?.type === 'redacted_thinking'));
+/** An assistant message without its thinking (its text and tool calls stay); any other message as it is. */
+export const withoutThinking = (m) => (m.role === 'assistant' && Array.isArray(m.content) && m.content.some(isThinking) ? { ...m, content: m.content.filter((p) => !isThinking(p)) } : m);
+
 const KEEP_SHOTS = 3;
 /**
- * Before each model call. Window reads from before the newest request collapse to a line, and only the
- * newest three image-bearing messages keep their images (older ones collapse to a line), so an older
- * message changes at most once and the prompt cache keeps hitting. If the history is over budget, the
- * oldest exchanges are dropped (cutting at a user message so tool calls stay paired).
+ * Before each model call. Nothing is changed while a request runs: a thinking block is signed against everything
+ * sent before it (preserved thinking), and the API refuses the next call if any of that changed. So window reads
+ * from before the newest request collapse to a line, and of the images up to and including that request only the
+ * newest three keep theirs (older ones collapse to a line), decided when it starts; the request's own screenshots
+ * all stay until the next one. An older message changes at most once and the prompt cache keeps hitting. If the
+ * history is over budget, the oldest exchanges are dropped (cutting at a user message so tool calls stay paired),
+ * and then thinking is left out, since what came before it has changed.
  */
 export function fitContext(messages, { budgetTokens, force = false }) {
   // Images come from screenshot tool results and from area snaps in the user's own message.
@@ -148,7 +155,8 @@ export function fitContext(messages, { budgetTokens, force = false }) {
   const isRequest = (m) => m.role === 'user' && (typeof m.content === 'string' || m.content.some((p) => p?.type === 'text'));
   let current = -1;
   messages.forEach((m, i) => { if (isRequest(m)) current = i; });
-  const keepImg = new Set(messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0).slice(-KEEP_SHOTS));
+  const imgAt = messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0);
+  const keepImg = new Set([...imgAt.filter((i) => i <= current).slice(-KEEP_SHOTS), ...imgAt.filter((i) => i > current)]);
   const names = new Map();
   for (const m of messages) if (m.role === 'assistant' && Array.isArray(m.content)) for (const p of m.content) if (p?.type === 'tool_call') names.set(p.id, p.name);
   let out = messages.map((m, i) => {
@@ -164,7 +172,7 @@ export function fitContext(messages, { budgetTokens, force = false }) {
   let total = out.reduce((n, m) => n + approxChars(m), 0);
   if (total <= budget) return out;
   const sys = out.filter((m) => m.role === 'system');
-  let rest = out.filter((m) => m.role !== 'system');
+  let rest = out.filter((m) => m.role !== 'system').map(withoutThinking);
   while (total > budget && rest.length > 2) {
     let cut = rest.findIndex((m, i) => i > 0 && m.role === 'user');
     if (cut < 0) break;

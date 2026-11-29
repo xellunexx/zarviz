@@ -59,7 +59,8 @@ fs.writeFileSync(bad, '{"version":1,"messa');
 assert.equal((await S.loadLatestSession()).id, s.id, 'falls back past a corrupt file');
 assert.ok(fs.readdirSync(path.join(dir, 'sessions')).some((n) => n.startsWith('29991231-235959-zzzzzz.json.corrupt-')), 'corrupt file kept aside');
 
-// context trimming keeps the newest three screenshots only, and fits budget at a user boundary
+// context trimming keeps the newest three screenshots from before the running request (and that request's own), and
+// fits budget at a user boundary
 const many = [{ role: 'system', content: 'sys' }];
 for (let i = 0; i < 40; i++) {
   many.push({ role: 'user', content: `q${i} ` + 'x'.repeat(4000) });
@@ -69,7 +70,7 @@ for (let i = 0; i < 40; i++) {
 }
 const fit = S.fitContext(many, { budgetTokens: 20000 });
 const imgs = JSON.stringify(fit).split('"type":"image"').length - 1;
-assert.equal(imgs, 3, 'only the newest three screenshots stay');
+assert.equal(imgs, 4, "the newest three screenshots from before this request stay, and this request's own");
 assert.equal(fit[0].role, 'system');
 assert.equal(fit[1].role, 'user', 'cut lands on a user message');
 assert.ok(fit.length < many.length, 'trimmed');
@@ -186,7 +187,9 @@ console.log('store tests: all passed');
   const msgs = [...turn1, { role: 'user', content: 'q2' }, ...shot('s2'), ...shot('s3'), ...shot('s4')];
   const f = S5.fitContext(msgs, { budgetTokens: 1e6 });
   const datas = (JSON.stringify(f).match(/"data":"(\w+)"/g) ?? []).map((d) => d.slice(8, -1));
-  assert.deepEqual(datas, ['s2', 's3', 's4'], 'the newest three images are kept; older ones collapse to a line');
+  // The cap is decided when the request starts: of the images up to it, the newest three (s1 here); the request's
+  // own screenshots all stay while it runs, since changing them would break its signed thinking (thinkingbind.test.mjs).
+  assert.deepEqual(datas, ['s1', 's2', 's3', 's4'], "the request's own images all stay; older ones are capped at three");
   // Regression: a screenshot from the previous request used to be dropped as soon as a new request came in.
   const prev = S5.fitContext([{ role: 'system', content: 'sys' }, { role: 'user', content: 'q1' }, ...shot('p1'), { role: 'assistant', content: 'a1' }, { role: 'user', content: 'and the left one?' }], { budgetTokens: 1e6 });
   assert.match(JSON.stringify(prev), /"data":"p1"/, "the last request's screenshot is still there for a follow-up");
