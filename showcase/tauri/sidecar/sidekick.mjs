@@ -1106,7 +1106,7 @@ function makeAgent(cc) {
   };
   // Devin: the local Devin CLI with our tools over MCP (devin.mjs); its session lasts across rebuilds of this agent.
   if (agentRoute === 'devin') {
-    const model = `${DEVIN_PREFIX}${devinVariant(devinModels(devinState), config.model, devinLevelFor(routed?.slot ?? 'default', config.model))}`;
+    const model = devinChatModel(routed?.slot ?? 'default');
     agent = new DevinChatAgent({ ...common, model, cwd: WORKDIR, devin: resolveDevin(), sessionKey: session?.id ?? null });
     return;
   }
@@ -1288,10 +1288,13 @@ function applyPendingFold() {
 }
 
 // ---------- the memory pass ----------
+// The Devin id the chat runs: its family at the effort picked for it. Side calls run the same one, so they never ask
+// Devin for a bare family it can't run, nor for a model off its free quota when the chat's is on it.
+const devinChatModel = (slot = 'default') => `${DEVIN_PREFIX}${devinVariant(devinModels(devinState), config.model, devinLevelFor(slot, config.model))}`;
 // Facts come only from here: what the fold call returns, and a pass over a conversation as it ends.
 // On Devin, a side call is a one-off Devin turn (brain.mjs): devin is the CLI to run.
 async function sideRoute() {
-  return { provider: config.provider, model: config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING,
+  return { provider: config.provider, model: config.provider === DEVIN_PROVIDER ? devinChatModel() : config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING,
     ...(config.provider === DEVIN_PROVIDER ? { devin: resolveDevin() } : {}) };
 }
 async function learnFacts(facts) {

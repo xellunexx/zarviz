@@ -111,3 +111,15 @@ console.log('brain tests: passed');
   assert.deepEqual(memoryChunks([]), [], 'nothing unread, nothing to send');
   console.log('memory pass reading tests: passed');
 }
+
+// Devin side calls run on the chat's own Devin model (#side-devin). Regression: with effort levels the chat's model is
+// a family ("devin/swe-2-1") that Devin can't run by itself; side calls passed it as it was, and gg-core's cheaper
+// "summary" pick was another bare family, so every fold, memory pass and recipe failed ("can't use the model swe-2-1").
+{
+  assert.equal(summaryModelFor('devin', 'devin/swe-2-1-max'), 'devin/swe-2-1-max', 'no summary pick on Devin: its cost tiers are its quota, and the chat model is the one known to run');
+  const src = (await import('node:fs')).readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(src, /const devinChatModel = \(slot = 'default'\) => `\$\{DEVIN_PREFIX\}\$\{devinVariant\(devinModels\(devinState\), config\.model, devinLevelFor\(slot, config\.model\)\)\}`;/, 'one helper says which Devin model the chat runs');
+  assert.match(src, /model: config\.provider === DEVIN_PROVIDER \? devinChatModel\(\) : config\.model,/, 'side calls use it');
+  assert.match(src, /const model = devinChatModel\(routed\?\.slot \?\? 'default'\);/, 'and so does the chat, so the two never drift apart');
+  console.log('devin side call model tests: passed');
+}

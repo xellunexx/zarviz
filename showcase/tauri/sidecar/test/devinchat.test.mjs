@@ -188,8 +188,9 @@ assert.match(brainSrc, /provider === DEVIN_PROVIDER \? new DevinAgent\(/);
 assert.match(side, /agentRoute = config\.provider === DEVIN_PROVIDER \? 'devin'/);
 assert.match(side, /new DevinChatAgent\(\{ \.\.\.common, model, cwd: WORKDIR, devin: resolveDevin\(\), sessionKey: session\?\.id \?\? null \}\)/);
 // It runs the model's variant for the chat slot's Effort level (automatic: the model's own, max when Devin marks it Free;
-// Off: the lowest), and so does a subagent, for its slot.
-assert.match(side, /devinVariant\(devinModels\(devinState\), config\.model, devinLevelFor\(routed\?\.slot \?\? 'default', config\.model\)\)/);
+// Off: the lowest), and so does a subagent, for its slot. Side calls run the chat's own (devinChatModel).
+assert.match(side, /devinVariant\(devinModels\(devinState\), config\.model, devinLevelFor\(slot, config\.model\)\)/);
+assert.match(side, /const model = devinChatModel\(routed\?\.slot \?\? 'default'\);/);
 assert.match(side, /devinVariant\(devinModels\(devinState\), want\.model, devinLevelFor\(want\.slot \?\? 'agents', want\.model\)\)/);
 assert.match(side, /return setting === 'off' \? null : resolveEffort\(setting, levels, devinAuto\(devinModels\(devinState\), model\)\);/);
 assert.match(side, /if \(provider === DEVIN_PROVIDER\) return devinLevels\(devinModels\(devinState\), model\);/, 'its levels come from the list Devin gives');

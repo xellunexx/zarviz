@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed (after 8121033)
+- **Every Devin side call failed: folds, the memory pass, skill learning, and the memory-server recipes.**
+  - With effort levels, the chat's model is a family (`devin/swe-2-1`) that Devin can't run by itself. The chat and
+    subagents turn it into the model at the picked effort (`swe-2-1-max`); side calls passed the family as it was.
+    gg-core's cheaper "summary" pick on Devin was another bare family too.
+  - Seen after deploying `8121033`: the first memory pass and all three recipes logged "Devin can't use the model
+    swe-2-1". Reproduced with a real side call (failed in 1.7 s); the resolved model answered in 22.9 s.
+  - One helper (`devinChatModel`) now gives the chat's Devin model, and side calls use it. On Devin there's no
+    summary pick: its cost tiers say what's on its quota, and the chat's own model is the one known to run (and
+    free when the chat's is).
+
 ### Fixed (after 87ab023)
 - **Jarvis said "I'll remember" and kept almost nothing (6 facts after a whole day of asking).**
   - Facts were saved only by a background pass when a conversation ended, or when a long one was folded. Nothing in

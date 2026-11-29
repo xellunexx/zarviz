@@ -15,6 +15,9 @@ const TIER = { low: 0, medium: 1, high: 2 };
 
 /** gg-core's summary model, unless the current one is already cheaper (Haiku is cheaper than Sonnet). */
 export function summaryModelFor(provider, model) {
+  // Devin: its cost tiers say what's on its quota, not a price, and its other ids are families it can't run as they
+  // are, so side calls stay on the chat's own Devin model (the one known to run).
+  if (provider === DEVIN_PROVIDER) return model;
   const s = getSummaryModel(provider, model), cur = getModel(model);
   if (!s) return model;
   return cur && TIER[cur.costTier] !== undefined && TIER[s.costTier] !== undefined && TIER[cur.costTier] < TIER[s.costTier] ? model : s.id;
