@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkProjectFolder, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -660,4 +660,41 @@ console.log('safety loophole tests: passed');
   assert.match(side, /workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,/, 'the chat');
   assert.match(side, /checkWrite: \(p, h, o = \{\}\) => checkWrite\(p, h, \{ \.\.\.o, readOnly: lockedDirs\(\) \}\)/, 'background agents');
   console.log('safety (own folders) tests: passed');
+}
+
+// Folders a coding tool (Claude Code, Antigravity) may work in: anywhere a project can be, also outside the home folder
+// (projects in C:\lab), but never Jarvis's own folders or the second brain's evidence, a system folder, a secrets
+// folder, a drive root or the home folder itself.
+{
+  const T = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-proj-')));
+  try {
+    const H = nodePath.join(T, 'home'), LAB = nodePath.join(T, 'lab'), APP = nodePath.join(LAB, 'app'), DATA = nodePath.join(H, 'Jarvis', 'Data');
+    for (const d of [APP, nodePath.join(H, 'proj'), DATA, nodePath.join(H, '.ssh'), nodePath.join(LAB, 'jarvis', 'showcase')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(nodePath.join(LAB, 'notes.txt'), 'x');
+    const MINE = 'OWN DATA', OWN = 'OWN PROGRAM';
+    const ro = [{ path: DATA, why: MINE }, { path: nodePath.join(LAB, 'jarvis'), why: OWN }];
+    const f = (d) => checkProjectFolder(d, H, { readOnly: ro });
+    const failures = [];
+    const want = (what, d, level, reason) => { const v = f(d); if (v.level !== level || (reason && !(reason instanceof RegExp ? reason.test(v.reason ?? '') : v.reason === reason))) failures.push(`${what}: ${d} -> ${v.level} (${v.reason})`); return v; };
+    const ok = want('a project outside the home folder', APP, SAFE);
+    if (ok.path.toLowerCase() !== APP.split(nodePath.sep).join('/').toLowerCase()) failures.push(`real path: ${ok.path}`);
+    if (want('a trailing slash', `${APP}${nodePath.sep}`, SAFE).path !== ok.path) failures.push('a trailing slash gives the same path');
+    if (want('other letter case', APP.toUpperCase(), SAFE).path.toLowerCase() !== ok.path.toLowerCase()) failures.push('letter case');
+    want('~ expands', '~/proj', SAFE);
+    want('Jarvis settings', DATA, BLOCK, MINE);
+    want('inside Jarvis settings', nodePath.join(DATA, 'x'), BLOCK, /doesn't exist|OWN DATA/);
+    want('inside Jarvis program', nodePath.join(LAB, 'jarvis', 'showcase'), BLOCK, OWN);
+    want('Windows', String.raw`C:\Windows\System32`, BLOCK);
+    want('Program Files', String.raw`C:\Program Files\x`, BLOCK);
+    want('macOS system', '/Library/Preferences', BLOCK);
+    want('secrets', '~/.ssh', BLOCK, /passwords or keys/);
+    want('a drive root', 'C:/', BLOCK, /whole drive/);
+    want('a drive root, written with a backslash', 'C:\\', BLOCK, /whole drive/);
+    want('the root', '/', BLOCK, /whole drive/);
+    want('the home folder itself', H, BLOCK, /whole home folder/);
+    want('missing', nodePath.join(LAB, 'nope'), BLOCK, /doesn't exist/);
+    want('a file', nodePath.join(LAB, 'notes.txt'), BLOCK, /isn't a folder/);
+    if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  console.log('safety (project folders) tests: passed');
 }

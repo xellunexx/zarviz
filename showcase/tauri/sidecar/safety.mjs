@@ -2,6 +2,7 @@
 // Pure functions so every rule is tested (test/safety.test.mjs). When unsure, ask; never guess "safe".
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import os from 'node:os';
 import nodePath from 'node:path';
 // Rules work on forward-slash paths everywhere, so a Windows path (C:\Users\ken\.ssh) meets the same checks.
 const path = nodePath.posix;
@@ -180,6 +181,28 @@ export function checkWrite(p, home, { exists = false, own = null, readOnly = [] 
   }
   if (exists) return { ...verdict(ASK, `Overwrite ${r || abs}?`), path: abs };
   return { ...verdict(SAFE), path: abs };
+}
+
+/** A folder a coding tool (Claude Code, Antigravity) may work in: anywhere a project can be, also outside the home
+ *  folder, but never a read-only folder (Jarvis's own, the second brain's evidence), a system or startup folder, a
+ *  secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded). */
+export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsSync } = {}) {
+  home = slash(home);
+  const abs = norm(p, home), real = realOf(abs), all = [...new Set([abs, real])];
+  const block = (reason) => ({ ...verdict(BLOCK, reason), path: real });
+  const ro = readOnlyHit(abs, home, readOnly);
+  if (ro) return block(roWhy(ro));
+  if (all.some((a) => a === '/' || /^[a-z]:\/?$/i.test(a))) return block(`${p} is a whole drive. Pick the project's own folder in it.`);
+  const realHome = realOf(home);
+  if (all.some((a) => a === home || a === realHome)) return block(`${p} is your whole home folder. Pick the project's own folder in it.`);
+  if (all.some((a) => SECRET.some((re) => re.test(rel(a, home)) || re.test(a)))) return block(`${p} holds passwords or keys, so no coding tool works there.`);
+  // The temp folder sits under /var and /private on macOS: a project there is fine.
+  const tmp = realOf(slash(os.tmpdir())), inTmp = (a) => a === tmp || a.startsWith(tmp + '/');
+  const system = (a) => NO_WRITE.some((re) => re.test(rel(a, home)) || re.test(a)) || (!inTmp(a) && SYSTEM_ROOTS.some((r) => a === r || a.startsWith(r + '/')));
+  if (all.some(system)) return block(`${p} is a system or startup folder, so no coding tool works there.`);
+  if (!exists(real)) return block(`${p} doesn't exist.`);
+  if (!fs.statSync(real).isDirectory()) return block(`${p} isn't a folder.`);
+  return { ...verdict(SAFE), path: real };
 }
 
 // ---------- shell commands ----------
