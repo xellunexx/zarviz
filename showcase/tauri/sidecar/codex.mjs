@@ -32,13 +32,13 @@ const KILL_GRACE_MS = 3_000;
 // apply_patch_tool_type), so its writes are left to the sandbox (read-only, or confined to the agent's folder).
 const FEATURES_OFF = ['shell_tool', 'unified_exec', 'view_image', 'multi_agent', 'apps', 'plugins', 'browser_use', 'computer_use', 'image_generation', 'tool_search_always_defer_mcp_tools'];
 // CommonJS for `node -e`; argv's last entry is the socket.
-const RELAY = 'const s=require("net").connect(process.argv.at(-1));process.stdin.pipe(s);s.pipe(process.stdout);s.on("error",()=>process.exit(1));s.on("close",()=>process.exit(0))';
+export const RELAY = 'const s=require("net").connect(process.argv.at(-1));process.stdin.pipe(s);s.pipe(process.stdout);s.on("error",()=>process.exit(1));s.on("close",()=>process.exit(0))';
 
 const NOT_FOUND = 'Codex CLI not found. Install it: npm i -g @openai/codex';
 const SIGNED_OUT = 'Codex is signed out. Run codex login in a terminal.';
 
 // Newline-delimited JSON from a stream's chunks: onMessage gets each line that parses, blank or broken lines are skipped.
-const ndjson = (onMessage) => {
+export const ndjson = (onMessage) => {
   let buf = '';
   return (chunk) => {
     buf += chunk;
@@ -113,7 +113,7 @@ export function codexArgs({ model, cwd, mcp, threadId, write = false }) {
 }
 
 // Our tools on a local socket, one MCP session per connection (the relay Codex starts).
-async function listenBridge(bridge) {
+export async function listenBridge(bridge) {
   let dir = null, where;
   if (process.platform === 'win32') where = `\\\\.\\pipe\\jarvis-codex-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
   else { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-codex-')); where = path.join(dir, 'mcp.sock'); }
@@ -153,7 +153,7 @@ function hookExit() {
 }
 
 // A queue the turn's two sources (Codex's events, our tool calls) push into and the stream reads from.
-function eventQueue() {
+export function eventQueue() {
   const items = [];
   let wake = null, closed = false;
   return {

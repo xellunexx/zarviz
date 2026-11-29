@@ -161,7 +161,7 @@ function checkPlace(raw, dir) {
   return { place: { kind: fs.statSync(real).isDirectory() ? 'folder' : 'file', path: real, name: path.basename(real) } };
 }
 /** Claude Code and Codex run their own CLI loop: a message sent meanwhile is taken after the current turn. */
-export const steersAfterTurn = (route) => route === 'claude-code' || route === 'codex';
+export const steersAfterTurn = (route) => route === 'claude-code' || route === 'codex' || route === 'devin';
 
 const REPORT_MAX = 1200;
 /** finish's arguments checked: a short outcome, a report (needed when it returns an answer), where it worked, and

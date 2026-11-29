@@ -662,15 +662,19 @@
   const codexOptgroup = (cx, current) => el('optgroup', { label: 'Codex (headless)' }, cx?.ok
     ? cx.models.map((m) => el('option', { value: `codex:${m.id}`, textContent: `${m.name} (Codex)`, selected: `codex:${m.id}` === current }))
     : [el('option', { value: '', disabled: true, textContent: `Codex unavailable: ${cx?.reason ?? 'not checked yet.'}` })]);
-  // A subagent's engine and model in one pick: a signed-in provider's model (API or Claude Code), or Codex.
-  const crewSelect = (c, first, cx) => {
+  // The Devin engine, the same way: the account's models, or one disabled option that says why.
+  const devinOptgroup = (dv, current) => el('optgroup', { label: 'Devin (local)' }, dv?.ok
+    ? dv.models.map((m) => el('option', { value: `devin:${m.id}`, textContent: `${m.name} (Devin)`, selected: `devin:${m.id}` === current }))
+    : [el('option', { value: '', disabled: true, textContent: `Devin unavailable: ${dv?.reason ?? 'not checked yet.'}` })]);
+  // A subagent's engine and model in one pick: a signed-in provider's model (API or Claude Code), Codex or Devin.
+  const crewSelect = (c, first, cx, dv) => {
     const sel = modelSelect(`${c.label} engine and model`, `crew_${c.id}`, c.value, first, (x) => act(`crew_${c.id}:${x.value}`));
-    sel.querySelector('select').append(codexOptgroup(cx, c.value));
+    sel.querySelector('select').append(codexOptgroup(cx, c.value), devinOptgroup(dv, c.value));
     return sel;
   };
   function subagentGroup() {
     const sa = state.subagents;
-    if (!sa || (!state.providers.some((p) => p.on) && !sa.codex?.ok)) return null;
+    if (!sa || (!state.providers.some((p) => p.on) && !sa.codex?.ok && !sa.devin?.ok)) return null;
     const on = !!sa.on, hybridOn = !!(state.hybrid && state.hybrid.on);
     return el('div', { className: 'group' },
       el('div', { className: 'ghead' }, el('p', { className: 'wrap', textContent: 'Specialists I hand background work to.' })),
@@ -682,7 +686,7 @@
       on ? sa.crew.map((c) => el('div', { className: 'slot' },
         el('div', { className: 'setting' },
           el('span', { id: `lbl-crew-${c.id}` }, c.label, el('small', { className: 'wrap', textContent: c.via === 'hybrid' ? `${c.hint} Uses ${modelName(c.uses)}.` : c.hint })),
-          crewSelect(c, hybridOn ? 'Follow hybrid' : 'Off', sa.codex)),
+          crewSelect(c, hybridOn ? 'Follow hybrid' : 'Off', sa.codex, sa.devin)),
         c.value ? effortRow(`sub_${c.id}`, c.value) : null)) : null);
   }
   // A local server: connected (a lit dot) or not, its address if it was added, and why its models aren't in the

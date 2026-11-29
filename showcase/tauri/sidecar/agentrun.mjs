@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { ClaudeCodeAgent } from './claudecode.mjs';
 import { CodexAgent } from './codex.mjs';
+import { DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
@@ -118,6 +119,9 @@ async function run({ agent: a, model: md, content }) {
   // allowed (checked again for every turn, so turning actions off mid-run reaches the next one); researchers and
   // operators stay read-only.
   else if (route === 'codex') agent = new CodexAgent({ ...common, codex: md.codex, cwd: a.dir, write: () => allow && (a.type === 'maker' || a.type === 'organizer') });
+  // Devin runs headless the same way (devin.mjs), with its own shell, edits and web tools denied: it acts only through
+  // our tools, so writes go through write_file and safety.mjs for every type.
+  else if (route === 'devin') agent = new DevinAgent({ ...common, devin: md.devin, cwd: a.dir });
   else {
     agent = new Agent({
       ...common, provider: md.provider, maxTurnExtensions: 0, baseUrl: md.baseUrl, transportSessionId: a.id ? `jarvis-agent-${a.id}` : undefined,
