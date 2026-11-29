@@ -34,7 +34,14 @@ const config = argv[argv.indexOf('--config') + 1];
 log({ argv, pid: process.pid, config: JSON.parse(fs.readFileSync(config, 'utf8')) });
 
 const out = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
-let seq = 1000, sessionId = null, model = 'swe-2-high', mcp = null, mcpSeq = 0, turns = 0, cancelled = false;
+let seq = 1000, sessionId = null, model = 'swe-2-high', mcp = null, mcpSeq = 0, turns = 0, cancelled = false, level = 'high';
+const LEVELS = ['medium', 'high', 'max'];
+// The session's settings as session/new and set_config_option give them: values listed in groups, like Devin's.
+const options = () => [
+  { id: 'mode', currentValue: 'accept-edits' },
+  { id: 'model', currentValue: model, options: [{ group: 'all', options: ['swe-2-high', 'swe-lv-medium', 'swe-chat', 'swe-ok'].map((value) => ({ value })) }] },
+  { id: 'thought_level', currentValue: level, options: LEVELS.map((value) => ({ value })) },
+];
 const asked = new Map(), mcpPending = new Map();
 const update = (u) => out({ method: 'session/update', params: { sessionId, update: u } });
 // Devin asks the client before a tool runs; resolves to the option picked.
@@ -138,12 +145,17 @@ process.stdin.on('data', (c) => {
         mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
         const { result: { tools } } = await rpc('tools/list', {});
         log({ tools: tools.map((t) => t.name) });
-        out({ id: m.id, result: { sessionId, configOptions: [{ id: 'mode', currentValue: 'accept-edits' }, { id: 'model', currentValue: model }] } });
+        out({ id: m.id, result: { sessionId, configOptions: options() } });
       });
     } else if (m.method === 'session/set_config_option') {
       log({ setConfig: m.params });
-      if (m.params.configId === 'model' && m.params.value === 'swe-nope') out({ id: m.id, error: { code: -32602, message: 'Invalid params: model swe-nope is not allowed for this account' } });
-      else { if (m.params.configId === 'model') model = m.params.value; out({ id: m.id, result: { configOptions: [] } }); }
+      const { configId, value } = m.params;
+      // As devin 3000.15 does: one model id per family is accepted (swe-lv-medium, not swe-lv-max), and the effort is
+      // its own option, thought_level, with the levels that model has.
+      const refused = configId === 'model' ? value === 'swe-nope' || (/^swe-lv-/.test(value) && value !== 'swe-lv-medium')
+        : configId === 'thought_level' ? !LEVELS.includes(value) : false;
+      if (refused) out({ id: m.id, error: { code: -32602, message: value === 'swe-nope' ? 'Invalid params: model swe-nope is not allowed for this account' : 'Invalid params' } });
+      else { if (configId === 'model') model = value; if (configId === 'thought_level') level = value; out({ id: m.id, result: { configOptions: options() } }); }
     } else if (m.method === 'session/prompt') void prompt(m.id, m.params);
     else if (m.method === 'session/cancel') { log({ cancel: true }); cancelled = true; }
     else if (m.id !== undefined) out({ id: m.id, error: { code: -32601, message: `unknown method ${m.method}` } });

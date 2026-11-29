@@ -134,6 +134,25 @@ assert.equal(r.text, 'Echo: LAST LINE');
 assert.equal(log().filter((l) => l.argv).length, 2, 'a new Devin after the failure');
 assert.match(log().filter((l) => l.prompt).at(-1).blocks[0].text, /<conversation_so_far>/, 'seeded with what was said');
 
+// A level the session doesn't take as a model id (swe-lv-max): the family's id it does take (swe-lv-medium), then the
+// level as Devin's thought_level setting. Seen on devin 3000.15: model=swe-2-flash-max is "Invalid params", while
+// model=swe-2-flash-medium + thought_level=max is accepted.
+{
+  closeDevinChat(); reset();
+  r = await turn(make({ model: `${DEVIN_PREFIX}swe-lv-max`, sessionKey: 'lv' }), 'Max please', new AbortController().signal);
+  const sets = log().filter((l) => l.setConfig).map((l) => `${l.setConfig.configId}=${l.setConfig.value}`);
+  assert.deepEqual(sets, ['model=swe-lv-medium', 'thought_level=max'], 'the accepted id, then the level');
+  assert.ok(!r.events.some((e) => e.type === 'error'), 'and the turn runs');
+  // An id the session takes as it is, with a level in its name: the level is still set (it decides the effort).
+  closeDevinChat(); reset();
+  await turn(make({ model: `${DEVIN_PREFIX}swe-lv-medium`, sessionKey: 'lv2' }), 'Medium please', new AbortController().signal);
+  assert.deepEqual(log().filter((l) => l.setConfig).map((l) => `${l.setConfig.configId}=${l.setConfig.value}`), ['model=swe-lv-medium', 'thought_level=medium']);
+  // A level that isn't offered at all (low): the nearest one up the session offers.
+  closeDevinChat(); reset();
+  await turn(make({ model: `${DEVIN_PREFIX}swe-lv-low`, sessionKey: 'lv3' }), 'Low please', new AbortController().signal);
+  assert.deepEqual(log().filter((l) => l.setConfig).map((l) => `${l.setConfig.configId}=${l.setConfig.value}`), ['model=swe-lv-medium', 'thought_level=medium']);
+}
+
 // Devin's models in gg-core's registry: provider 'devin', ids "devin/<id>", images on, its own context window.
 const infos = devinModelInfos([{ id: 'swe-2-1-medium', name: 'SWE-2.1 Medium', contextWindow: 262000, free: true }, { id: 'claude-opus-5-5-high', name: 'Opus' }]);
 registerRuntimeModels(infos);
@@ -167,7 +186,13 @@ assert.match(side, /config\.provider === DEVIN_PROVIDER \? \{ devin: resolveDevi
 const brainSrc = fs.readFileSync(new URL('../brain.mjs', import.meta.url), 'utf8');
 assert.match(brainSrc, /provider === DEVIN_PROVIDER \? new DevinAgent\(/);
 assert.match(side, /agentRoute = config\.provider === DEVIN_PROVIDER \? 'devin'/);
-assert.match(side, /new DevinChatAgent\(\{ \.\.\.common, cwd: WORKDIR, devin: resolveDevin\(\), sessionKey: session\?\.id \?\? null \}\)/);
+assert.match(side, /new DevinChatAgent\(\{ \.\.\.common, model, cwd: WORKDIR, devin: resolveDevin\(\), sessionKey: session\?\.id \?\? null \}\)/);
+// It runs the model's variant for the chat slot's Effort level (automatic: the model's own, max when Devin marks it Free;
+// Off: the lowest), and so does a subagent, for its slot.
+assert.match(side, /devinVariant\(devinModels\(devinState\), config\.model, devinLevelFor\(routed\?\.slot \?\? 'default', config\.model\)\)/);
+assert.match(side, /devinVariant\(devinModels\(devinState\), want\.model, devinLevelFor\(want\.slot \?\? 'agents', want\.model\)\)/);
+assert.match(side, /return setting === 'off' \? null : resolveEffort\(setting, levels, devinAuto\(devinModels\(devinState\), model\)\);/);
+assert.match(side, /if \(provider === DEVIN_PROVIDER\) return devinLevels\(devinModels\(devinState\), model\);/, 'its levels come from the list Devin gives');
 assert.match(side, /if \(p !== DEVIN_PROVIDER\) jobs\.push\(auth\.hasProviderAuth/, 'gg-core\'s sign-ins don\'t overwrite Devin\'s');
 assert.match(side, /signedIn\.set\(DEVIN_PROVIDER, !!devinState\.ok\)/);
 assert.match(side, /registerRuntimeModels\(devinModelInfos\(devinModels\(st\)\)\)/);

@@ -85,8 +85,9 @@ try {
     const st = await hello(s);
     const c = config();
     assert.equal(c.provider, 'devin', `the Devin pick survives the restart (startup saved ${c.provider}:${c.model})`);
-    assert.equal(c.model, 'devin/swe-2-1-medium');
-    assert.deepEqual(st.connected, { provider: 'Devin', model: 'SWE-2.1 Medium · via Devin, free' }, 'connected to Devin, named as going through Devin');
+    assert.equal(c.model, 'devin/swe-2-1', 'a pick saved as the id of one level is moved to its model (which runs at its Effort level)');
+    assert.equal(c.lastModels.devin, 'devin/swe-2-1');
+    assert.deepEqual(st.connected, { provider: 'Devin', model: 'SWE-2.1 · via Devin, free' }, 'connected to Devin, named as going through Devin');
     // The Model page's state: Devin's models carry "· via Devin", so a GPT through Devin can't pass for OpenAI's.
     const from = s.out.length;
     s.send({ type: 'panel_open' });
@@ -94,7 +95,9 @@ try {
     const dv = panel.msg.state.providers.find((p) => p.id === 'devin');
     assert.ok(dv?.on, 'Devin is signed in on the Model page');
     assert.equal(dv.method, 'devin', 'its row has no sign-in or key: Devin signs in on its own');
-    assert.deepEqual(dv.models.map((m) => m.name), ['Adaptive · via Devin', 'SWE-2.1 Medium · via Devin, free', 'Claude Opus 5.5 High · via Devin']);
+    assert.deepEqual(dv.models.map((m) => m.name), ['Adaptive · via Devin', 'SWE-2.1 · via Devin, free', 'Claude Opus 5.5 High · via Devin']);
+    // Its effort levels (Devin's own, lowest first) reach the Model page's Effort setting; a model without levels has none.
+    assert.deepEqual(dv.models.map((m) => m.levels), [[], ['medium', 'high'], []]);
     await s.stop();
   }
 
@@ -105,7 +108,7 @@ try {
     await startedUp(before);
     for (let i = 0; i < 100 && current().provider === 'devin'; i++) await settle(50);
     assert.equal(config().provider, 'anthropic', 'Devin signed out: the chat falls back to the provider that is signed in');
-    assert.equal(config().lastModels.devin, 'devin/swe-2-1-medium', 'and the Devin pick is remembered for when it is back');
+    assert.equal(config().lastModels.devin, 'devin/swe-2-1', 'and the Devin pick is remembered for when it is back');
     await s.stop();
   }
 } finally {

@@ -8,7 +8,7 @@ import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
-import { DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinModelInfos, devinModelOf, devinModels, probeDevin, resolveDevin } from './devin.mjs';
+import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
 import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
@@ -56,6 +56,7 @@ import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_VOICES } from './gemini.mjs';
+import { MS_DEFAULT_VOICE, makeCred, microsoftVoices, parseCred } from './microsoft.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
@@ -179,6 +180,8 @@ const LOOKS = [
 const lookVoice = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[2];
 // The look's voice with Gemini and with VoiceStudio: the user's pick for it, else its own default.
 const geminiVoice = () => config.geminiVoices?.[config.look] ?? GEMINI_LOOK_VOICES[config.look] ?? GEMINI_DEFAULT_VOICE;
+// The Microsoft voice, one per look like Gemini's.
+const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_DEFAULT_VOICE;
 const studioVoice = () => config.studioVoices?.[config.look] ?? null;
 // Its name is its look's: JARVIS, GlayOS, Ultren, Sarah, Adrian or Rita X. Jarvis is the app.
 const lookName = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[1];
@@ -236,20 +239,22 @@ let turnWords = ''; // what they said this turn, verbatim: attached to every han
 const saveConfig = () => writeJson(CONFIG_PATH, routed && defaultPick ? { ...config, provider: defaultPick.provider, model: defaultPick.model } : config, { backup: true });
 if (brainMigrated) saveConfig();
 
-// ---------- spoken replies (Fish Audio, Gemini or VoiceStudio) ----------
+// ---------- spoken replies (Fish Audio, Gemini, Microsoft or VoiceStudio) ----------
 // The key is the user's own: in the Keychain (macOS), DPAPI-encrypted (Windows) or the desktop's keyring (Linux),
 // never in the config or logs.
 // Each service has its own: secret is its name in that store, site is where a key comes from.
 const TTS = {
   fish: { id: 'fish', name: 'Fish Audio', secret: 'fish-audio', site: 'fish.audio' },
   gemini: { id: 'gemini', name: 'Gemini', secret: 'gemini-tts', site: 'aistudio.google.com' },
+  // Its secret is the key and region together (microsoft.mjs makeCred): both come from the Speech resource.
+  microsoft: { id: 'microsoft', name: 'Microsoft', secret: 'microsoft-speech', site: 'your Speech resource in portal.azure.com (Keys and Endpoint)' },
   // On this computer: no key, never falls back to a paid service when it isn't running.
   voicestudio: { id: 'voicestudio', name: 'VoiceStudio', local: true },
 };
 const tts = () => TTS[config.tts] ?? TTS.fish;
 // Which have a key to speak with: 'own' (saved for the voice), 'shared' (Gemini only: the AI's Gemini key, from the
 // Model page, when no key was saved just for the voice) or false. For the one in use, speech.on says.
-const ttsKeys = { fish: false, gemini: false };
+const ttsKeys = { fish: false, gemini: false, microsoft: false };
 const hasVoiceKey = (id) => (id === tts().id ? speech.on : !!ttsKeys[id]);
 // The key the AI uses for Gemini, if it's an API key (the same Google AI Studio key speaks too).
 const brainGeminiKey = () => auth.resolveApiKey('gemini').then((c) => c?.accessToken || null).catch(() => null);
@@ -298,6 +303,7 @@ function aimSpeaker(id) {
   speech.setStudioSpeak?.(config.studioSpeak); // how much VoiceStudio says out loud
   if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
+  else if (id === 'microsoft') speech.setVoice(msVoice());
   else { speech.setVoice(lookVoice()); speech.setModel(config.fishModel); }
 }
 // The same, with its key: the one given, else the saved one.
@@ -581,12 +587,21 @@ const refreshDevin = () => probeDevin(resolveDevin()).then((st) => {
   clearRuntimeModels((m) => m.provider === DEVIN_PROVIDER);
   if (st.ok) registerRuntimeModels(devinModelInfos(devinModels(st)));
   signedIn.set(DEVIN_PROVIDER, !!st.ok);
+  // A pick saved before Devin's models had effort levels names one level's id (devin/swe-2-flash-medium): it's moved
+  // to its model, which then runs at the level its Effort setting says.
+  if (st.ok) {
+    const fam = (id) => { const f = devinFamilyOf(devinModels(st), id); return f ? `${DEVIN_PREFIX}${f}` : id; };
+    const was = [config.model, config.lastModels?.[DEVIN_PROVIDER]];
+    if (config.provider === DEVIN_PROVIDER && config.model) config.model = fam(config.model);
+    if (config.lastModels?.[DEVIN_PROVIDER]) config.lastModels = { ...config.lastModels, [DEVIN_PROVIDER]: fam(config.lastModels[DEVIN_PROVIDER]) };
+    if (was[0] !== config.model || was[1] !== config.lastModels?.[DEVIN_PROVIDER]) saveConfig();
+  }
   if (config.provider === DEVIN_PROVIDER && !ensureModel()) { config.provider = null; config.model = null; }
   if (config.provider !== DEVIN_PROVIDER) closeDevinChat();
   agentStale = true; panel(); if (onboarding) obState();
 }, () => {});
 const crewRunnable = (p, id) => (p === 'codex' ? codexState.ok && codexModels(codexState).some((m) => m.id === id)
-  : p === 'devin' ? devinState.ok && devinModels(devinState).some((m) => m.id === devinModelOf(id)) : runnableSpec(p, id));
+  : p === 'devin' ? devinState.ok && devinFamilyOf(devinModels(devinState), id) != null : runnableSpec(p, id));
 const hybridActive = () => !!config.hybrid && hybridOn(config.heavy);
 const runnableSpec = (p, id) => canRun(p, id) || (p === 'local' && !!signedIn.get('local') && !!parseLocalModelId(id ?? ''));
 const modelName = (id) => getModel(id)?.name ?? id;
@@ -1006,7 +1021,7 @@ async function agentModel(override) {
   // A subagent set to Devin runs on the Devin CLI with its own sign-in (devin.mjs), the same way.
   if (want?.provider === 'devin') {
     if (!devinState.ok) throw new Error(`${devinState.reason} (Devin is picked for this subagent on the Subagents page in ${PANEL}.)`);
-    return { provider: 'devin', model: want.model, route: 'devin', devin: resolveDevin(), budget: 400_000 };
+    return { provider: 'devin', model: devinVariant(devinModels(devinState), want.model, devinLevelFor(want.slot ?? 'agents', want.model)), route: 'devin', devin: resolveDevin(), budget: 400_000 };
   }
   // The first model in line that can actually start: one whose route fails (Claude Code missing, say) is skipped, so a
   // background agent still starts on the next model instead of failing the launch.
@@ -1032,8 +1047,19 @@ let agentRoute = null;
 // The chat's thinking level (null: off); side calls never think harder than this.
 const CHAT_THINKING = process.env.JARVIS_THINKING === 'off' ? null : process.env.JARVIS_THINKING || 'low';
 // How hard a model thinks: the effort set for its slot (the default, a heavy job, a backup), within what it supports.
-const levelsOf = (provider, model) => { try { return [...getSupportedThinkingLevels(provider, model)]; } catch { return []; } };
+const levelsOf = (provider, model) => {
+  if (provider === DEVIN_PROVIDER) return devinLevels(devinModels(devinState), model); // gg-core knows only the models it ships
+  try { return [...getSupportedThinkingLevels(provider, model)]; } catch { return []; }
+};
+// A Devin model's level for a slot: its Effort setting, the model's own automatic level when that's automatic (max
+// when Devin marks max Free), null for Off (its lowest level), undefined for a model without levels.
+function devinLevelFor(slot, model) {
+  const levels = devinLevels(devinModels(devinState), model), setting = config.efforts?.[slot] ?? '';
+  if (!levels.length) return undefined;
+  return setting === 'off' ? null : resolveEffort(setting, levels, devinAuto(devinModels(devinState), model));
+}
 function thinkingFor(slot, provider, model) {
+  if (provider === DEVIN_PROVIDER) return devinLevelFor(slot, model) ?? undefined;
   const m = getModel(model);
   if (!m?.supportsThinking) return undefined;
   const setting = config.efforts?.[slot] ?? '', supported = levelsOf(provider, model);
@@ -1066,7 +1092,8 @@ function makeAgent(cc) {
   };
   // Devin: the local Devin CLI with our tools over MCP (devin.mjs); its session lasts across rebuilds of this agent.
   if (agentRoute === 'devin') {
-    agent = new DevinChatAgent({ ...common, cwd: WORKDIR, devin: resolveDevin(), sessionKey: session?.id ?? null });
+    const model = `${DEVIN_PREFIX}${devinVariant(devinModels(devinState), config.model, devinLevelFor(routed?.slot ?? 'default', config.model))}`;
+    agent = new DevinChatAgent({ ...common, model, cwd: WORKDIR, devin: resolveDevin(), sessionKey: session?.id ?? null });
     return;
   }
   if (cc) {
@@ -1953,6 +1980,16 @@ const studioState = () => {
   return { ok: !!l.ok, reason: l.reason ?? null, message: l.message ?? null, engine: l.engineName ?? l.engine ?? null, voices: (l.voices ?? []).slice(0, 200).map((v) => ({ id: v.id, name: v.name })), voice: speech.localVoice };
 };
 
+// A Microsoft voice: one from the resource's list (read by the key check), else one in Microsoft's naming.
+function setMicrosoftVoice(v) {
+  const known = microsoftVoices().map((x) => x.id);
+  if (typeof v !== 'string' || !(known.includes(v) || /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]{2,60}Neural$/.test(v)) || v === msVoice()) return;
+  config.microsoftVoices = { ...config.microsoftVoices, [config.look]: v }; saveConfig(); // this look's
+  if (tts().id === 'microsoft') speech.setVoice(v);
+  menu(); if (onboarding) obState();
+  if (tts().id === 'microsoft' && VOICE_ON()) speakLine('This is how I sound.');
+}
+
 function setGeminiVoice(v) {
   if (!GEMINI_VOICES.some((x) => x.id === v) || v === geminiVoice()) return;
   config.geminiVoices = { ...config.geminiVoices, [config.look]: v }; saveConfig(); // this look's
@@ -1984,13 +2021,13 @@ async function voiceKeyLogin({ provider = tts().id, thenVoice = false, given = n
   const say = note ? (text, mood, p) => { sayOut(text, mood); note(text, mood === 'concerned', p); } : sayOut;
   const key = (given ?? (await ask({ prompt: `Paste your ${t.name} API key`, placeholder: `${t.name} API key`, mask: true })))?.trim();
   if (!key) return note?.(`Paste your ${t.name} key first.`, true);
-  if (!/^[\x21-\x7e]{8,512}$/.test(key)) return say(`That doesn't look like a ${t.name} key. Copy it again from ${t.site}.`, 'concerned');
+  if (t.id === 'microsoft' ? !parseCred(key) : !/^[\x21-\x7e]{8,512}$/.test(key)) return say(`That doesn't look like a ${t.name} key${t.id === 'microsoft' ? ' and region' : ''}. Copy it again from ${t.site}.`, 'concerned');
   const was = tts().id;
   await useTts(t.id, key);
   const a = await speech.check();
   if (!a.ok) {
     await useTts(was);
-    return say(a.reason === 'key' ? `That key didn't work. Copy it again from ${t.site} and retry.` : `I couldn't reach ${t.name}. Check the connection and try again.`, 'concerned');
+    return say(a.reason === 'key' ? `That key didn't work${t.id === 'microsoft' ? ' with that region' : ''}. Copy it again from ${t.site} and retry.` : `I couldn't reach ${t.name}. Check the connection${t.id === 'microsoft' ? ' and the region' : ''} and try again.`, 'concerned');
   }
   // Gemini's account check passes for keys it then won't speak with (a region it refuses, say): try a word first.
   const tried = t.id === 'gemini' ? await speech.probe() : { ok: true };
@@ -2398,6 +2435,7 @@ function panelState() {
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    microsoftKey: hasVoiceKey('microsoft'), microsoftVoice: msVoice(), microsoftVoices: microsoftVoices(),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -2669,6 +2707,8 @@ async function onMenu(id, via) {
   else if (id === 'geminikey_remove') removeVoiceKey('gemini');
   else if (id.startsWith('tts:')) setTts(id.slice(4));
   else if (id.startsWith('geminivoice:')) setGeminiVoice(id.slice(12));
+  else if (id.startsWith('microsoftvoice:')) setMicrosoftVoice(id.slice(15));
+  else if (id === 'microsoftkey_remove') removeVoiceKey('microsoft');
   else if (id.startsWith('studiovoice:')) setStudioVoice(id.slice(12));
   else if (id === 'voicestudio_check') { await speech.checkLocal(); menu(); if (onboarding) obState(); }
   else if (id.startsWith('geminimodel:') && GEMINI_CHOICES.some((c) => c.id === id.slice(12))) {
@@ -3050,6 +3090,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       .catch((e) => { const p = problem('key', e, { store: KEY_STORE }); panelNote(p.text, true, p); });
   } else if (m.type === 'panel_local_add' && typeof m.label === 'string' && typeof m.baseUrl === 'string') {
     addServer({ label: m.label.slice(0, 200), baseUrl: m.baseUrl.slice(0, 500), key: typeof m.key === 'string' ? m.key.trim().slice(0, 1000) : '', images: m.images === true }).catch((e) => console.error('add server', e));
+  } else if (m.type === 'panel_microsoftkey' && typeof m.key === 'string') {
+    const cred = makeCred(m.key.slice(0, 200), String(m.region ?? '').slice(0, 60));
+    if (!cred) panelNote('That key or region doesn\'t look right. Both are on your Speech resource in portal.azure.com, under Keys and Endpoint (the region is like westeurope).', true);
+    else voiceKeyLogin({ provider: 'microsoft', given: cred, note: panelNote }).catch((e) => console.error('voice key', e));
   } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {

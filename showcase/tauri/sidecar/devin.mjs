@@ -81,20 +81,97 @@ export function resolveDevin(env = process.env) {
   return { bin: local && fs.existsSync(local) ? local : 'devin.exe', args: [] };
 }
 
-/** `devin models`: one model per family, its medium effort when it has one (else the family's first), in Devin's order. */
+/** Devin's effort levels, lowest first (its model ids end in them: swe-2-1-max). */
+export const DEVIN_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const LEVEL_END = new RegExp(`-(${DEVIN_LEVELS.join('|')})$`);
+
+/**
+ * `devin models`, in Devin's order. A family whose models are <model>-<level> (SWE-2: swe-2-medium, swe-2-high,
+ * swe-2-max) is one model: { id: <model>, name, levels, variants: { level: { id, free, contextWindow } }, auto, free,
+ * contextWindow }, where auto, the level used until the user picks one, is max when Devin marks it Free, else medium
+ * (else the lowest). Anything else in a family (a paid Ultrafast variant, the bare model) is left out of its levels.
+ * A family not laid out that way (one model, or many different ones like Fusion) is one entry { id, name, free?,
+ * contextWindow? }: its medium one when it has one, else its first.
+ */
 export function parseModels(text) {
-  const out = [];
-  let family = null;
+  const families = [];
+  let fam = null;
   for (const line of String(text ?? '').split(/\r?\n/)) {
-    if (/^\S.*\([^)]+\)\s*$/.test(line)) { family = { picked: false }; continue; }
+    const head = line.match(/^(\S.*?)\s*\(([^)]+)\)\s*$/);
+    if (head) { fam = { name: head[1].trim(), entries: [] }; families.push(fam); continue; }
     const m = line.match(/^\s{2,}(\S+)\s{2,}(.+?)\s{2,}\[/);
-    if (!m || !family) continue;
+    if (!m || !fam) continue;
     // "[262K context, Free]": its context window and whether it's free on the account (the chat's Model page uses both).
     const tail = line.slice(line.indexOf('[')), k = tail.match(/(\d+(?:\.\d+)?)\s*([KM])\s+context/i);
-    const entry = { id: m[1], name: m[2].trim(), ...(k ? { contextWindow: Math.round(Number(k[1]) * (k[2].toUpperCase() === 'M' ? 1e6 : 1e3)) } : {}), ...(/\bFree\b/.test(tail) ? { free: true } : {}) };
-    if (!family.picked) { out.push(entry); family.picked = true; family.at = out.length - 1; } else if (/-medium$/.test(entry.id) && !/-medium$/.test(out[family.at].id)) out[family.at] = entry;
+    fam.entries.push({ id: m[1], name: m[2].trim(), ...(k ? { contextWindow: Math.round(Number(k[1]) * (k[2].toUpperCase() === 'M' ? 1e6 : 1e3)) } : {}), ...(/\bFree\b/.test(tail) ? { free: true } : {}) });
   }
-  return out;
+  return families.filter((f) => f.entries.length).map(familyModel);
+}
+function familyModel(f) {
+  // The model whose levels the family is: the one name that most of its entries are, once a level is cut off.
+  const stems = new Map();
+  for (const e of f.entries) {
+    const lv = e.id.match(LEVEL_END)?.[1];
+    if (lv) stems.set(e.id.slice(0, -lv.length - 1), [...(stems.get(e.id.slice(0, -lv.length - 1)) ?? []), [lv, e]]);
+  }
+  const [stem, found] = [...stems].sort((a, b) => b[1].length - a[1].length)[0] ?? [];
+  if (!stem || found.length < 2 || found.length * 2 < f.entries.length - 1) {
+    const one = f.entries.find((e) => /-medium$/.test(e.id)) ?? f.entries[0];
+    return one;
+  }
+  const variants = Object.fromEntries(found.map(([lv, e]) => [lv, { id: e.id, free: !!e.free, ...(e.contextWindow ? { contextWindow: e.contextWindow } : {}) }]));
+  const levels = DEVIN_LEVELS.filter((l) => variants[l]);
+  const auto = variants.max?.free ? 'max' : variants.medium ? 'medium' : levels[0];
+  return { id: stem, name: f.name, levels, variants, auto, free: !!variants[auto].free, ...(variants[auto].contextWindow ? { contextWindow: variants[auto].contextWindow } : {}) };
+}
+// The model a Devin id belongs to in `models` (a model's own id, or one of its levels' ids), or undefined.
+const modelFor = (models, id) => {
+  const bare = devinModelOf(id);
+  return (models ?? []).find((m) => m.id === bare || Object.values(m.variants ?? {}).some((v) => v.id === bare));
+};
+/** A model's levels (lowest first), [] when it has none. */
+export const devinLevels = (models, id) => modelFor(models, id)?.levels ?? [];
+/** The level a model runs at until the user picks one, or null. */
+export const devinAuto = (models, id) => modelFor(models, id)?.auto ?? null;
+/** The model an id (an older pick may name one level's id outright) belongs to, or null when it isn't in the list. */
+export const devinFamilyOf = (models, id) => modelFor(models, id)?.id ?? null;
+// A session setting's values (Devin lists them in groups) and its current value.
+export const optionValues = (opts, id) => (opts ?? []).find((o) => o.id === id)?.options?.flatMap((x) => x.options ?? [x]).map((x) => x.value) ?? [];
+export const optionNow = (opts, id) => (opts ?? []).find((o) => o.id === id)?.currentValue;
+/** Of the levels a session offers, the one asked for, else the nearest one up (the top one past their end); null when
+ *  it offers none (no thought_level setting: the model decides). */
+export function nearestLevel(level, offered) {
+  if (!offered?.length) return null;
+  if (offered.includes(level)) return level;
+  const at = DEVIN_LEVELS.indexOf(level);
+  return offered.find((l) => DEVIN_LEVELS.indexOf(l) >= at) ?? offered[offered.length - 1];
+}
+/**
+ * What to set on a session for a Devin id (devinVariant's): { model, level }. A session takes one id per family as its
+ * model (devin 3000.15: model=swe-2-flash-max is "Invalid params"; swe-2-flash-medium is listed) and sets the effort
+ * as its own thought_level. So an id it doesn't list, with a level in its name, becomes the family's id it does list
+ * plus that level; one it lists keeps its level as the effort too. An id without a level is set as it is.
+ */
+export function acpChoice(id, opts) {
+  if (!id) return { model: null, level: null };
+  const listed = optionValues(opts, 'model'), level = id.match(LEVEL_END)?.[1] ?? null;
+  if (!level || listed.includes(id)) return { model: id, level };
+  const stem = id.slice(0, -level.length - 1);
+  const same = listed.find((v) => v === stem || (LEVEL_END.test(v) && v.replace(LEVEL_END, '') === stem));
+  return same ? { model: same, level } : { model: id, level: null };
+}
+/**
+ * The Devin id to run for a model at an effort level: that level's id; the nearest one up when the model doesn't have
+ * that level (the top one past its end); the automatic level when none is given (undefined); its lowest for Off (null).
+ * An id that names one level outright is kept, and a model without levels (or one not in the list) is itself.
+ */
+export function devinVariant(models, id, level) {
+  const bare = devinModelOf(id), m = modelFor(models, id);
+  if (!m?.levels || m.id !== bare) return bare;
+  const want = level === null ? m.levels[0] : level === undefined || level === '' ? m.auto : level;
+  const at = DEVIN_LEVELS.indexOf(want);
+  const lv = m.levels.find((l) => DEVIN_LEVELS.indexOf(l) >= at) ?? m.levels[m.levels.length - 1];
+  return m.variants[lv].id;
 }
 
 /** Whether Devin can run here: { ok: true, version, models? } or { ok: false, reason } (shown on the disabled option). */
@@ -236,11 +313,17 @@ export class DevinLink {
     const ses = await this.#request('session/new', { cwd: o.cwd, mcpServers: [{ name: MCP_SERVER, command: process.execPath, args: ['-e', RELAY, this.#sock.where], env: [] }] }, START_TIMEOUT_MS);
     if (ses.error) throw new Error(devinError(ses.error.message, o.model));
     const id = ses.result?.sessionId;
-    const current = (ses.result?.configOptions ?? []).find((c) => c.id === 'model')?.currentValue;
-    if (o.model && o.model !== current) {
-      const set = await this.#request('session/set_config_option', { sessionId: id, configId: 'model', value: o.model }, START_TIMEOUT_MS);
-      if (set.error) throw new Error(devinError(`model ${o.model} not available: ${set.error.message}`, o.model));
-    }
+    // The model, and its effort as Devin's own thought_level setting (acpChoice: a session takes one id per family).
+    let opts = ses.result?.configOptions ?? [];
+    const pick = acpChoice(o.model, opts);
+    const set = async (configId, value) => {
+      if (value == null || value === optionNow(opts, configId)) return;
+      const r = await this.#request('session/set_config_option', { sessionId: id, configId, value }, START_TIMEOUT_MS);
+      if (r.error) throw new Error(devinError(`${configId === 'model' ? 'model' : 'effort'} ${value} not available: ${r.error.message}`, o.model));
+      if (r.result?.configOptions?.length) opts = r.result.configOptions; // its levels can depend on the model
+    };
+    await set('model', pick.model);
+    if (pick.level) await set('thought_level', nearestLevel(pick.level, optionValues(opts, 'thought_level')));
     this.#sessionId = id;
   }
   #lastError() { return this.#stderr.split(/\r?\n/).filter((l) => /\b(ERROR|error:)/.test(l)).at(-1) ?? ''; }
@@ -340,11 +423,13 @@ export const devinModelOf = (id) => (String(id ?? '').startsWith(DEVIN_PREFIX) ?
 /** A Devin model's name as menus show it: Devin resells other companies' models under their own names ("GPT-6 Astra
  *  Medium"), so each says it goes through Devin, and on Devin's quota or not ("free"), wherever the name appears. */
 export const devinModelName = (m) => `${m.name} · via Devin${m.free ? ', free' : ''}`;
-/** gg-core model rows for Devin's models (from the probe): images yes (measured), thinking is Devin's own business. */
+/** gg-core model rows for Devin's models (from the probe): images yes (measured). A model with effort levels thinks
+ *  (so the Model page shows its Effort setting; the levels themselves come from devinLevels, not gg-core). */
 export function devinModelInfos(models) {
   return models.map((m) => ({
     id: `${DEVIN_PREFIX}${m.id}`, name: devinModelName(m), provider: DEVIN_PROVIDER, contextWindow: m.contextWindow ?? DEFAULT_WINDOW,
-    maxOutputTokens: 32_000, supportsThinking: false, supportsImages: true, supportsVideo: false, costTier: m.free ? 'low' : 'medium',
+    maxOutputTokens: 32_000, supportsThinking: !!m.levels?.length, ...(m.levels?.length ? { maxThinkingLevel: m.levels.at(-1), defaultThinkingLevel: m.auto } : {}),
+    supportsImages: true, supportsVideo: false, costTier: m.free ? 'low' : 'medium',
   }));
 }
 const DEFAULT_WINDOW = 200_000;

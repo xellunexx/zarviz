@@ -501,13 +501,21 @@
   // ---------------------------------------------------------------- Settings
   // A masked key field that opens in place. id: a provider, or a voice service ('fish', 'gemini'). kinds: the kinds of key it takes
   // (Kimi and Xiaomi: a plan key or a pay-per-token key), picked above the field; onsave gets the kind's id.
-  function keyForm(id, label, onsave, kinds = null) {
+  // extra: a second, plain field saved with the key ({ placeholder, aria }: Microsoft's region).
+  function keyForm(id, label, onsave, kinds = null, extra = null) {
     const kind = kinds?.find((x) => x.id === ui.kind[id]) ?? kinds?.[0];
     const name = kind?.label ?? label;
     const input = el('input', { type: 'password', id: `key-${id}`, autocomplete: 'off', spellcheck: false, placeholder: `${name} key`, 'aria-label': `${name} API key`, maxLength: 1000 });
-    const save = () => { const v = input.value.trim(); if (!v) return input.focus(); onsave(v, kind?.id); input.value = ''; closeKey(); };
+    const more = extra ? el('input', { type: 'text', id: `key-${id}-extra`, autocomplete: 'off', spellcheck: false, placeholder: extra.placeholder, 'aria-label': extra.aria, maxLength: 60 }) : null;
+    const save = () => {
+      const v = input.value.trim(), x = more?.value.trim() ?? null;
+      if (!v) return input.focus();
+      if (more && !x) return more.focus();
+      onsave(v, kind?.id, x); input.value = ''; if (more) more.value = ''; closeKey();
+    };
+    more?.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') { e.stopPropagation(); closeKey(); } });
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') { e.stopPropagation(); closeKey(); } });
-    const row = el('div', { className: 'keyform', hidden: ui.key !== id, 'data-anim': `key-${id}` }, el('span', { className: 'px field' }, input), btn('Save', save, { k: `save:${id}` }));
+    const row = el('div', { className: 'keyform', hidden: ui.key !== id, 'data-anim': `key-${id}` }, el('span', { className: 'px field' }, input), more ? el('span', { className: 'px field' }, more) : null, btn('Save', save, { k: `save:${id}` }));
     if (!kinds) return row;
     row.hidden = false; delete row.dataset.anim;
     return el('div', { className: 'keykinds', hidden: ui.key !== id, 'data-anim': `key-${id}` },
@@ -781,7 +789,7 @@
       ) : null,
     ];
   }
-  const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', voicestudio: 'VoiceStudio' };
+  const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', microsoft: 'Microsoft', voicestudio: 'VoiceStudio' };
   function speakingPage() {
     // The service that speaks, each with its own key: Fish Audio's voice is the look's and it has models to pick
     // from; Gemini has a list of voices and two models; VoiceStudio runs on this computer and needs no key.
@@ -801,7 +809,7 @@
         picks('Voice provider', Object.entries(TTS_NAMES), tts, (x) => {
           if (x !== 'voicestudio' && !state[`${x}Key`]) { ui.key = x; note(`Add a ${TTS_NAMES[x]} key to hear me talk.`); } // its key field opens with it
           act(`tts:${x}`);
-        }, 'tts', { fish: 'A voice for each look, acted out with feeling. Billed to your Fish Audio account.', gemini: "Google's voices: pick one of 30. Billed to your Google AI Studio account.", voicestudio: 'The free VoiceStudio app on this computer, in the engine and voices you set up there. Nothing leaves your computer.' }),
+        }, 'tts', { fish: 'A voice for each look, acted out with feeling. Billed to your Fish Audio account.', gemini: "Google's voices: pick one of 30. Billed to your Google AI Studio account.", microsoft: "Microsoft's neural voices (Azure AI Speech): free up to 0.5 million characters a month on the F0 tier. Needs your Speech resource's key and region.", voicestudio: 'The free VoiceStudio app on this computer, in the engine and voices you set up there. Nothing leaves your computer.' }),
         local ? el('div', { className: 'reveal', 'data-anim': 'studio' }, studioRows()) : null,
         local ? el('div', { className: 'reveal', 'data-anim': 'studio-speak' },
           el('p', { className: 'sub', textContent: 'How much it speaks' }),
@@ -812,6 +820,13 @@
           el('span', { className: 'px field select' },
             el('select', { 'aria-label': 'Gemini voice', 'data-k': 'geminivoice', on: { change: (e) => act(`geminivoice:${e.target.value}`) } },
               state.geminiVoices.map((g) => el('option', { value: g.id, textContent: `${g.id} · ${g.style}`, selected: g.id === state.geminiVoice })))),
+        ) : null,
+        tts === 'microsoft' && hasKey && state.microsoftVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'microsoft-voice' },
+          el('p', { className: 'sub', textContent: `Voice for ${state.name}` }),
+          el('span', { className: 'px field select' },
+            el('select', { 'aria-label': 'Microsoft voice', 'data-k': 'microsoftvoice', on: { change: (e) => act(`microsoftvoice:${e.target.value}`) } },
+              state.microsoftVoices.map((v) => el('option', { value: v.id, textContent: v.name, selected: v.id === state.microsoftVoice })))),
+          el('p', { className: 'why wrap', textContent: 'Multilingual voices read Bulgarian and English. Voices with styles act out how a line feels.' }),
         ) : null,
         tts === 'gemini' && hasKey && state.geminiModels?.length ? el('div', { className: 'reveal', 'data-anim': 'gemini-model' },
           el('p', { className: 'sub', textContent: 'Voice model' }),
@@ -830,7 +845,8 @@
           el('span', { className: 'row-btns' },
             link(ui.key === tts ? 'Cancel' : shared ? 'Use another' : hasKey ? 'Change' : 'Add', () => toggleKey(tts), { k: `addkey:${tts}`, aria: hasKey ? `Change the ${T} key` : `Add a ${T} key` }),
             hasKey && !shared && ui.key !== tts ? armed('Remove', 'Confirm', `${tts}key-remove`, `${tts}key_remove`, `Remove the ${T} key`) : null)),
-        local ? null : keyForm(tts, T, (key) => send({ type: `panel_${tts}key`, key }))),
+        local ? null : keyForm(tts, T, (key, kind, region) => send({ type: `panel_${tts}key`, key, ...(region ? { region } : {}) }), null,
+          tts === 'microsoft' ? { placeholder: 'Region, e.g. westeurope', aria: 'Microsoft Speech resource region' } : null)),
     ];
   }
   // Which mic I listen on (from #59, by overspend1): automatic (the system's default, or on a Mac the built-in mic while
@@ -1377,8 +1393,10 @@
       name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
       replies: 'voice', fishKey: true, fishModel: 'drama-3', fishFree: false,
-      // ?tts=gemini: Gemini as the voice, its key saved.
-      tts: new URLSearchParams(location.search).get('tts') === 'gemini' ? 'gemini' : 'fish', geminiKey: new URLSearchParams(location.search).get('tts') === 'gemini', geminiVoice: 'Kore',
+      // ?tts=gemini: Gemini as the voice, its key saved. ?tts=microsoft: Microsoft, no key yet (&mskey: saved).
+      tts: ['gemini', 'microsoft'].includes(q.get('tts')) ? q.get('tts') : 'fish', geminiKey: q.get('tts') === 'gemini', geminiVoice: 'Kore',
+      microsoftKey: q.get('tts') === 'microsoft' && q.has('mskey'), microsoftVoice: 'en-US-AvaMultilingualNeural',
+      microsoftVoices: [['en-US-AvaMultilingualNeural', 'Ava Multilingual · en-US'], ['bg-BG-KalinaNeural', 'Калина · bg-BG'], ['en-US-AriaNeural', 'Aria · en-US · 13 styles']].map(([id, name]) => ({ id, name })),
       geminiVoices: [['Zephyr', 'Bright'], ['Puck', 'Upbeat'], ['Charon', 'Informative'], ['Kore', 'Firm']].map(([id, style]) => ({ id, style })),
       // &shared: speaking with the AI's Gemini key, none saved for the voice.
       geminiShared: new URLSearchParams(location.search).has('shared'), geminiModel: 'gemini-3.8-flash-lite-tts',

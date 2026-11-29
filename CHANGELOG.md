@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Added (after 1fa7378)
+- **Devin effort levels, Max by default where it's free.** Each Devin family (SWE-2, SWE-2 Flash, SWE-2.1, …) is now
+  one model on the Model page, with Jarvis's Effort setting showing the levels Devin lists for it (`parseModels`
+  families).
+  - The automatic level is **max wherever `devin models` marks the max variant Free** (today SWE-2, SWE-2 Flash and
+    SWE-2.1), else medium. It follows Devin's own labels; no family is named in code.
+  - It applies to the chat and to Devin subagents, per slot (`devinLevelFor`). Off is the lowest level.
+  - Levels are read from Devin's list (`devinLevels`), because gg-core reports only `["max"]` for a model registered
+    at runtime.
+  - An older pick naming one variant (`devin/swe-2-flash-medium`) is moved to its family at startup.
+  - How it reaches Devin: a session accepts **one model id per family** (devin 3000.15: `model=swe-2-flash-max` is
+    "Invalid params"; `swe-2-flash-medium` is listed), and the effort is its own `thought_level` setting.
+    `DevinLink` now sets the family's accepted id and then `thought_level`, using the nearest offered level up
+    (`acpChoice`, `nearestLevel`).
+  - Measured on the real Devin: SWE-2 Flash at max answered; the measured turn took 1.4 s, against 2.7 s at medium
+    (one sample each). Before this fix, max was refused.
+- **Microsoft voice (Azure AI Speech), selectable in Settings → Speaking.** `microsoft.mjs` is a speaker engine like
+  Gemini's.
+  - One REST request per sentence to `https://<region>.tts.speech.microsoft.com/cognitiveservices/v1`, a few at a
+    time, with SSML, a User-Agent and `raw-24khz-16bit-mono-pcm`. That's headerless 24 kHz PCM, the speaker's own
+    format, so there's no decoding. Audio is handed on in the order said, and half samples are carried over.
+  - Jarvis's voice cues become `mstts:express-as` styles, only those the chosen voice lists. Sounds are dropped.
+  - The key and region are typed in Settings and saved together in the OS's secret store (`makeCred`). The key check
+    reads the resource's voice list, which feeds the voice picker (multilingual, Bulgarian and English voices) and
+    the style map.
+  - The default voice is `en-US-AvaMultilingualNeural`, which Microsoft lists as recognizing Bulgarian.
+  - Errors say what to do (key and region refused, free allowance used up, voice not in this region), and replies
+    stay text. It never switches to a paid service on its own.
+  - The free tier (F0) is 0.5 million characters a month, about 5,400 replies at the 92 characters per reply
+    measured today.
+  - jarvis-live's Microsoft voice is the unofficial Edge Read Aloud service through `edge-tts`. That library uses
+    one public token built into it plus a clock-based `Sec-MS-GEC` value, and no user credentials (checked in its
+    code). This is the official, keyed route instead.
+  - `keyForm` in the panel takes an optional extra field, used for the region. The panel preview takes
+    `?tts=microsoft`.
+  - Tests: `test/microsoft.test.mjs` (request, SSML and escaping, styles, ordering, errors, stop, credential, voice
+    list, speaker entry, sidecar and panel glue). Not yet run against a real key.
+
 ### Added (after 401977c)
 - **A launcher for Windows: `Start Jarvis.cmd` (double-click), which runs `start-jarvis.ps1`.** It starts this
   checkout's debug build (`showcase/tauri/src-tauri/target/debug/jarvis.exe`), building it first with Git Bash

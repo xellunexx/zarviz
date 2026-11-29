@@ -141,9 +141,50 @@ for (const rule of ['Exec(rm -rf x)', 'Write(C:\\x)', 'Fetch(domain:example.com)
 assert.deepEqual(permissionAnswer({ toolCall: {}, options: [] }), { outcome: { outcome: 'cancelled' } }, 'nothing to pick: cancelled, never allowed');
 assert.ok(DENY.includes('Exec') && DENY.includes('Fetch'));
 
-// `devin models`: one per family, its medium when there is one, in Devin's order.
-assert.deepEqual(parseModels(['Available models', '', 'Adaptive (adaptive)', '  adaptive    Adaptive  [x]', '', 'SWE (swe)', '  swe-1    SWE 1  [x]', '  swe-1-medium    SWE 1 Medium  [x]', '  swe-1-high    SWE 1 High  [x]'].join('\r\n')),
-  [{ id: 'adaptive', name: 'Adaptive' }, { id: 'swe-1-medium', name: 'SWE 1 Medium' }]);
+// `devin models`: a family whose models are <model>-<level> becomes one model with its effort levels (each level's
+// own Devin id); the automatic level is max when Devin marks max Free, else medium. A family that isn't laid out that
+// way (one model, or many different ones like Fusion) is one entry, its medium one when it has one. Devin's order.
+{
+  const list = parseModels(['Available models', '',
+    'Adaptive (adaptive)', '  adaptive    Adaptive  [x]', '',
+    'SWE-2 (swe-2)', '  swe-2-high    SWE-2 High  [262K context, Free]', '  swe-2-medium    SWE-2 Medium  [262K context, Free]', '  swe-2-max    SWE-2 Max  [262K context, Free]', '',
+    'Paid (paid)', '  paid-1-medium    Paid 1 Medium  [200K context, $5 / 1M Input]', '  paid-1-max    Paid 1 Max  [200K context, $25 / 1M Input]', '',
+    'SWE-2.1 (swe-2.1)', '  swe-2-1-medium    SWE-2.1 Medium  [262K context, Free]', '  swe-2-1    SWE-2.1  [262K context, Free]', '  swe-2-1-low    SWE-2.1 Low  [262K context, Free]',
+    '  swe-2-1-max    SWE-2.1 Max  [262K context, Free]', '  swe-2-1-max-lightning    SWE-2.1 Ultrafast Max  [262K context, $5 / 1M Input]', '',
+    'Fusion (fusion)', '  fusion-a-medium-sidekick-x-medium    Fusion A  [200K context, Free]', '  fusion-b-high-sidekick-x-medium    Fusion B  [200K context, Free]', '  fusion-c-low-sidekick-x-high    Fusion C  [200K context, Free]'].join('\r\n'));
+  assert.deepEqual(list.map((m) => m.id), ['adaptive', 'swe-2', 'paid-1', 'swe-2-1', 'fusion-a-medium-sidekick-x-medium']);
+  const swe2 = list[1];
+  assert.equal(swe2.name, 'SWE-2');
+  assert.deepEqual(swe2.levels, ['medium', 'high', 'max'], 'its levels, lowest first');
+  assert.equal(swe2.auto, 'max', 'max is free: the automatic level is max');
+  assert.equal(swe2.free, true);
+  assert.deepEqual(swe2.variants.max, { id: 'swe-2-max', free: true, contextWindow: 262000 });
+  assert.equal(list[2].auto, 'medium', 'max not free: medium');
+  assert.equal(list[2].free, false, 'and the model is shown as not free');
+  assert.deepEqual(list[3].levels, ['low', 'medium', 'max'], 'the paid Ultrafast variant and the bare one are not levels');
+  assert.equal(list[3].auto, 'max');
+  assert.equal(list[0].levels, undefined, 'one model: no levels');
+  assert.equal(list[4].levels, undefined, 'Fusion: one entry, no levels');
+
+  // The Devin id to run for a model at a level: that level's variant, the nearest one up when it has no such level,
+  // the automatic one when no level is given, its lowest for Off (null), and an old variant id kept as it is.
+  const { devinVariant, devinLevels, devinAuto, devinFamilyOf } = await import('../devin.mjs');
+  assert.equal(devinVariant(list, 'devin/swe-2', 'max'), 'swe-2-max');
+  assert.equal(devinVariant(list, 'swe-2', 'medium'), 'swe-2-medium');
+  assert.equal(devinVariant(list, 'swe-2', 'low'), 'swe-2-medium', 'no low: the nearest level up');
+  assert.equal(devinVariant(list, 'swe-2', 'xhigh'), 'swe-2-max');
+  assert.equal(devinVariant(list, 'swe-2', undefined), 'swe-2-max', 'automatic: max');
+  assert.equal(devinVariant(list, 'swe-2', null), 'swe-2-medium', 'Off: its lowest');
+  assert.equal(devinVariant(list, 'devin/swe-2-medium', 'max'), 'swe-2-medium', 'a variant id named outright is kept');
+  assert.equal(devinVariant(list, 'adaptive', 'max'), 'adaptive', 'no levels: the model itself');
+  assert.equal(devinVariant(list, 'unknown-model', 'max'), 'unknown-model');
+  assert.deepEqual(devinLevels(list, 'devin/swe-2-1'), ['low', 'medium', 'max']);
+  assert.deepEqual(devinLevels(list, 'adaptive'), []);
+  assert.equal(devinAuto(list, 'devin/paid-1'), 'medium');
+  assert.equal(devinFamilyOf(list, 'devin/swe-2-flash-medium'), null, 'not in this list');
+  assert.equal(devinFamilyOf(list, 'devin/swe-2-medium'), 'swe-2', 'an old variant id → its model');
+  assert.equal(devinFamilyOf(list, 'swe-2'), 'swe-2');
+}
 
 // On Windows the PATH has devin.cmd (and a sh script) that call the real devin.exe: that .exe is run directly.
 if (process.platform === 'win32') {
@@ -161,8 +202,12 @@ process.env.FAKE_DEVIN_SIGNED_OUT = '1';
 assert.deepEqual(await probeDevin({ bin: process.execPath, args: [fake] }), { ok: false, reason: 'Devin is signed out. Run devin auth login in a terminal.' });
 delete process.env.FAKE_DEVIN_SIGNED_OUT;
 const ready = await probeDevin({ bin: process.execPath, args: [fake] });
-// With each model's context window and whether it's free, from the brackets.
-assert.deepEqual(ready, { ok: true, version: '3000.15.14', models: [{ id: 'adaptive', name: 'Adaptive' }, { id: 'swe-2-1-medium', name: 'SWE-2.1 Medium', contextWindow: 262000, free: true }, { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 High', contextWindow: 200000 }] });
+// With each model's context window and whether it's free, from the brackets; SWE-2.1 as one model with its levels.
+assert.deepEqual(ready, { ok: true, version: '3000.15.14', models: [
+  { id: 'adaptive', name: 'Adaptive' },
+  { id: 'swe-2-1', name: 'SWE-2.1', levels: ['medium', 'high'], auto: 'medium', free: true, contextWindow: 262000,
+    variants: { medium: { id: 'swe-2-1-medium', free: true, contextWindow: 262000 }, high: { id: 'swe-2-1-high', free: true, contextWindow: 262000 } } },
+  { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 High', contextWindow: 200000 }] });
 assert.deepEqual(devinModels(ready), ready.models);
 assert.equal(devinModels({ ok: true }), DEVIN_MODELS);
 
