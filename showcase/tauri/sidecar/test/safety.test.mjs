@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -609,4 +609,55 @@ console.log('safety loophole tests: passed');
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
   console.log('safety (read-only tree) tests: passed');
+}
+
+// Jarvis's own folders (its program and its settings): read-only with a reason of their own, and code that names one is
+// refused too, inline or in a script a command runs. Regression: on 29 Nov Jarvis wrote a script into ~/Jarvis and ran
+// it with node to patch a test in its own source; write_file had refused, but `node patch.js` was only "ask", which runs
+// with Allow prompts skipped.
+{
+  const T = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-self-')));
+  try {
+    const H = nodePath.join(T, 'home'), APP = nodePath.join(T, 'lab', 'jarvis'), DATA = nodePath.join(H, 'Jarvis', 'Data');
+    for (const d of [nodePath.join(APP, 'showcase', 'tauri'), DATA, nodePath.join(H, 'Jarvis', 'Skills'), nodePath.join(H, 'Brain', '_raw')]) fs.mkdirSync(d, { recursive: true });
+    const OWN = 'OWN PROGRAM', MINE = 'OWN DATA';
+    const ro = [nodePath.join(H, 'Brain', '_raw'), { path: APP, why: OWN }, { path: DATA, why: MINE }];
+    const appS = APP.replace(/\\/g, '/'), appBack = APP.replace(/\//g, '\\');
+    // Today's script, as Jarvis wrote it: in ~/Jarvis, naming the file in its source it changed.
+    const patch = nodePath.join(H, 'Jarvis', 'patch-test.js');
+    fs.writeFileSync(patch, `const fs = require('fs');\nconst file = '${appS}/showcase/tauri/sidecar/test/devinrun.test.mjs';\nfs.writeFileSync(file, fs.readFileSync(file, 'utf8') + 'x');\n`);
+    const harmless = nodePath.join(H, 'Jarvis', 'Skills', 'tidy.js');
+    fs.writeFileSync(harmless, "require('fs').readdirSync(process.cwd());\n");
+    const c = (s, o = {}) => classifyCommand(s, H, { exists: fs.existsSync, readOnly: ro, ...o });
+    const failures = [];
+    const want = (what, s, level, reason, o) => { const v = c(s, o); if (v.level !== level || (reason && v.reason !== reason)) failures.push(`${what}: ${s} -> ${v.level} (${v.reason}), wanted ${level}${reason ? ` (${reason})` : ''}`); };
+    want('the 29 Nov script', `node "${patch}"`, BLOCK, OWN);
+    want('a relative script, from its folder', 'node patch-test.js', BLOCK, OWN, { cwd: nodePath.join(H, 'Jarvis') });
+    want('inline node', `node -e "require('fs').writeFileSync('${appS}/x.js', '')"`, BLOCK, OWN);
+    want('inline, Windows backslashes doubled in a string', `node -e "require('fs').writeFileSync('${appBack.replace(/\\/g, '\\\\\\\\')}\\\\x.js', '')"`, BLOCK, OWN);
+    want('powershell writing its settings, from the home folder', 'powershell -NoProfile -Command "Set-Content -Path $env:USERPROFILE\\Jarvis\\Data\\settings.json -Value x"', BLOCK, MINE);
+    want('a ~ path to its settings', 'python -c "open(\'~/Jarvis/Data/memory.json\', \'w\')"', BLOCK, MINE);
+    want('git changing its source', `git -C "${appS}" checkout -- x`, BLOCK, OWN);
+    want('a command started inside its source', 'npm install', BLOCK, OWN, { cwd: APP });
+    want('reading its own log is still fine', `cat "${nodePath.join(DATA, 'logs', 'a.log')}"`, SAFE);
+    want('a script that names none of them: as before', `node "${harmless}"`, ASK);
+    want('a folder whose name only starts the same: not the app', `node -e "require('fs').writeFileSync('${appS}-old/x.js', '')"`, ASK);
+    want('the second brain keeps its own reason', `node -e "require('fs').writeFileSync('${nodePath.join(H, 'Brain', '_raw').replace(/\\/g, '/')}/x.md', '')"`, BLOCK, READ_ONLY_REASON);
+    // Where a command runs can't be told: only the second brain's folders refuse everything then (as before); Jarvis's own
+    // folders don't widen that to every command.
+    if (classifyCommand('cd $DIR && rm x', H, { readOnly: ro.slice(1) }).level !== ASK) failures.push('own folders alone: an unknown folder still asks');
+    // write_file into them: refused with their own reason.
+    const w = (p) => checkWrite(p, H, { readOnly: ro });
+    if (w(nodePath.join(APP, 'showcase', 'x.js')).reason !== OWN) failures.push('write_file into its program');
+    if (w(nodePath.join(DATA, 'notes.md')).reason !== MINE) failures.push('write_file into its settings folder');
+    if (w(nodePath.join(H, 'Documents', 'x.md')).level === BLOCK) failures.push('an ordinary folder is not locked');
+    if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  // The chat and its agents get these folders: the git checkout it runs from (or where it's installed) and its settings.
+  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(side, /\.\.\.\[\.\.\.new Set\(\[gitRoot\(SELF_DIR\) \?\? SELF_DIR, path\.dirname\(process\.execPath\)\]\)\]\.filter\(\(d\) => !containsHome\(d\)\)/, 'its program, never the home folder or above');
+  assert.match(side, /\{ path: DATA_DIR, why: /, 'and its settings and memory');
+  assert.match(side, /workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,/, 'the chat');
+  assert.match(side, /checkWrite: \(p, h, o = \{\}\) => checkWrite\(p, h, \{ \.\.\.o, readOnly: lockedDirs\(\) \}\)/, 'background agents');
+  console.log('safety (own folders) tests: passed');
 }

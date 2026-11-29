@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Security (after e5ff76d)
+- **Jarvis can no longer change its own program or settings.**
+  - On 29 Nov it patched a test in its own source checkout: `write_file` refused the path, so it wrote a script into
+    `~/Jarvis` and ran it with `node`. Commands like that were only "ask", which runs straight away with Allow
+    prompts skipped.
+  - Jarvis's own folders are now read-only to its tools, for the chat and background agents alike, each with a reason
+    of its own: its program (the git checkout it runs from, or where it's installed, never the home folder or above)
+    and its settings and memory (`~/Jarvis/Data`).
+  - Code that names one of those folders is refused too (`namedReadOnly` in safety.mjs). That covers what an
+    interpreter or shell is given inline (`node -e`, `python -c`, `powershell -Command`) and the contents of any
+    script a command runs (`node patch.js`, `-File x.ps1`, `run.bat`). Paths count written out, with `\\` or `/`,
+    or from the home folder (`~`, `$HOME`, `%USERPROFILE%`, `$env:USERPROFILE`).
+  - Measured on that day's real commands: old code "ask" for all of them, new code blocks the patch script, inline
+    writes, `git checkout` in its source and writes to its settings. Reading its own logs still works. `git status`
+    on its own checkout is blocked too.
+  - Second-brain read-only folders behave as before.
+  - The start log lists the locked folders. Tests: `safety (own folders)`.
+
 ### Fixed (after f9c72ce)
 - **Jarvis changed the main model by itself and saved it.** On 29 Nov it moved from OpenAI to Devin after the ChatGPT
   plan ran out, without the user picking Devin, and never went back. Nothing logged it.

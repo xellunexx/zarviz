@@ -118,12 +118,46 @@ export function checkRead(p, home, { recursive = false } = {}) {
 // folder on a disk that ignores case (exFAT, NTFS, a casefold ext4 folder, a network share), where _RAW is _raw.
 export const READ_ONLY_REASON = 'That is raw evidence in your second brain, so it is read-only.';
 const foldCase = (p) => p.toLowerCase();
-/** Whether `p` is in (or is) one of the `readOnly` folders. */
-export function inReadOnly(p, home, readOnly = []) {
-  if (!readOnly?.length) return false;
+// A read-only folder is a path, or { path, why } when it says why (Jarvis's own program and settings).
+const roPath = (d) => (typeof d === 'string' ? d : d?.path ?? '');
+const roWhy = (d) => (typeof d === 'object' && d?.why) || READ_ONLY_REASON;
+/** The `readOnly` folder `p` is in (or is), or null. */
+export function readOnlyHit(p, home, readOnly = []) {
+  if (!readOnly?.length) return null;
   home = slash(home);
   const all = bothOf(norm(p, home)).map(foldCase);
-  return readOnly.some((d) => { const o = norm(d, home); return [o, realOf(o)].map(foldCase).some((r) => all.some((a) => a === r || a.startsWith(r + '/'))); });
+  return readOnly.find((d) => { const o = norm(roPath(d), home); return [o, realOf(o)].map(foldCase).some((r) => all.some((a) => a === r || a.startsWith(r + '/'))); }) ?? null;
+}
+/** Whether `p` is in (or is) one of the `readOnly` folders. */
+export const inReadOnly = (p, home, readOnly = []) => !!readOnlyHit(p, home, readOnly);
+/** Why `p` can't be written: the reason of the read-only folder it's in. */
+const roReason = (p, home, readOnly) => roWhy(readOnlyHit(p, home, readOnly));
+
+// Code that names a read-only folder: inline (node -e, python -c, powershell -Command) or in a script a command runs
+// (node patch.js). What code does with a path can't be told from outside, so naming one is enough to refuse it.
+// Regression: on 29 Nov Jarvis wrote a script into ~/Jarvis and ran it with node to patch its own source, which
+// write_file had refused. Paths are matched written out, with \\ or /, and from the home folder (~, $HOME, %USERPROFILE%).
+const SCRIPT_FILE = /\.(m?js|cjs|ts|py|pyw|rb|pl|php|ps1|psm1|sh|bash|zsh|bat|cmd|vbs|js[ex]?)$/i;
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function namedReadOnly(text, home, readOnly = []) {
+  if (!readOnly?.length || !text) return null;
+  home = slash(home);
+  const t = foldCase(String(text).replace(/\\+/g, '/'));
+  const h = foldCase(home);
+  return readOnly.find((d) => {
+    const o = norm(roPath(d), home);
+    return [o, realOf(o)].map(foldCase).some((r) => {
+      const forms = [r, ...(r.startsWith(h + '/') ? ['~', '$home', '${home}', '%userprofile%', '$env:userprofile', '%homepath%'].map((x) => x + r.slice(h.length)) : [])];
+      return forms.some((f) => new RegExp(escRe(f) + '(?=$|[/"\'\\x60\\s;,)\\]])').test(t));
+    });
+  }) ?? null;
+}
+/** The script files a command runs (node x.js, powershell -File x.ps1, ./x.sh, C:\x\run.bat), found from the folder it
+ *  runs in: their text, small ones only. word: the program as written; args: what follows it. */
+function scriptsRun(word, args, cwd, home) {
+  const at = (a) => { const s = slash(a); return /^~/.test(s) ? norm(s, home) : isAbs(s) ? s : path.join(cwd, s); };
+  const files = [word, ...args].filter((a) => a && !a.startsWith('-') && SCRIPT_FILE.test(a)).map(at);
+  return files.flatMap((f) => { try { const st = fs.statSync(f); return st.isFile() && st.size < 512 * 1024 ? [fs.readFileSync(f, 'utf8')] : []; } catch { return []; } });
 }
 
 /** write_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder that is
@@ -132,7 +166,7 @@ export function inReadOnly(p, home, readOnly = []) {
 export function checkWrite(p, home, { exists = false, own = null, readOnly = [] } = {}) {
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
-  if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, READ_ONLY_REASON), path: abs };
+  if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, roReason(abs, home, readOnly)), path: abs };
   if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a)))) {
     return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
   }
@@ -298,10 +332,19 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const ro = opts.readOnly;
   if (ro?.length) {
     const plain = pathArgs.filter((a) => !a.startsWith('-')), named = ['cp', 'ditto', 'rsync', 'ln', 'install'].includes(name) ? plain.slice(-1) : plain;
-    const hits = (a) => (/[*?[]/.test(a) ? (globHits(a, home, cwd) ?? [a]) : [a]).some((x) => inReadOnly(x.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home, ro));
-    if (named.some(hits) && !looksOnly(name, args, joined, prog)) return verdict(BLOCK, READ_ONLY_REASON);
+    const hitOf = (a) => (/[*?[]/.test(a) ? (globHits(a, home, cwd) ?? [a]) : [a]).map((x) => readOnlyHit(x.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home, ro)).find(Boolean);
+    const named1 = named.map(hitOf).find(Boolean);
+    if (named1 && !looksOnly(name, args, joined, prog)) return verdict(BLOCK, roWhy(named1));
+    // Nor code that names one (namedReadOnly): what an interpreter or shell is given inline (node -e, python -c,
+    // powershell -Command), and any script a command runs. Other programs' paths are checked just above.
+    if (!looksOnly(name, args, joined, prog)) {
+      const scripts = scriptsRun(ws[ws.length - args.length - 1], args, cwd, home);
+      const code = namedReadOnly([...(SHELLS.has(name) || /^(py|pyw|pythonw|nodejs|tsx|ts-node)$/.test(name) ? [joined] : []), ...scripts].join('\n'), home, ro);
+      if (code) return verdict(BLOCK, roWhy(code));
+    }
     // Nor a whole tree that holds one: commands start in the second brain, the folder above _raw.
-    if (!looksOnly(name, args, joined, prog) && treeTargets(name, args, pathArgs, joined, cwd, home).some((t) => ro.some((d) => inReadOnly(d, home, [t])))) return verdict(BLOCK, READ_ONLY_REASON);
+    const tree = looksOnly(name, args, joined, prog) ? null : treeTargets(name, args, pathArgs, joined, cwd, home).map((t) => ro.find((d) => inReadOnly(roPath(d), home, [t]))).find(Boolean);
+    if (tree) return verdict(BLOCK, roWhy(tree));
   }
   if (name === 'diskutil' && /\b(erase\w*|partition\w*|zero\w*|secureErase|reformat|apfs\s+(delete|erase)\w*|unmount\w*|eject)\b/i.test(joined)) return verdict(BLOCK, '`diskutil` would erase or change a disk.');
   if (name === 'dd' && /\bof=/.test(joined)) return verdict(BLOCK, '`dd` writing to a file or disk can wipe it.');
@@ -438,10 +481,10 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   for (const p of parts) {
     let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, readOnly });
     // Where it runs can't be told (cd into a wildcard or a variable): with read-only folders, nothing that changes.
-    if (cwd == null && readOnly?.length && v.level !== SAFE) return verdict(BLOCK, `${READ_ONLY_REASON} I can't tell which folder that runs in, so I won't change anything there.`);
+    if (cwd == null && readOnly?.some((d) => typeof d === 'string') && v.level !== SAFE) return verdict(BLOCK, `${READ_ONLY_REASON} I can't tell which folder that runs in, so I won't change anything there.`);
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     // In a read-only folder only the looking commands run: anything that may change things is refused there.
-    if (v.level !== BLOCK && v.level !== SAFE && cwd != null && inReadOnly(cwd, home, readOnly)) return verdict(BLOCK, READ_ONLY_REASON);
+    if (v.level !== BLOCK && v.level !== SAFE && cwd != null && inReadOnly(cwd, home, readOnly)) return verdict(BLOCK, roReason(cwd, home, readOnly));
     for (const r of redirectTargets(p.text)) {
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
       const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly });

@@ -234,6 +234,18 @@ const brain = () => resolveBrain(config.secondBrain, HOME);
 const brainDir = () => brain()?.root ?? '';
 // Its raw evidence (unedited): never written, moved or deleted by the chat or its agents (safety.mjs).
 const rawDirs = () => { const b = brain(); return b?.raw ? [b.raw] : []; };
+// Jarvis's own program (the git checkout it runs from, or where it's installed) and its settings and memory: its tools
+// never change them (safety.mjs read-only folders, with code that names one refused too). Regression: on 29 Nov it
+// patched its own source by writing a script into ~/Jarvis and running it with node. Never the home folder or above.
+const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
+const gitRoot = (dir) => { for (let d = dir; ; d = path.dirname(d)) { if (existsSync(path.join(d, '.git'))) return d; if (path.dirname(d) === d) return null; } };
+const containsHome = (d) => { const a = path.resolve(d).toLowerCase(), h = path.resolve(os.homedir()).toLowerCase(); return h === a || h.startsWith(a + path.sep); };
+const OWN_DIRS = [
+  ...[...new Set([gitRoot(SELF_DIR) ?? SELF_DIR, path.dirname(process.execPath)])].filter((d) => !containsHome(d))
+    .map((d) => ({ path: d, why: "That's Jarvis's own program, so I won't change it myself. Changes to Jarvis are made from outside it." })),
+  { path: DATA_DIR, why: "That's Jarvis's own settings and memory: I change them only with my own tools, never by writing files or running commands there." },
+];
+const lockedDirs = () => [...rawDirs(), ...OWN_DIRS];
 const brainSkills = () => setExtraSkillsDir(() => brain()?.skills ?? '');
 brainSkills();
 // Hybrid models (route.mjs): while a heavy job runs on its own model, config.provider and config.model hold that model
@@ -769,7 +781,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   watchClicks: (on) => send({ type: 'watch_clicks', on: !!on }),
   onInkGone: (why) => logLine('ink_gone', { why }),
   askShell: (msg) => shellCall(msg),
-  workdir: WORKDIR, fileDir: brainDir, readOnly: rawDirs,
+  workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
@@ -794,9 +806,9 @@ let turnImage = null; // the picture sent with the request being answered, for s
 const skillsUsed = new Set(); // skills followed during the request being answered (the learning pass may improve one)
 const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
-  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
+  safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: rawDirs, image: () => turnImage,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -3395,7 +3407,7 @@ overlays();
 sendKeys();
 send({ type: 'login_item' });
 if (MAC) send({ type: 'notch_screen' });
-logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model });
+logLine('start', { version: VERSION, platform: process.platform, ...(LINUX ? { session: SESSION } : {}), model: config.model, locked: OWN_DIRS.map((d) => d.path) });
 // Windows 11: the tray icon is shown next to the clock once (wintray.mjs); after that, hiding it again is up to them.
 // Explorer adds its entry a moment after the icon appears, so it's looked for a few times.
 if (process.platform === 'win32' && process.env.JARVIS_EXE && !config.trayShown) {

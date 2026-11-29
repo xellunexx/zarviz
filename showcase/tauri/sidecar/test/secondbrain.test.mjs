@@ -123,7 +123,8 @@ for (const p of ['.env', '.env.local', path.join(brain, '.env')]) {
 assert.notEqual(checkRead(resolveAt('_context/index.md', brain), HOME).level, BLOCK, 'ordinary notes can be read');
 
 // ---------- _raw is read-only (the chat's file tools and commands) ----------
-assert.match(side, /readOnly: rawDirs,/, 'the chat passes _raw as read-only to its tools');
+assert.match(side, /readOnly: lockedDirs,/, 'the chat passes _raw as read-only to its tools');
+assert.match(side, /const lockedDirs = \(\) => \[\.\.\.rawDirs\(\), \.\.\.OWN_DIRS\];/, '_raw among the locked folders (with Jarvis\'s own)');
 assert.match(side, /const rawDirs = \(\) => \{ const b = brain\(\); return b\?\.raw \? \[b\.raw\] : \[\]; \};/, 'the raw folder in use, not a guess');
 assert.match(side, /setExtraSkillsDir\(\(\) => brain\(\)\?\.skills \?\? ''\)/, 'skills from <agents>/skills in use');
 {
