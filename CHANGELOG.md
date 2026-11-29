@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed (after 62a824b)
+- **The chat never switched from a used-up ChatGPT plan to the saved OpenAI API key.** gg-core serves the API key
+  instead of the plan once the plan is marked used up (`AuthStorage.markUsageExhausted`), and goes back to the plan
+  when the mark lapses. GG Coder marks it when the plan refuses a turn (ggcoder `agent-session.js`); Jarvis's chat
+  never did, so every request kept going to the refused plan. This predates the Devin work.
+  - Seen: two `gpt-6-luna` requests refused with "ChatGPT usage limit reached" while a working API key was saved
+    (the same key answered "OK" when called directly).
+  - Now, when a turn on the plan fails with a hard usage stop ("usage limit reached"), a 402, or a 403 "ChatGPT plan
+    use isn't available", and an API key is saved, the plan is marked used up until its reset (15 minutes when the
+    error gives none, gg-core's default). The agent is rebuilt and the turn is retried once on the key, quietly:
+    the same model answers, so there's no "X hit its limit" handoff note. Logged as `plan_out`.
+  - What doesn't switch: a plain 429 (it may be a short rate limit and must not move anyone onto a billed key), or a
+    refusal while the key was already in use (both are out, so the error shows).
+  - The rule is `limits.mjs` `planOutSwitch`, with cases in `test/limits.test.mjs`. That test failed before the fix
+    ("planOutSwitch is not a function").
+  - Replayed against the real services on a copy of the key store: the plan was refused (ProviderError 429 "ChatGPT
+    usage limit reached", no reset time), `planOutSwitch` said switch, and the retry on the API key answered "OK".
+
 ### Fixed (after b605022)
 - **A restart dropped Devin as the brain.** At startup, Jarvis checked the saved model before Devin's check had run.
   The Devin model wasn't in the menu yet, so `ensureModel` saved another signed-in provider's model over it.

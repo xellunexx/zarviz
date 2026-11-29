@@ -51,7 +51,7 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
-import { becauseOf, createLimits, firstFree, isQuota, limitFrom, untilWords } from './limits.mjs';
+import { becauseOf, createLimits, firstFree, isQuota, limitFrom, planOutSwitch, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
@@ -661,7 +661,8 @@ function routeForTurn(text) {
   const was = getModel(prev.split(':').slice(1).join(':'))?.name ?? prev;
   // Why the model they hoped for isn't answering: its limit, or it can't be used (sign-in, key, reach, not on the account).
   const because = (kind, from, untilText) => (isQuota(kind) ? { reason: 'limit', from, untilText } : { reason: 'unavailable', from, untilText, because: becauseOf(kind) });
-  if (retryInfo) return because(retryInfo.kind, retryInfo.from, retryInfo.untilText);
+  // A quiet retry (the ChatGPT plan ran out and the same model goes on, on the API key) has nothing to hand over.
+  if (retryInfo) return retryInfo.quiet ? null : because(retryInfo.kind, retryInfo.from, retryInfo.untilText);
   if (skipped.length && pick.spec !== prev) {
     const sk = skipped[0], info = limits.infoFor(sk);
     return because(info?.kind ?? 'limit', modelName(sk.model), untilWords(info?.until));
@@ -1669,7 +1670,21 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.
-    const lim = controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
+    // The ChatGPT plan ran out while an OpenAI API key is saved too (limits.mjs planOutSwitch): the plan is marked used
+    // up until its reset, so gg-core serves the key from the next request on, and this turn is retried once on it,
+    // quietly (the same model answers). The plan comes back by itself when the mark lapses.
+    const dual = dualAuthProvider(config.provider);
+    const out = retryCount === 0 && !controller.signal.aborted && !stalled ? planOutSwitch({
+      dual, route: agentRoute, accountId: credsAccountId, err,
+      hasKey: !!dual && await auth.hasCredentials(dual.provider).catch(() => false),
+    }) : null;
+    if (out) {
+      await auth.markUsageExhausted(out.oauthKey, out.resetsAt);
+      agent = null;
+      logLine('plan_out', { provider: config.provider, model: config.model, until: out.resetsAt ? new Date(out.resetsAt * 1000).toISOString() : 'about 15 min' });
+      retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
+    }
+    const lim = out || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
       // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
       limits.mark(lim.kind === 'missing' ? `${config.provider}:${config.model}` : config.provider, lim.until, lim.kind);

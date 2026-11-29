@@ -133,4 +133,36 @@ assert.equal(untilWords(new Date(2026, 10, 16, 9, 5).getTime() + 24 * HOUR, now)
 assert.equal(untilWords(new Date(2026, 10, 16, 0, 0).getTime(), now), '12:00 am');
 assert.equal(untilWords(NaN, now), '');
 
+// The ChatGPT plan ran out while an OpenAI API key is saved too: switch this turn to the key (GG Coder's rule,
+// agent-session.js). Only a hard usage stop, a 402 or a 403 "plan use isn't available" counts; a plain 429 may be a
+// short rate limit and must not move anyone onto a billed key. Only while the plan is the credential in use (it
+// carries an accountId): if the key was already in use, the same error means both are out.
+{
+  const { planOutSwitch } = await import('../limits.mjs');
+  const dual = { provider: 'openai', oauthKey: 'openai-chatgpt' };
+  const plan = { dual, route: 'api', accountId: 'acct-1', hasKey: true };
+  const usage = err('ChatGPT usage limit reached', { statusCode: 429, resetsAt: 1_800_000_000 });
+  assert.deepEqual(planOutSwitch({ ...plan, err: usage }), { oauthKey: 'openai-chatgpt', resetsAt: 1_800_000_000 }, 'the plan is out: mark it until its reset');
+  assert.deepEqual(planOutSwitch({ ...plan, err: err('Payment required', { statusCode: 402 }) }), { oauthKey: 'openai-chatgpt', resetsAt: undefined }, 'a 402 billing stop');
+  assert.ok(planOutSwitch({ ...plan, err: err("ChatGPT plan use isn't available for this workspace", { statusCode: 403 }) }), 'a plan the account can\'t use');
+  assert.equal(planOutSwitch({ ...plan, err: err('429 Too Many Requests', { statusCode: 429 }) }), null, 'a plain rate limit: no switch to a billed key');
+  assert.equal(planOutSwitch({ ...plan, err: err('Forbidden', { statusCode: 403 }) }), null, 'another 403');
+  assert.equal(planOutSwitch({ ...plan, accountId: undefined, err: usage }), null, 'the key was already in use: both are out, the error shows');
+  assert.equal(planOutSwitch({ ...plan, hasKey: false, err: usage }), null, 'no key saved: nothing to switch to');
+  assert.equal(planOutSwitch({ ...plan, dual: undefined, err: usage }), null, 'a provider with one way to sign in');
+  assert.equal(planOutSwitch({ ...plan, route: 'claude-code', err: usage }), null, 'not the API route');
+  assert.equal(planOutSwitch({ ...plan, err: undefined }), null);
+}
+
+// sidekick.mjs runs at import, so its glue is read as text: on a failed turn the plan is marked used up and the turn is
+// retried once, quietly (the same model answers, so no "X hit its limit" handoff note), before backup models are tried.
+{
+  const fs = await import('node:fs');
+  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(side, /const out = retryCount === 0 && !controller\.signal\.aborted && !stalled \? planOutSwitch\(\{/, 'checked on a first failure only');
+  assert.match(side, /await auth\.markUsageExhausted\(out\.oauthKey, out\.resetsAt\)/, 'the plan is marked used up');
+  assert.match(side, /info: \{ text, quiet: true,/, 'and the turn is retried quietly');
+  assert.match(side, /if \(retryInfo\) return retryInfo\.quiet \? null : because\(/, 'a quiet retry gets no handoff note');
+}
+
 console.log('limits tests: passed');

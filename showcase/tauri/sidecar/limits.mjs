@@ -82,6 +82,24 @@ export const becauseOf = (kind) => ({
 /** Is it the user's quota (their limit, or out of credit) as opposed to a platform fault? */
 export const isQuota = (kind) => kind === 'limit' || kind === 'credit';
 
+/**
+ * A provider signed in two ways (gg-core's dual auth: OpenAI's ChatGPT plan and an OpenAI API key): when the plan runs
+ * out, gg-core serves the key once the plan is marked used up (AuthStorage.markUsageExhausted), and goes back to the
+ * plan when the mark lapses. This says whether a failed turn should do that: → { oauthKey, resetsAt } to mark, or null.
+ * GG Coder's rule (ggcoder agent-session.js): a hard usage stop ("usage limit reached"), a 402 billing stop, or a 403
+ * "ChatGPT plan use isn't available" counts; a plain 429 doesn't, as it may be a short rate limit and must not move
+ * anyone onto a billed key. Only while the plan is the credential in use (it carries an accountId; the key doesn't):
+ * if the key was already in use, the same error means both are out and the error is shown.
+ * dual: gg-core's dualAuthProvider(provider); route: the chat's agent route; hasKey: an API key is saved.
+ */
+export function planOutSwitch({ dual, route, accountId, hasKey, err }) {
+  if (!dual || route !== 'api' || !accountId || !hasKey || !(err instanceof Error)) return null;
+  const msg = String(err.message ?? '');
+  const out = /usage limit reached/i.test(msg) || err.statusCode === 402
+    || (err.statusCode === 403 && /ChatGPT plan use isn't available/i.test(msg));
+  return out ? { oauthKey: dual.oauthKey, resetsAt: err.resetsAt } : null;
+}
+
 /** The platforms (key: the provider) and single models (key: 'provider:model') that can't be used now, until when. */
 export function createLimits({ now = () => Date.now() } = {}) {
   const until = new Map(), kinds = new Map();
