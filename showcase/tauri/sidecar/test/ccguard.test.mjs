@@ -44,5 +44,44 @@ try {
   assert.deepEqual(deny, { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: OWN } });
   const pass = await matcher.hooks[0]({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 't2' }, 't2', { signal: new AbortController().signal });
   assert.deepEqual(pass, {});
+
+  // Review fixes (29 Nov). Every tool that carries a command is checked, not a list of names: Monitor runs one too.
+  const full = { ...opts, project, access: 'full' }, edit = { ...opts, project, access: 'edit' };
+  const gf = (name, input) => guardClaudeTool(name, input, full), ge = (name, input) => guardClaudeTool(name, input, edit);
+  assert.equal(gf('Monitor', { command: `node -e "require('fs').writeFileSync('${slashed(data)}/x.json', '')"` }), OWN, 'Monitor with code naming a locked folder');
+  assert.match(gf('Monitor', { command: 'claude auth logout' }) ?? '', /never run it/);
+  assert.match(gf('SomeNewTool', { command: 'claude purge' }) ?? '', /never run it/, 'any tool with a command');
+  // Edit files: no commands at all, whatever the tool.
+  for (const [name, input] of [['Bash', { command: 'npm test' }], ['PowerShell', { command: 'Get-ChildItem' }], ['Monitor', { command: 'npm run watch' }]]) {
+    assert.match(ge(name, input) ?? '', /Commands are off for this run/, name);
+  }
+  assert.equal(gf('Bash', { command: 'npm test' }), null, 'full access: an ordinary command runs');
+  // A Claude Code session that would outlive the run.
+  assert.match(gf('Bash', { command: 'claude --bg "keep fixing things"' }) ?? '', /outlives this run/);
+  assert.match(gf('Bash', { command: 'claude --remote-control' }) ?? '', /outlives this run/);
+  // Tools that schedule work for later, after this run's yes.
+  for (const name of ['CronCreate', 'RemoteTrigger', 'ScheduleWakeup']) assert.match(gf(name, {}) ?? '', /after this run/, name);
+  // Paths: \\?\ and \\.\ prefixes, ~ from the home folder, and the folder the hook says the call runs in.
+  assert.equal(gf('Edit', { file_path: `\\\\?\\${path.join(data, 'settings.json')}` }), OWN, '\\\\?\\ prefix');
+  assert.equal(gf('Edit', { file_path: `\\\\.\\${path.join(data, 'settings.json')}` }), OWN, '\\\\.\\ prefix');
+  assert.equal(gf('Write', { file_path: '~/Jarvis/Data/x.json' }), OWN, '~ is the home folder');
+  // Searching: never the whole home folder, and never a pattern into a secrets folder.
+  assert.match(gf('Grep', { pattern: 'BEGIN', path: home }) ?? '', /Searching all of/);
+  assert.match(gf('Grep', { pattern: 'BEGIN', path: path.join(home, 'code'), glob: '../.ssh/*' }) ?? '', /passwords or keys/);
+  assert.match(gf('Glob', { pattern: '.ssh/*', path: home }) ?? '', /passwords or keys|Searching all of/);
+  assert.equal(gf('Glob', { pattern: 'src/**/*.js', path: project }), null);
+  // Claude Code's own settings and trust records: never written by a run (hooks there run commands later).
+  for (const p of [path.join(home, '.claude', 'settings.json'), path.join(home, '.claude.json')]) {
+    assert.match(gf('Write', { file_path: p }) ?? '', /Claude Code's own settings/, p);
+    assert.match(ge('Edit', { file_path: p }) ?? '', /Claude Code's own settings/, p);
+  }
+  // Edit files: only inside the project folder; full access may write elsewhere (minus the hard blocks).
+  assert.match(ge('Write', { file_path: path.join(home, 'notes.txt') }) ?? '', /only inside the project folder/);
+  assert.equal(ge('Write', { file_path: path.join(project, 'notes.txt') }), null);
+  assert.equal(gf('Write', { file_path: path.join(home, 'notes.txt') }), null);
+  // The hook takes the folder the call runs in from the hook's own input.
+  const [m2] = preToolUseHook(full);
+  const moved = await m2.hooks[0]({ tool_name: 'Write', tool_input: { file_path: 'x.json' }, cwd: data }, 't3', { signal: new AbortController().signal });
+  assert.equal(moved.hookSpecificOutput?.permissionDecisionReason, OWN, 'relative to the hook input cwd');
 } finally { fs.rmSync(T, { recursive: true, force: true }); }
 console.log('ccguard ok');

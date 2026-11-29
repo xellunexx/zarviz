@@ -427,9 +427,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const ro = config.readOnly?.() ?? [];
     const named = namedReadOnly(brief, home, ro);
     if (named) throw new Error(`The brief names a folder no coding tool may change. ${named.why ?? READ_ONLY_REASON}`);
-    const where = folder ? checkProjectFolder(String(folder), home, { readOnly: ro }) : null;
-    if (where?.level === 'block') throw new Error(where.reason);
     let a = cont ? agents.get(String(cont)) : null;
+    const candidate = folder ? String(folder) : a?.project ?? null;
+    let where = candidate ? checkProjectFolder(candidate, home, { readOnly: ro }) : null;
+    if (where?.level === 'block') throw new Error(where.reason);
     if (cont && (!a || a.type !== 'claude_code')) throw new Error(`No Claude Code run ${cont}. The ids are in the Agents part of the live state.`);
     if (a && (a.state === 'working' || a.state === 'waiting')) throw new Error(`${a.id} is still going: use tell_agent to steer it.`);
     if (a) Object.assign(a, { brief, runs: (a.runs ?? 1) + 1, result: null, reason: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
@@ -441,7 +442,11 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     }
     const words = String(config.userWords?.() ?? '').trim();
     if (words) a.request = words;
-    const project = where?.path ?? a.project ?? a.dir, model = modelName ? String(modelName) : null;
+    if (!where) {
+      where = checkProjectFolder(a.dir, home, { readOnly: ro });
+      if (where.level === 'block') throw new Error(where.reason);
+    }
+    const project = where.path, model = modelName ? String(modelName) : null;
     Object.assign(a, {
       project, access, ccModel: model, returns: RETURNS.includes(returns) ? returns : 'answer',
       state: 'waiting', told: false, started: now(), workMs: 0, workFrom: null, turns: 0, tokens: { in: 0, out: 0 }, costUsd: null,
@@ -458,7 +463,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   // The answer to a run's start question. A no always counts. A yes counts from its row, or from the chat only when the
   // user's own words this turn, after the question, say yes (userYes), and with two runs waiting, name this one.
   async function answerStart(a, allow, via) {
+    if (a.ask?.claimed) return { error: `${a.id} was already answered.` };
     if (!allow) {
+      a.ask.claimed = true;
       Object.assign(a, { state: 'stopped', reason: 'Not started: you said no', ask: null, ended: now(), told: true });
       await record(a); tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason });
       return { started: false };
@@ -470,6 +477,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       const named = w.includes(a.id.toLowerCase()) || a.title.toLowerCase().split(/\W+/).filter((x) => x.length >= 4).some((x) => w.includes(x));
       if (others.length && !named) return { error: `Two Claude Code runs are waiting for a yes: ask ${userName} which one (or they press Start on its row).` };
     }
+    // The master switch, turned off since the question: nothing starts (the question stays for when it's back on).
+    if (!config.allowActions()) return { error: actionsOff };
+    a.ask.claimed = true;
+    const release = () => { if (a.ask) a.ask.claimed = false; };
     const fail = async (reason) => {
       Object.assign(a, { state: 'failed', reason, ask: null, ended: now(), told: false });
       await record(a); tell('fail', a); log('agent_end', { id: a.id, state: a.state, reason });
@@ -478,7 +489,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     let cc;
     try { cc = await claudeCodeReady(); } catch (e) { return fail(e.message); }
     const busy = running().length;
-    if (busy >= LIMITS.running) return { error: `${busy} agents are already working, and ${LIMITS.running} at once is the most. It stays waiting: say yes again when one is done.` };
+    if (busy >= LIMITS.running) return (release(), { error: `${busy} agents are already working, and ${LIMITS.running} at once is the most. It stays waiting: say yes again when one is done.` });
     const md = { provider: 'anthropic', model: a.ccModel ?? undefined, route: 'claude-own', cc: { executable: cc.executable }, own: { trusted: trustedByClaudeCode(a.project, claudeJson()) } };
     Object.assign(a, { ask: null, state: 'working', told: true, workFrom: now() });
     let before = '';

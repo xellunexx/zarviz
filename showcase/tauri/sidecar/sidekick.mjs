@@ -11,7 +11,7 @@ import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
-import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
+import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
@@ -256,6 +256,9 @@ let routed = null, defaultPick = null;
 let chosen = null;
 let turnWords = ''; // what they said this turn, verbatim: attached to every handoff (route, agents)
 let turnAt = 0; // when those words came: a yes counts only for a question asked before them (a Claude Code run's start)
+// Requests sent by a button Jarvis drew (ink ask): their words are Jarvis's, so they never count as the user's yes.
+const inkAsks = new Set();
+let turnFromInk = false;
 const saveConfig = () => writeJson(CONFIG_PATH, savedMain({ config, chosen, routed, defaultPick }), { backup: true });
 if (brainMigrated) saveConfig();
 
@@ -813,7 +816,7 @@ const agents = createAgents({
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
-    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
+    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -821,7 +824,7 @@ const agents = createAgents({
 tools.push(...agents.tools);
 // Claude Code's and Antigravity's management commands, and an agent chat opened in Antigravity (codetools.mjs): each
 // change asked every time, Skip Allow prompts or not; folders checked like a Claude Code run's.
-tools.push(...createCodeTools({ ask, isYes, userName, checkFolder: (d) => checkProjectFolder(d, HOME, { readOnly: lockedDirs() }) }));
+tools.push(...createCodeTools({ ask, isYes, userName, allowActions: () => !!config.allowActions, named: (t) => { const d = namedReadOnly(t, HOME, lockedDirs()); return d ? d.why ?? READ_ONLY_REASON : null; }, checkFolder: (d) => checkProjectFolder(d, HOME, { readOnly: lockedDirs() }) }));
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -1250,7 +1253,7 @@ function onInkButton(part) {
   if (!a) return;
   const v = checkDrawAction({ kind: 'button', action: a });
   if (v.level !== SAFE) return console.error('ink button blocked:', v.reason);
-  if (a.do === 'ask') enqueue(a.value.slice(0, 600), { interrupt: true });
+  if (a.do === 'ask') { const text = a.value.slice(0, 600); inkAsks.add(text); enqueue(text, { interrupt: true }); }
   else if (a.do === 'open') openUrl(a.value);
   else if (a.do === 'copy') ink.copy(a.value);
 }
@@ -1617,6 +1620,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   turnAt = Date.now();
+  turnFromInk = inkAsks.delete(String(text));
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.

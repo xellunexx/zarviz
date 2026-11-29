@@ -30,6 +30,11 @@ const e = claudeOwnOptions({ a: { ...a, access: 'edit' }, md, common, home });
 assert.equal(e.own.access, 'edit');
 assert.match(e.system, /Commands are off for this run/);
 assert.equal(claudeOwnOptions({ a: { ...a, access: 'root' }, md, common, home }).own.access, 'edit');
+// The guard knows the access level and the project folder (review fix, 29 Nov).
+const hook = (opts, name, input) => opts.own.guard[0].hooks[0]({ tool_name: name, tool_input: input });
+assert.match((await hook(e, 'Bash', { command: 'npm test' })).hookSpecificOutput?.permissionDecisionReason ?? '', /Commands are off/);
+assert.deepEqual(await hook(o, 'Bash', { command: 'npm test' }), {}, 'full access: an ordinary command runs');
+assert.match((await hook(e, 'Write', { file_path: path.join(home, 'elsewhere.txt') })).hookSpecificOutput?.permissionDecisionReason ?? '', /only inside the project folder/);
 // It takes messages after its turn, like the other CLI routes.
 assert.equal(steersAfterTurn('claude-own'), true);
 

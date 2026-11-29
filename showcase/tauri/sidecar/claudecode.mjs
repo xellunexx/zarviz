@@ -368,9 +368,12 @@ function sdkOptions(o, resume, link) {
 // The user's own Claude Code does the task: its tools, its prompt, their skills, plugins, MCP servers and CLAUDE.md,
 // signed in its own way. Jarvis adds only its plan and finish tools (through the bridge) and the guard hook
 // (ccguard.mjs). access: 'edit' (edits go through, the shell is refused) or 'full' (every permission check skipped).
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash', 'Monitor']);
+// Refused outright (review fix, 29 Nov): an allow rule in the user's or a trusted project's settings decides before
+// canUseTool is asked. Both levels: the tools that set work going after the run.
+const LATER_TOOLS = ['CronCreate', 'CronDelete', 'RemoteTrigger', 'ScheduleWakeup'];
 const NOT_PASSED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR'];
-export function ownSdkOptions({ access, cwd, model, append = '', trusted = false, guard = [], bridge, executable, abortController, stderr }) {
+export function ownSdkOptions({ access, cwd, model, append = '', trusted = false, guard = [], bridge, executable, abortController, stderr, resume }) {
   const env = { ...process.env };
   for (const k of NOT_PASSED) delete env[k];
   const full = access === 'full';
@@ -383,6 +386,7 @@ export function ownSdkOptions({ access, cwd, model, append = '', trusted = false
     mcpServers: { [MCP_SERVER]: bridge.config },
     allowedTools: bridge.allowedTools(),
     permissionMode: full ? 'bypassPermissions' : 'acceptEdits',
+    disallowedTools: [...LATER_TOOLS, ...(full ? [] : [...SHELL_TOOLS])],
     ...(full ? { allowDangerouslySkipPermissions: true } : {}),
     canUseTool: async (name, toolInput) => (!full && SHELL_TOOLS.has(name)
       ? { behavior: 'deny', message: 'Commands are off for this run (Edit files only). Say so in finish if the task needs them.' }
@@ -393,6 +397,7 @@ export function ownSdkOptions({ access, cwd, model, append = '', trusted = false
     env,
     ...(abortController ? { abortController } : {}),
     ...(stderr ? { stderr } : {}),
+    ...(resume ? { resume } : {}),
   };
 }
 /** Whether Claude Code already trusts this folder (its ~/.claude.json entry has the trust dialog accepted). */
@@ -401,10 +406,10 @@ export function trustedByClaudeCode(dir, claudeJson, platform = process.platform
   const want = key(dir);
   return Object.entries(claudeJson?.projects ?? {}).some(([k, v]) => key(k) === want && v?.hasTrustDialogAccepted === true);
 }
-function ownOptions(o, link) {
+function ownOptions(o, resume, link) {
   const bridge = createToolBridge({ tools: o.tools ?? [], signal: () => link.signal, onEvent: (event) => link.onEvent?.(event) });
   const abortController = new AbortController();
-  return { bridge, abortController, options: ownSdkOptions({ ...o.own, cwd: o.cwd, model: o.model, append: o.system ?? '', bridge, executable: o.executable, abortController, stderr: (d) => link.stderr?.(d) }) };
+  return { bridge, abortController, options: ownSdkOptions({ ...o.own, cwd: o.cwd, model: o.model, append: o.system ?? '', bridge, executable: o.executable, abortController, stderr: (d) => link.stderr?.(d), resume }) };
 }
 
 /** Starts a spare for a next request with these options, unless one is already waiting for exactly that. */
@@ -442,7 +447,7 @@ async function* claudeCodeLoop(messages, o) {
   let run, input, q, warmUsed = false;
   const begin = async (s) => {
     const fresh = {};
-    run = s ?? { link: fresh, ...(o.own ? ownOptions(o, fresh) : sdkOptions(o, o.resume, fresh)) };
+    run = s ?? { link: fresh, ...(o.own ? ownOptions(o, o.resume, fresh) : sdkOptions(o, o.resume, fresh)) };
     Object.assign(run.link, link);
     input = new Channel();
     input.push(toSdkUserMessage(first));

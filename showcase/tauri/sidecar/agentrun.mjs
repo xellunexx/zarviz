@@ -78,7 +78,7 @@ export function claudeOwnOptions({ a, md, common, home = os.homedir() }) {
   return {
     ...common, model: md.model ?? undefined, maxTurns: undefined, transformContext: undefined,
     system: claudeCodeNote({ userName: a.userName, project: cwd, access }), executable: md.cc.executable, cwd,
-    own: { access, trusted: !!md.own?.trusted, guard: preToolUseHook({ home, cwd, readOnly: a.readOnly ?? [] }) },
+    own: { access, trusted: !!md.own?.trusted, guard: preToolUseHook({ home, cwd, project: cwd, access, readOnly: a.readOnly ?? [] }) },
   };
 }
 /** Claude Code ended without finish: its last words as the result (an outcome under 90 characters, a report under

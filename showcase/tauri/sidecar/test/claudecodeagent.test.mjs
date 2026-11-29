@@ -27,9 +27,9 @@ const fork = (runner, args, opts) => {
   return c;
 };
 const CC = { executable: 'C:/Users/k/.local/bin/claude.exe', loggedIn: true, version: '2.1.329' };
-let cc = CC, yes = () => false, words = '';
+let cc = CC, yes = () => false, words = '', actionsOn = true;
 const config = {
-  model: async () => ({ provider: 'anthropic', model: 'm1', route: 'api' }), creds: async () => ({}), allowActions: () => true, skipAllow: () => true,
+  model: async () => ({ provider: 'anthropic', model: 'm1', route: 'api' }), creds: async () => ({}), allowActions: () => actionsOn, skipAllow: () => true,
   image: () => null, open: async () => {}, reveal: async () => {}, readOnly: () => [{ path: DATA, why: OWN }],
   claudeCode: async () => cc, userYes: (askedAt) => yes(askedAt), userWords: () => words,
 };
@@ -122,6 +122,46 @@ assert.equal(e.state, 'failed');
 assert.equal(children.length, 3);
 cc = CC;
 
+// Review fixes (29 Nov). One answer per question: two Starts make one run; a no and a yes at once never both count.
+{
+  const r1 = await mgr.start({ type: 'claude_code', title: 'Race one', brief: 'Race.', folder: project });
+  const before = children.length;
+  const [x, y] = await Promise.all([mgr.answer(r1.id, true), mgr.answer(r1.id, true)]);
+  assert.equal(children.length, before + 1, 'two Starts: one run');
+  assert.deepEqual([x.started, y.error ? 'answered' : y.started], [true, 'answered']);
+  const r2 = await mgr.start({ type: 'claude_code', title: 'Race two', brief: 'Race.', folder: project });
+  const [no, late] = await Promise.all([mgr.answer(r2.id, false), mgr.answer(r2.id, true)]);
+  assert.deepEqual(no, { started: false });
+  assert.ok(late === false || /already answered/.test(late.error ?? ''), `the late yes is refused: ${JSON.stringify(late)}`);
+  assert.equal(r2.state, 'stopped');
+  assert.equal(children.length, before + 1, "a yes after Don't starts nothing");
+  mgr.stop(r1.id);
+  await new Promise((res) => setTimeout(res, 50));
+  const r3 = await mgr.start({ type: 'claude_code', title: 'Race three', brief: 'Race.', folder: project });
+  const [yes3, no3] = await Promise.all([mgr.answer(r3.id, true), mgr.answer(r3.id, false)]);
+  assert.equal(yes3.started, true);
+  assert.match(no3.error ?? '', /already answered/);
+  assert.notEqual(r3.reason, 'Not started: you said no');
+  mgr.stop(r3.id);
+  await new Promise((res) => setTimeout(res, 50));
+}
+// The Allow File Edits & Commands switch, turned off after the question: the yes doesn't start it.
+{
+  const r = await mgr.start({ type: 'claude_code', title: 'Switch off', brief: 'Switch.', folder: project });
+  const before = children.length;
+  actionsOn = false;
+  assert.match((await mgr.answer(r.id, true)).error ?? '', /Allow File Edits & Commands/);
+  assert.equal(r.state, 'waiting');
+  assert.equal(children.length, before);
+  actionsOn = true;
+  await mgr.answer(r.id, false);
+}
+// Carrying on a run: the folder it will use is checked again, also the one saved in its record.
+{
+  d2.project = DATA; // as if its .agent.json had been changed
+  await assert.rejects(mgr.start({ type: 'claude_code', title: 'Bump versions', brief: 'Again.', continue: d2.id }), new RegExp(OWN));
+}
+
 // Its own limits: no turn cap of ours, 15 minutes without news before it counts as stuck, 2 hours of work.
 {
   const run = children[0];
@@ -174,9 +214,13 @@ cc = CC;
 // agent news, jobs and reminders have no words of theirs, and a Live call isn't a request. Claude Code is looked up fresh.
 {
   const side = fs.readFileSync(process.env.SIDEKICK_FILE ?? new URL('../sidekick.mjs', import.meta.url), 'utf8');
-  assert.match(side, /userYes: \(askedAt\) => busy && !!turnWords && turnAt > \(askedAt \?\? 0\) && \(isYes\(turnWords\) \|\| \/\^\\s\*start\\b\/i\.test\(turnWords\)\)/);
-  assert.match(side, /turnWords = news \|\| intro \|\| String\(text\)\.startsWith\('\('\) \? '' : String\(text\);\r?\n  turnAt = Date\.now\(\);/);
+  assert.match(side, /userYes: \(askedAt\) => busy && !!turnWords && !turnFromInk && turnAt > \(askedAt \?\? 0\) && \(isYes\(turnWords\) \|\| \/\^\\s\*start\\b\/i\.test\(turnWords\)\)/);
+  assert.match(side, /turnWords = news \|\| intro \|\| String\(text\)\.startsWith\('\('\) \? '' : String\(text\);\r?\n  turnAt = Date\.now\(\);\r?\n  turnFromInk = inkAsks\.delete\(String\(text\)\);/);
   assert.match(side, /claudeCode: \(\) => findClaudeCode\(\)/);
+  // Review fix (29 Nov): a button Jarvis drew sends its value as a request; those words are Jarvis's, not the user's.
+  assert.match(side, /if \(a\.do === 'ask'\) \{ const text = a\.value\.slice\(0, 600\); inkAsks\.add\(text\); enqueue\(text, \{ interrupt: true \}\); \}/);
+  // The code tools get the switch and the locked-folder check for the text they pass on.
+  assert.match(side, /createCodeTools\(\{ ask, isYes, userName, allowActions: \(\) => !!config\.allowActions, named: \(t\) => \{ const d = namedReadOnly\(t, HOME, lockedDirs\(\)\); return d \? d\.why \?\? READ_ONLY_REASON : null; \}, checkFolder:/);
 }
 console.log('claude code agent ok');
 process.exit(0);

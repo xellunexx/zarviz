@@ -69,7 +69,7 @@ export function spawnDetached(file, args, { cwd, env } = {}) {
 // ---------- managing them: a fixed list ----------
 // Looking needs no yes; a change is asked every time. Never here (safety.mjs refuses them as commands too): signing
 // in or out, purge, setup-token, the billed ultrareview, install, gateway, import, respawn, tunnel, serve-web.
-const NAME = /^[\w@./:-]{1,200}$/;
+const NAME = /^[\w@./:][\w@./:-]{0,199}$/;
 const ACTIONS = {
   claude: {
     mcp_list: { argv: () => ['mcp', 'list'] },
@@ -99,7 +99,7 @@ const ACTION_NAMES = [...new Set(Object.values(ACTIONS).flatMap((a) => Object.ke
 export function manageArgv(tool, action, { name, json } = {}) {
   const a = ACTIONS[tool]?.[action];
   if (!a) return { error: `${tool} ${action} isn't one Jarvis runs. It runs: ${Object.entries(ACTIONS).map(([t, list]) => `${t}: ${Object.keys(list).join(', ')}`).join('; ')}.` };
-  if (a.name && !NAME.test(String(name ?? ''))) return { error: 'name is needed, as a plain name (letters, digits and @ . / : _ -).' };
+  if (a.name && !NAME.test(String(name ?? ''))) return { error: 'name is needed, as a plain name (letters, digits and @ . / : _ -, not starting with -).' };
   let j;
   if (a.json) { try { j = JSON.stringify(JSON.parse(String(json ?? ''))); } catch { return { error: 'json must be valid JSON.' }; } }
   return { argv: a.argv({ name: a.name ? String(name) : undefined, json: j }), change: !!a.change };
@@ -111,7 +111,11 @@ const shown = (argv) => argv.map((a) => (/[\s"']/.test(a) ? JSON.stringify(a) : 
 
 /** The chat's tools for them: coding_tool (the list above) and, when Antigravity is installed, use_antigravity. ask is
  *  the plain yes/no (asked even with Skip Allow prompts on); checkFolder is safety's checkProjectFolder. */
-export function createCodeTools({ ask, isYes, userName = 'the user', findClaude = findClaudeCode, findAntigravity: findAg = findAntigravity, checkFolder, runCapture: runIt = runCapture, spawnDetached: start = spawnDetached }) {
+export function createCodeTools({ ask, isYes, userName = 'the user', findClaude = findClaudeCode, findAntigravity: findAg = findAntigravity, checkFolder, runCapture: runIt = runCapture, spawnDetached: start = spawnDetached, named = () => null, allowActions = () => true }) {
+  // Review fixes (29 Nov): a change or a hand-off needs "Allow File Edits & Commands" on, and never carries text that
+  // names a folder no coding tool may change (Antigravity's agent has no guard of Jarvis's).
+  const actionsOff = `File edits and commands are switched off. Tell ${userName} to turn on "Allow File Edits & Commands" if they want this.`;
+  const notNamed = (...texts) => { for (const t of texts) { const why = t ? named(String(t)) : null; if (why) throw new Error(`That names a folder no coding tool may change. ${why}`); } };
   const tools = [{
     name: 'coding_tool',
     description: `Manage ${userName}'s coding tools, only when they ask: Claude Code (tool claude) and Antigravity (tool antigravity). Looking needs no yes: claude mcp_list, mcp_get, plugin_list, agents_list (its background sessions), doctor, version; antigravity list_extensions, version. A change asks ${userName} first: claude mcp_add (name and json, the server's definition, added for all their projects), mcp_remove, plugin_install, plugin_uninstall, plugin_enable, plugin_disable (name, like plugin@marketplace), update; antigravity install_extension, uninstall_extension (name: publisher.extension), add_mcp (json with name and command or url).`,
@@ -119,6 +123,8 @@ export function createCodeTools({ ask, isYes, userName = 'the user', findClaude 
     execute: async ({ tool, action, name, json }, ctx) => {
       const m = manageArgv(tool, action, { name, json });
       if (m.error) throw new Error(m.error);
+      if (m.change && !allowActions()) throw new Error(actionsOff);
+      notNamed(name, json);
       let file, args = m.argv, env;
       if (tool === 'claude') {
         const cc = await findClaude();
@@ -141,6 +147,9 @@ export function createCodeTools({ ask, isYes, userName = 'the user', findClaude 
     description: `Open an agent chat in Antigravity, ${userName}'s coding app, on a project folder with a task: only when ${userName} names Antigravity. It asks them first, then the work happens in Antigravity's own window (its approvals there too) and nothing comes back to you: after it opens, say so in one short line. folder: the project folder (a path). prompt: the task, complete and specific. mode: agent (the default, it makes changes), edit, or ask (questions only).`,
     parameters: z.object({ folder: z.string().min(1).max(400), prompt: z.string().min(1).max(8000), mode: z.enum(['agent', 'edit', 'ask']).optional() }),
     execute: async ({ folder, prompt, mode = 'agent' }, ctx) => {
+      if (!allowActions()) throw new Error(actionsOff);
+      if (/^\s*-/.test(prompt)) throw new Error("The prompt can't start with a dash (it would be read as an option). Start it with a word.");
+      notNamed(prompt);
       const ag = findAg();
       if (!ag) throw new Error(`Antigravity isn't installed on this computer. Tell ${userName}.`);
       const v = checkFolder(folder);

@@ -33,7 +33,29 @@
   - **Never run, from Jarvis or inside a run:** `claude purge`, `auth`, `setup-token`, `ultrareview`, `install`,
     `gateway`, `import`, `respawn`, and `antigravity-ide tunnel` / `serve-web`.
   - Tests: `safety (project folders)`, `safety (coding tools)`, `ccguard`, `claudecodeown`, `claudecodeownrun`,
-    `claudecodeagent`, `codetools`, plus `toolschema` for the new schemas.
+    `claudecodeagent`, `codetools`, plus `toolschema` for the new schemas. They use stand-ins for Claude Code. That the
+    hook fires under `bypassPermissions` in the real Claude Code is not measured yet; a real run is the last step.
+  - **Fixed before release (whole-branch review, 29 Nov):**
+    - Claude Code's `Monitor` tool runs commands too, and wasn't checked. Now every tool whose input carries a command is.
+    - Edit files relied on `canUseTool`, which an allow rule in the user's settings skips. The shell tools and
+      `Monitor` are now refused outright (`disallowedTools`), and with Edit files writes stay inside the project folder.
+      At both levels, runs can't write Claude Code's own settings (`~/.claude`, `~/.claude.json`), whose hooks run
+      commands later.
+    - Two Starts could spawn the run twice, and Start then Don't could start it anyway. Now one answer per question
+      counts, claimed before anything is awaited.
+    - A run's second turn (a message sent to it, or the nudge to call finish) started a fresh Claude Code session that
+      knew nothing of the task. It now carries on in the same one.
+    - The guard misread `\\?\` paths and `~`, ignored the folder the hook reports, and let searches sweep the home
+      folder or aim into `.ssh`.
+    - The never-run commands slipped past behind flags (`claude --model x auth`), inside `cmd /c`, `bash -lc` and
+      `pwsh -Command`, and through `npx @anthropic-ai/claude-code`. They're now found anywhere in the command line.
+    - Folders that hold the home folder, a locked folder or AppData's credentials and startup items are refused, and
+      so is continuing a run whose saved folder fails the check.
+    - A button Jarvis drew no longer counts as the user's yes. Names and Antigravity prompts can't start with `-`,
+      and those prompts and server definitions can't name a locked folder.
+    - Turning "Allow File Edits & Commands" off stops a waiting run's yes, `coding_tool` changes and the Antigravity
+      hand-off. Runs can't schedule work for later (`CronCreate`, `RemoteTrigger`, `ScheduleWakeup`) or start a
+      Claude Code session that outlives them (`claude --bg`).
 
 ### Fixed (after e4c8eb1)
 - **Jarvis gave up in the middle of screen-heavy requests on Claude Opus 5.5.** It happened 4 times on 29 Nov. After a

@@ -694,6 +694,14 @@ console.log('safety loophole tests: passed');
     want('the home folder itself', H, BLOCK, /whole home folder/);
     want('missing', nodePath.join(LAB, 'nope'), BLOCK, /doesn't exist/);
     want('a file', nodePath.join(LAB, 'notes.txt'), BLOCK, /isn't a folder/);
+    // Review fix (29 Nov): never a folder that holds the home folder, a locked folder, or a secrets or startup place.
+    want('the folder that holds the home folder', T, BLOCK, /holds your home folder/);
+    want("the folder that holds Jarvis's program", LAB, BLOCK, /holds .*OWN PROGRAM|holds Jarvis/);
+    want("the folder that holds Jarvis's settings", nodePath.join(H, 'Jarvis'), BLOCK, /holds/);
+    fs.mkdirSync(nodePath.join(H, 'AppData', 'Roaming'), { recursive: true });
+    want('AppData', nodePath.join(H, 'AppData'), BLOCK, /holds|system or startup|passwords or keys/);
+    want('AppData\\Roaming', nodePath.join(H, 'AppData', 'Roaming'), BLOCK, /holds|system or startup|passwords or keys/);
+    want('a project in the home folder is still fine', '~/proj', SAFE);
     if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   console.log('safety (project folders) tests: passed');
@@ -710,5 +718,12 @@ console.log('safety loophole tests: passed');
     assert.match(c(s).reason, /never run it/, s);
   }
   for (const s of ['claude --version', 'claude mcp list', 'claude -p "hi"', 'antigravity-ide --list-extensions', 'claude doctor']) assert.notEqual(c(s).level, BLOCK, s);
+  // Review fix (29 Nov): behind flags, wrappers and package runners too.
+  for (const s of ['claude --model opus auth logout', 'claude --settings s.json ultrareview', 'antigravity-ide --user-data-dir d tunnel',
+    'cmd /c claude auth logout', 'bash -lc "claude purge"', 'pwsh -Command "claude auth logout"', 'npx @anthropic-ai/claude-code auth logout',
+    'npx -y @anthropic-ai/claude-code@latest setup-token', 'cd x && claude install']) {
+    assert.equal(c(s).level, BLOCK, s);
+  }
+  for (const s of ['claude -p "check the auth flow"', 'claude -p "explain how tunnels work"', 'git log --grep auth']) assert.notEqual(c(s).level, BLOCK, s);
   console.log('safety (coding tools) tests: passed');
 }

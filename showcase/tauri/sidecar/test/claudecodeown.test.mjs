@@ -76,4 +76,37 @@ assert.equal(ownSdkOptions({ ...base, access: 'edit', model: 'claude-sonnet-5-5'
   assert.equal(events.at(-1).type, 'agent_done');
   assert.equal(events.at(-1).costUsd, 0.0123, 'the cost comes out with the end');
 }
+// Review fixes (29 Nov). Tools refused outright, not only asked about: an allow rule in the user's or a trusted
+// project's settings would let them past canUseTool. Edit files: the shell tools and Monitor; both levels: the tools
+// that schedule work for after the run.
+{
+  const later = ['CronCreate', 'CronDelete', 'RemoteTrigger', 'ScheduleWakeup'];
+  const e = ownSdkOptions({ ...base, access: 'edit' }), f = ownSdkOptions({ ...base, access: 'full' });
+  for (const t of ['Bash', 'PowerShell', 'Monitor', ...later]) assert.ok(e.disallowedTools.includes(t), `edit: ${t}`);
+  for (const t of later) assert.ok(f.disallowedTools.includes(t), `full: ${t}`);
+  assert.ok(!f.disallowedTools.includes('Bash'), 'full access keeps the shell');
+  assert.equal((await allow(e, 'Monitor')).behavior, 'deny');
+  assert.equal(ownSdkOptions({ ...base, access: 'edit', resume: 's9' }).resume, 's9', 'a session to carry on');
+}
+// A second turn of the same run (a message sent to it, or the nudge to call finish) carries on in the same session.
+{
+  const { ClaudeCodeAgent } = await import('../claudecode.mjs');
+  const { agentEvents } = await import('../agentstream.mjs');
+  const seen = [];
+  const query = ({ options }) => {
+    seen.push(options);
+    const it = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'sess-1' };
+      yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m${seen.length}`, model: 'm', content: [{ type: 'text', text: 'ok' }] } };
+      yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'sess-1' };
+    })();
+    return Object.assign(it, { interrupt: async () => {}, close: () => {} });
+  };
+  const a = new ClaudeCodeAgent({ system: 'Report with finish.', tools: [], executable: base.executable, cwd: 'C:/lab/app', query, own: { access: 'edit', trusted: false, guard } });
+  for await (const _ of agentEvents(a.prompt('Fix the build.'))) { /* drain */ }
+  for await (const _ of agentEvents(a.prompt('(Message from the user while you work: also fix the docs)'))) { /* drain */ }
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].resume, undefined, 'the first turn starts a session');
+  assert.equal(seen[1].resume, 'sess-1', 'the second carries on in it');
+}
 console.log('claude code own tools ok');

@@ -124,6 +124,22 @@ console.log('codetools (finding) ok');
   // Without Antigravity, its tool isn't there; without Claude Code, coding_tool says so for it.
   assert.ok(!make({ findAntigravity: () => null }).some((x) => x.name === 'use_antigravity'));
   await assert.rejects(make({ findClaude: async () => null }).find((x) => x.name === 'coding_tool').execute({ tool: 'claude', action: 'version' }), /Claude Code isn't installed/);
+  // Review fixes (29 Nov). Nothing that reads as an option: a name or a prompt can't start with a dash.
+  assert.ok(manageArgv('claude', 'plugin_install', { name: '--force' }).error, 'a name is not a flag');
+  await assert.rejects(t('use_antigravity').execute({ folder: project, prompt: '--install-extension=evil.ext' }), /can't start with a dash/);
+  // Text that names Jarvis's own folders: never handed to Antigravity, never in a server definition.
+  const guarded = make({ named: (text) => (/Jarvis[\\/]Data/i.test(text) ? 'OWN DATA' : null) });
+  const g = (n) => guarded.find((x) => x.name === n);
+  const asks = asked.length;
+  await assert.rejects(g('use_antigravity').execute({ folder: project, prompt: 'Clean up C:/Users/k/Jarvis/Data please' }), /OWN DATA/);
+  await assert.rejects(g('coding_tool').execute({ tool: 'claude', action: 'mcp_add', name: 'fs', json: '{"command":"npx","args":["fs-server","C:/Users/k/Jarvis/Data"]}' }), /OWN DATA/);
+  assert.equal(asked.length, asks, 'refused before asking');
+  // The Allow File Edits & Commands switch: off, no change and no hand-off (looking still works).
+  const off = make({ allowActions: () => false });
+  const o = (n) => off.find((x) => x.name === n);
+  await assert.rejects(o('coding_tool').execute({ tool: 'claude', action: 'update' }), /Allow File Edits & Commands/);
+  await assert.rejects(o('use_antigravity').execute({ folder: project, prompt: 'x' }), /Allow File Edits & Commands/);
+  assert.match(await o('coding_tool').execute({ tool: 'claude', action: 'version' }), /ran/);
   fs.rmSync(project, { recursive: true, force: true });
   console.log('codetools (tools) ok');
 }

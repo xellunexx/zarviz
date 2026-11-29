@@ -183,6 +183,9 @@ export function checkWrite(p, home, { exists = false, own = null, readOnly = [] 
   return { ...verdict(SAFE), path: abs };
 }
 
+// Places in the home folder a coding tool's folder may never hold: keys, credentials, startup and login items.
+const HELD = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.gg', '.claude', '.docker', '.password-store', '.config', '.local/share', 'Library',
+  'AppData/Roaming/Microsoft', 'AppData/Local/Microsoft'];
 /** A folder a coding tool (Claude Code, Antigravity) may work in: anywhere a project can be, also outside the home
  *  folder, but never a read-only folder (Jarvis's own, the second brain's evidence), a system or startup folder, a
  *  secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded). */
@@ -200,6 +203,14 @@ export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsS
   const tmp = realOf(slash(os.tmpdir())), inTmp = (a) => a === tmp || a.startsWith(tmp + '/');
   const system = (a) => NO_WRITE.some((re) => re.test(rel(a, home)) || re.test(a)) || (!inTmp(a) && SYSTEM_ROOTS.some((r) => a === r || a.startsWith(r + '/')));
   if (all.some(system)) return block(`${p} is a system or startup folder, so no coding tool works there.`);
+  // Nor a folder that holds one of those (review fix, 29 Nov): the folder above the home folder, ~/Jarvis (it holds
+  // Data), the folder Jarvis's checkout is in, AppData (startup items and saved credentials).
+  const holds = (inner) => { const i = foldCase(inner); return all.some((a) => i.startsWith(foldCase(a) + '/')); };
+  if (holds(home) || holds(realHome)) return block(`${p} holds your home folder. Pick the project's own folder in it.`);
+  const lockedIn = readOnly.find((d) => { const o = norm(roPath(d), home); return holds(o) || holds(realOf(o)); });
+  if (lockedIn) return block(`${p} holds a folder no coding tool may change. ${roWhy(lockedIn)}`);
+  const anchor = (r) => path.join(home, r);
+  if (HELD.some((r) => holds(anchor(r)) || all.some((a) => foldCase(a) === foldCase(anchor(r))))) return block(`${p} holds passwords, keys or startup settings, so no coding tool works there.`);
   if (!exists(real)) return block(`${p} doesn't exist.`);
   if (!fs.statSync(real).isDirectory()) return block(`${p} isn't a folder.`);
   return { ...verdict(SAFE), path: real };
@@ -273,6 +284,18 @@ const CODING_NEVER = {
   'antigravity-ide': /^(tunnel|serve-web)$/i,
   antigravity: /^(tunnel|serve-web)$/i,
 };
+// Found anywhere in the command line (review fix, 29 Nov): behind flags (claude --model x auth), inside a wrapper's
+// string (cmd /c, bash -lc "…", pwsh -Command "…") and through a package runner (npx @anthropic-ai/claude-code auth).
+// A quoted argument ends the look, so a prompt that mentions "auth" is fine.
+const CODING_PROG = /(?:^|[\s"'`;&|()\\/])(claude|antigravity-ide|antigravity|@anthropic-ai\/claude-code)(?:\.exe|\.cmd)?(?:@[\w.-]+)?["']?(?=\s|$)([^;&|\n"'`]*)/gi;
+function codingNever(text) {
+  for (const m of String(text).matchAll(CODING_PROG)) {
+    const prog = m[1].toLowerCase() === '@anthropic-ai/claude-code' ? 'claude' : m[1].toLowerCase();
+    const sub = m[2].trim().split(/\s+/).find((w) => w && !w.startsWith('-') && CODING_NEVER[prog].test(w));
+    if (sub) return `\`${prog} ${sub}\` signs in or out, deletes data, starts a billed review or opens this computer to remote access, so I never run it.`;
+  }
+  return null;
+}
 const BLOCKED_PROGRAMS = {
   sudo: 'needs admin rights', doas: 'needs admin rights', su: 'switches user', mkfs: 'erases disks', newfs_apfs: 'erases disks',
   newfs_hfs: 'erases disks', fdisk: 'edits disk partitions', gpt: 'edits disk partitions', csrutil: 'changes Mac security',
@@ -356,8 +379,6 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const joined = args.join(' ');
   if (!name) return verdict(SAFE);
   if (BLOCKED_PROGRAMS[name]) return verdict(BLOCK, `\`${name}\` ${BLOCKED_PROGRAMS[name]}.`);
-  const sub = CODING_NEVER[name] && args.find((a) => !a.startsWith('-'));
-  if (sub && CODING_NEVER[name].test(sub)) return verdict(BLOCK, `\`${name} ${sub}\` signs in or out, deletes data, starts a billed review or opens this computer to remote access, so I never run it.`);
   // A command that may change things never names a path in a read-only folder (rm, mv, touch, sed -i, find -delete…).
   // Only the looking ones pass (cat, ls, grep), and cp, ditto, rsync and ln may still read from there: their last
   // path is the one they write.
@@ -503,6 +524,8 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
   if (!s) return verdict(BLOCK, 'That command is empty.');
+  const never = codingNever(s);
+  if (never) return verdict(BLOCK, never);
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
