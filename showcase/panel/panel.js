@@ -592,7 +592,9 @@
         el('span', { className: 'acct-name' }, p.label, p.on ? el('span', { className: 'led on', role: 'img', 'aria-label': p.method === 'local' ? 'Connected' : 'Signed in', 'data-tip': p.method === 'local' ? 'Connected' : 'Signed in' }) : null),
         p.on ? el('span', { className: 'row-btns' },
           p.key ? changeKey(p) : null,
-          ui.key === p.id ? null : armed(p.signedIn && !p.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from Jarvis`))
+          p.method === 'devin' || ui.key === p.id ? null : armed(p.signedIn && !p.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from Jarvis`))
+          // Devin signs in on its own (devin auth login): no button here, just why it isn't ready.
+          : p.method === 'devin' ? el('small', { className: 'why wrap', textContent: p.note ?? 'Checking for the Devin CLI…' })
           : state.loggingIn === p.id ? el('span', { className: 'waiting', textContent: 'Signing in…' })
           : p.method === 'oauth' ? (p.key ? el('span', { className: 'links' }, signIn(p), addKey(p)) : signIn(p))
           : addKey(p)),
@@ -662,14 +664,14 @@
   const codexOptgroup = (cx, current) => el('optgroup', { label: 'Codex (headless)' }, cx?.ok
     ? cx.models.map((m) => el('option', { value: `codex:${m.id}`, textContent: `${m.name} (Codex)`, selected: `codex:${m.id}` === current }))
     : [el('option', { value: '', disabled: true, textContent: `Codex unavailable: ${cx?.reason ?? 'not checked yet.'}` })]);
-  // The Devin engine, the same way: the account's models, or one disabled option that says why.
-  const devinOptgroup = (dv, current) => el('optgroup', { label: 'Devin (local)' }, dv?.ok
-    ? dv.models.map((m) => el('option', { value: `devin:${m.id}`, textContent: `${m.name} (Devin)`, selected: `devin:${m.id}` === current }))
-    : [el('option', { value: '', disabled: true, textContent: `Devin unavailable: ${dv?.reason ?? 'not checked yet.'}` })]);
+  // The Devin engine: when it can run, its models are listed with the other signed-in ones (it's a provider too);
+  // when it can't, one disabled option says why.
+  const devinOptgroup = (dv) => (dv?.ok ? null : el('optgroup', { label: 'Devin (local)' },
+    [el('option', { value: '', disabled: true, textContent: `Devin unavailable: ${dv?.reason ?? 'not checked yet.'}` })]));
   // A subagent's engine and model in one pick: a signed-in provider's model (API or Claude Code), Codex or Devin.
   const crewSelect = (c, first, cx, dv) => {
     const sel = modelSelect(`${c.label} engine and model`, `crew_${c.id}`, c.value, first, (x) => act(`crew_${c.id}:${x.value}`));
-    sel.querySelector('select').append(codexOptgroup(cx, c.value), devinOptgroup(dv, c.value));
+    sel.querySelector('select').append(...[codexOptgroup(cx, c.value), devinOptgroup(dv)].filter(Boolean));
     return sel;
   };
   function subagentGroup() {

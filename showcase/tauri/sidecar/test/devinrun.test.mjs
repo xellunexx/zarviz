@@ -17,7 +17,7 @@ delete process.env.JARVIS_FAKE_AGENT;
 const fake = fileURLToPath(new URL('./fakedevin.mjs', import.meta.url));
 const { agentsRoot, createAgents } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
-const { DENY, DEVIN_CONFIG, DEVIN_MODELS, devinModels, parseModels, permissionAnswer, probeDevin, resolveDevin, writeDevinConfig } = await import('../devin.mjs');
+const { DENY, DEVIN_CONFIG, DEVIN_MODELS, DEVIN_TOOL_NOTE, devinModels, parseModels, permissionAnswer, probeDevin, resolveDevin, writeDevinConfig } = await import('../devin.mjs');
 
 let model = 'swe-ok';
 const events = [];
@@ -66,6 +66,7 @@ assert.equal(ses.mcpServers[0].name, 'jarvis');
 assert.deepEqual([...log.find((l) => l.tools).tools].sort(), ['finish', 'list_files', 'plan', 'read_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file'], 'only its own tools, plus plan and finish');
 assert.deepEqual(log.find((l) => l.setConfig).setConfig, { sessionId: 'fake-session', configId: 'model', value: 'swe-ok' }, 'our model, set on the session');
 const first = log.find((l) => l.prompt);
+assert.ok(first.prompt.startsWith(DEVIN_TOOL_NOTE), 'first it is told its own tools are off and to use ours');
 assert.match(first.prompt, /Brief from Ken:\nWrite a short note\./);
 assert.ok(first.prompt.includes(`Your folder is ${a.dir}.`), 'our agent prompt goes in');
 // Permission: our tools yes, once at a time; its own shell no.
@@ -160,7 +161,8 @@ process.env.FAKE_DEVIN_SIGNED_OUT = '1';
 assert.deepEqual(await probeDevin({ bin: process.execPath, args: [fake] }), { ok: false, reason: 'Devin is signed out. Run devin auth login in a terminal.' });
 delete process.env.FAKE_DEVIN_SIGNED_OUT;
 const ready = await probeDevin({ bin: process.execPath, args: [fake] });
-assert.deepEqual(ready, { ok: true, version: '3000.15.14', models: [{ id: 'adaptive', name: 'Adaptive' }, { id: 'swe-2-1-medium', name: 'SWE-2.1 Medium' }, { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 High' }] });
+// With each model's context window and whether it's free, from the brackets.
+assert.deepEqual(ready, { ok: true, version: '3000.15.14', models: [{ id: 'adaptive', name: 'Adaptive' }, { id: 'swe-2-1-medium', name: 'SWE-2.1 Medium', contextWindow: 262000, free: true }, { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 High', contextWindow: 200000 }] });
 assert.deepEqual(devinModels(ready), ready.models);
 assert.equal(devinModels({ ok: true }), DEVIN_MODELS);
 

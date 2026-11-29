@@ -4,6 +4,9 @@
 // session/request_permission before a tool runs. The model picks the script: 'swe-ok' plans, writes through our
 // write_file, tries its own shell (asking first, as Devin does) and finishes; 'swe-nope' is refused; 'swe-slow' works
 // until cancelled; 'swe-twoturn' ends its first turn without finishing once FAKE_DEVIN_GO exists, and finishes on the next.
+// The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
+// streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
+// its first prompt.
 // `--version`, `auth status` and `models` answer like the real one; FAKE_DEVIN_SIGNED_OUT=1 makes it signed out.
 // Everything worth checking goes to FAKE_DEVIN_LOG, one JSON object per line.
 import { spawn } from 'node:child_process';
@@ -64,7 +67,28 @@ const usage = { totalTokens: 1300, inputTokens: 1200, outputTokens: 80, cachedRe
 async function prompt(id, params) {
   turns++;
   const text = params.prompt.map((p) => p.text).join('\n');
-  log({ prompt: text, turn: turns, pid: process.pid });
+  const blocks = params.prompt.map((b) => (b.type === 'image' ? { type: 'image', mimeType: b.mimeType, bytes: b.data.length } : { type: b.type, text: b.text }));
+  log({ prompt: text, blocks, turn: turns, pid: process.pid });
+  const lastText = [...params.prompt].reverse().find((b) => b.type === 'text')?.text ?? '';
+  // Fails once in all (a marker beside the log), so the Devin started after the failure answers.
+  const failed = `${process.env.FAKE_DEVIN_LOG}.failed`;
+  if (model === 'swe-chatfail' && !fs.existsSync(failed)) { fs.writeFileSync(failed, ''); out({ id, error: { code: -32603, message: 'Internal error: upstream exploded' } }); return; }
+  if (model === 'swe-chatslow' && !cancelled) {
+    const t = setInterval(() => {
+      if (!cancelled) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } }); return; }
+      clearInterval(t);
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE' } }); // after the cancel, as Devin may
+      setTimeout(() => out({ id, result: { stopReason: 'cancelled' } }), 150);
+    }, 100);
+    return;
+  }
+  if (/^swe-chat/.test(model)) {
+    update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Echo: ' } });
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: lastText.split('\n').at(-1) } });
+    out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 500, outputTokens: 7, cachedReadTokens: 400 } } });
+    return;
+  }
   if (model === 'swe-twoturn' && turns === 1) {
     await call('plan', { now: 'First turn' });
     while (!fs.existsSync(process.env.FAKE_DEVIN_GO)) await new Promise((r) => setTimeout(r, 50));

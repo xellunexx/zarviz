@@ -8,14 +8,14 @@ import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
-import { devinModels, probeDevin, resolveDevin } from './devin.mjs';
+import { DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinModelInfos, devinModelOf, devinModels, probeDevin, resolveDevin } from './devin.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
 import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
   AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, claudeCodeEnv, dualAuthProvider, ensureClaudeCodeBinary, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
-  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, resolveClaudeCodeBinary, revokeChatGPTSignIn, signInWithClaudeCode,
+  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, resolveClaudeCodeBinary, revokeChatGPTSignIn, signInWithClaudeCode,
   signOutOfClaudeCode, storageKeyProvider,
 } from '@kenkaiiii/gg-core';
 import { execFile, execFileSync, fork } from 'node:child_process';
@@ -115,10 +115,11 @@ const OAUTH = {
   // The current sign-in's ID token skips OpenAI's account picker.
   openai: async (cb, signal) => { const previous = await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null); return loginChatGPT(cb, { ...(previous ? { previous } : {}), signal }); },
 };
-const PROVIDER_LABELS = { ...Object.fromEntries(AUTH_PROVIDERS.map((p) => [p.value, p.label])), local: 'Local models' };
+const PROVIDER_LABELS = { ...Object.fromEntries(AUTH_PROVIDERS.map((p) => [p.value, p.label])), local: 'Local models', [DEVIN_PROVIDER]: 'Devin' };
 // What a sign-in is called (the product), where the provider's label is the company.
 const SIGNIN_NAMES = { anthropic: 'Claude', openai: 'ChatGPT' };
-const MENU_PROVIDERS = ['anthropic', 'openai', ...AUTH_PROVIDERS.map((p) => p.value), 'local'].filter((v, i, a) => a.indexOf(v) === i);
+// Devin (the local Devin CLI, devin.mjs) is last: picked on its own only when nothing else is signed in.
+const MENU_PROVIDERS = ['anthropic', 'openai', ...AUTH_PROVIDERS.map((p) => p.value), 'local', DEVIN_PROVIDER].filter((v, i, a) => a.indexOf(v) === i);
 const FAST = { anthropic: 'claude-haiku-5-5', openai: 'gpt-6-luna', gemini: 'gemini-3.8-flash' };
 
 // ---------- config ----------
@@ -454,7 +455,8 @@ function refreshAuth({ cached = false } = {}) {
 async function refreshAuthNow() {
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
-  for (const p of MENU_PROVIDERS) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
+  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
+  signedIn.set(DEVIN_PROVIDER, !!devinState.ok); // its own sign-in (devin auth login), checked by refreshDevin
   for (const p of Object.keys(OAUTH)) {
     const check = p === 'anthropic' ? auth.hasClaudeCodeLogin() : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
     jobs.push(check.catch(() => false).then(set(oauthOn, p)));
@@ -570,9 +572,21 @@ let codexState = { ok: false, reason: 'Checking for the Codex CLI…' };
 const refreshCodex = () => probeCodex(resolveCodex()).then((st) => { const was = JSON.stringify(codexState); codexState = st; if (JSON.stringify(st) !== was) panel(); }, () => {});
 // Devin (the local Devin CLI, headless) is the same: subagents only, its own sign-in (devin auth login), checked like Codex.
 let devinState = { ok: false, reason: 'Checking for the Devin CLI…' };
-const refreshDevin = () => probeDevin(resolveDevin()).then((st) => { const was = JSON.stringify(devinState); devinState = st; if (JSON.stringify(st) !== was) panel(); }, () => {});
+// When it can run, its models are also the chat's: registered with gg-core as provider 'devin' (ids "devin/<id>"),
+// so the Model page, hybrid models and backups list them like any provider's. When it can't, they leave the menu and
+// a chat on Devin falls back to another signed-in model.
+const refreshDevin = () => probeDevin(resolveDevin()).then((st) => {
+  const was = JSON.stringify(devinState); devinState = st;
+  if (JSON.stringify(st) === was) return;
+  clearRuntimeModels((m) => m.provider === DEVIN_PROVIDER);
+  if (st.ok) registerRuntimeModels(devinModelInfos(devinModels(st)));
+  signedIn.set(DEVIN_PROVIDER, !!st.ok);
+  if (config.provider === DEVIN_PROVIDER && !ensureModel()) { config.provider = null; config.model = null; }
+  if (config.provider !== DEVIN_PROVIDER) closeDevinChat();
+  agentStale = true; panel(); if (onboarding) obState();
+}, () => {});
 const crewRunnable = (p, id) => (p === 'codex' ? codexState.ok && codexModels(codexState).some((m) => m.id === id)
-  : p === 'devin' ? devinState.ok && devinModels(devinState).some((m) => m.id === id) : runnableSpec(p, id));
+  : p === 'devin' ? devinState.ok && devinModels(devinState).some((m) => m.id === devinModelOf(id)) : runnableSpec(p, id));
 const hybridActive = () => !!config.hybrid && hybridOn(config.heavy);
 const runnableSpec = (p, id) => canRun(p, id) || (p === 'local' && !!signedIn.get('local') && !!parseLocalModelId(id ?? ''));
 const modelName = (id) => getModel(id)?.name ?? id;
@@ -1031,7 +1045,8 @@ function makeAgent(cc) {
   controller = new AbortController();
   const prior = forProvider(session?.messages ?? [], session?.provider, config.provider);
   if (session) { session.provider = config.provider; session.model = config.model; }
-  agentRoute = cc ? 'claude-code' : 'api';
+  agentRoute = config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api';
+  if (agentRoute !== 'devin') closeDevinChat(); // another model now: the chat's Devin isn't needed
   const common = {
     model: config.model,
     system: system(),
@@ -1048,6 +1063,11 @@ function makeAgent(cc) {
     thinking: thinkingFor(routed?.slot ?? 'default', config.provider, config.model),
     signal: controller.signal,
   };
+  // Devin: the local Devin CLI with our tools over MCP (devin.mjs); its session lasts across rebuilds of this agent.
+  if (agentRoute === 'devin') {
+    agent = new DevinChatAgent({ ...common, cwd: WORKDIR, devin: resolveDevin(), sessionKey: session?.id ?? null });
+    return;
+  }
   if (cc) {
     const sid = session?.id;
     agent = new ClaudeCodeAgent({
@@ -1227,8 +1247,10 @@ function applyPendingFold() {
 
 // ---------- the memory pass ----------
 // Facts come only from here: what the fold call returns, and a pass over a conversation as it ends.
+// On Devin, a side call is a one-off Devin turn (brain.mjs): devin is the CLI to run.
 async function sideRoute() {
-  return { provider: config.provider, model: config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING };
+  return { provider: config.provider, model: config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING,
+    ...(config.provider === DEVIN_PROVIDER ? { devin: resolveDevin() } : {}) };
 }
 async function learnFacts(facts) {
   const added = [];
@@ -1393,7 +1415,7 @@ async function readyAgent() {
   agentStale = false;
   let cc;
   try { cc = await claudeCodeRoute(); } catch (e) { return aloud(problem('reply', e, { who: PROVIDER_LABELS[config.provider] })); }
-  if (agent && agentRoute !== (cc ? 'claude-code' : 'api')) agent = null; // signed in or out of Claude meanwhile
+  if (agent && agentRoute !== (config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api')) agent = null; // signed in or out of Claude meanwhile, or Devin picked
   if (!agent) {
     try { const c = await credsFor(); credsBaseUrl = c.baseUrl; credsAccountId = c.accountId; } catch { credsBaseUrl = undefined; credsAccountId = undefined; }
     makeAgent(cc);
@@ -1580,7 +1602,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         // Cache health, for the log: how much of each call was read from the prompt cache.
         const u = e.usage ?? {};
         const seen = (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-        if (seen) lastInput = { session: session?.id, tokens: seen, measured: true };
+        // The compaction meter. An agent that keeps its own context (ownsContext: Devin holds the conversation in its
+        // session and is sent only the new message) reports its own prompt and history here, not ours, so the meter
+        // falls back to the estimate of our history after the request instead.
+        if (seen && !agent?.ownsContext) lastInput = { session: session?.id, tokens: seen, measured: true };
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
@@ -1787,9 +1812,20 @@ async function apiKeyLogin(id, given) {
   else say(`Got it. ${PROVIDER_LABELS[provider]} is connected.`, 'happy');
 }
 
+// Onboarding's Devin card: Devin is checked again (they may have just signed in there), then the chat runs on it: the
+// model last used on it, else its first. Signing in is Devin's own (devin auth login), so there's nothing to save here.
+async function useDevin() {
+  await refreshDevin();
+  if (!devinState.ok) throw new Error(devinState.reason);
+  const id = fallbackModel([config.lastModels?.[DEVIN_PROVIDER]], (x) => canRun(DEVIN_PROVIDER, x), runnable(DEVIN_PROVIDER));
+  if (!id) throw new Error('Devin has no models for this account.');
+  config.provider = DEVIN_PROVIDER; config.model = id; agent = null; saveConfig(); menu();
+  ob({ kind: 'login', provider: DEVIN_PROVIDER, phase: 'done' }); obState();
+}
+
 // Removes a provider from Jarvis: its sign-in and every kind of key it has saved (or Ollama's connection).
 async function signOut(provider) {
-  if (!MENU_PROVIDERS.includes(provider)) return;
+  if (!MENU_PROVIDERS.includes(provider) || provider === DEVIN_PROVIDER) return; // Devin's sign-in is Devin's own
   const label = PROVIDER_LABELS[provider] ?? provider;
   if (loggingIn === provider) cancelLogin();
   try {
@@ -2320,11 +2356,12 @@ function panelState() {
       const on = !!signedIn.get(p);
       return {
         id: p, label: PROVIDER_LABELS[p] ?? p, on,
-        method: p === 'local' ? 'local' : OAUTH[p] && (!meta || meta.methods.includes('oauth')) ? 'oauth' : meta?.methods?.includes('apikey') ? 'key' : null,
+        method: p === 'local' ? 'local' : p === DEVIN_PROVIDER ? 'devin' : OAUTH[p] && (!meta || meta.methods.includes('oauth')) ? 'oauth' : meta?.methods?.includes('apikey') ? 'key' : null,
         key: !!meta?.methods?.includes('apikey'), // also takes an API key (Claude and ChatGPT next to their sign-in)
         // How it's connected, for the Change key and Remove links: signed in, and/or a key saved.
         signedIn: !!oauthOn.get(p), keySaved: !!meta && apiKeyStorageKeys(p).some((k) => storedKeys.has(k)),
         // Kimi and Xiaomi: which kind of key is being added (plan or pay-per-token).
+        note: p === DEVIN_PROVIDER && !devinState.ok ? devinState.reason : null,
         kinds: meta && keyKinds(meta).length > 1 ? keyKinds(meta).map(([id, label, billing]) => ({ id, label, billing })) : null,
         models: on ? runnable(p).map((mm) => ({ id: mm.id, name: mm.name, levels: mm.supportsThinking ? levelsOf(p, mm.id) : [] })) : [],
       };
@@ -2870,6 +2907,7 @@ function obState() {
     voiceMode: voiceModeOf(config), // the step-2 pick: Classic (any brain) or Live (a Gemini Live call, needs a Gemini key)
     oauth: signInCards(Object.keys(OAUTH), (id) => oauthOn.get(id), PROVIDER_LABELS),
     apikey: keyCards(AUTH_PROVIDERS, (id) => keyOn.get(id)),
+    devin: { ok: !!devinState.ok, reason: devinState.ok ? null : devinState.reason, connected: config.provider === DEVIN_PROVIDER && !!signedIn.get(DEVIN_PROVIDER) },
     connected: current && signedIn.get(config.provider) ? { provider: PROVIDER_LABELS[config.provider] ?? config.provider, model: current.name } : null,
     keys: keys(),
     actions: config.allowActions,
@@ -2941,6 +2979,7 @@ async function onGuide(m) {
   else if (m.type === 'chat_skip') { endIntro(); config.introDone = true; saveConfig(); menu(); }
   else if (m.type === 'chat_forget' && typeof m.id === 'string') { await forgetFact(m.id); ob({ kind: 'chat_facts', facts: introFacts() }); menu(); }
   else if (m.type === 'ob_voicemode') { switchVoiceMode(m.mode); obState(); } // Classic or Live, picked on step 2
+  else if (m.type === 'ob_devin') useDevin().catch((e) => ob({ kind: 'login', provider: DEVIN_PROVIDER, phase: 'error', error: String(e?.message ?? e) })); // Classic's Devin card
   else if (m.type === 'ob_step') { config.onboardStep = Math.max(0, Math.min(9, m.step | 0)); saveConfig(); } // 0 to 9: the guide's ten steps
   // Voice needs a working key first: without one, the guide asks for it (ob_fishkey or ob_geminikey) instead.
   else if (m.type === 'ob_replies' && (m.mode === 'text' || (m.mode === 'voice' && speech.on))) { await voiceKeysLoaded; await setReplies(m.mode); }

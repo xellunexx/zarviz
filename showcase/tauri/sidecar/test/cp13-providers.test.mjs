@@ -99,7 +99,7 @@ const callbacks = (log) => ({ onOpenUrl: (u) => log.push(['open', u]), onStatus:
 const codex = { bin: process.execPath, args: [fakeCodex] };
 // The Codex models a slot can run on are the ones the probe found on the account (codex debug models), as offered.
 // The Devin branch between them is checked in devinrun.test.mjs; here it is only pinned, and the mirror leaves it out.
-assert.match(side, /const crewRunnable = \(p, id\) => \(p === 'codex' \? codexState\.ok && codexModels\(codexState\)\.some\(\(m\) => m\.id === id\)\s+: p === 'devin' \? devinState\.ok && devinModels\(devinState\)\.some\(\(m\) => m\.id === id\) : runnableSpec\(p, id\)\);/, 'mirrors sidekick crewRunnable');
+assert.match(side, /const crewRunnable = \(p, id\) => \(p === 'codex' \? codexState\.ok && codexModels\(codexState\)\.some\(\(m\) => m\.id === id\)\s+: p === 'devin' \? devinState\.ok && devinModels\(devinState\)\.some\(\(m\) => m\.id === devinModelOf\(id\)\) : runnableSpec\(p, id\)\);/, 'mirrors sidekick crewRunnable');
 assert.match(side, /codex: \{ \.\.\.codexState, models: codexModels\(codexState\) \}/, 'the Subagents page offers the same models');
 const crewRunnable = (st) => (p, id) => (p === 'codex' ? st.ok && codexModels(st).some((m) => m.id === id) : false);
 const crewCfg = { builder: 'codex:gpt-5.5', scout: 'codex:gpt-bogus' };

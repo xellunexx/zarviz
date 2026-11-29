@@ -398,7 +398,7 @@
         if (busy) b.setAttribute('aria-label', `${p.name}: ${ai.waitText()}. Click to cancel.`);
         b.onclick = () => (busy ? ai.cancel() : ai.login(p));
         return b;
-      }), ...(gem ? [ai.geminiCard(gem)] : []));
+      }), ...(gem ? [ai.geminiCard(gem)] : []), ...(state?.devin ? [ai.devinCard(state.devin)] : []));
       $('key-providers').replaceChildren(...(state?.apikey ?? []).map((p) => {
         const busy = ai.keyBusy === p.id;
         // One line each, so fourteen fit with the key field under them: the light says Connected (and the field's label).
@@ -421,6 +421,22 @@
         $('key-save').disabled = !!ai.keyBusy;
       }
       nav();
+    },
+    // Devin on the sign-in row: the Devin CLI on this computer, signed in on its own (devin auth login). The card checks
+    // it again and, when it's ready, makes it the brain; otherwise it says what to do.
+    devinCard(d) {
+      const busy = ai.keyBusy === 'devin', on = !!d.connected;
+      const sub = busy ? 'Checking…' : on ? 'Connected' : d.ok ? 'On this computer' : /signed out/i.test(d.reason ?? '') ? 'Run devin auth login' : 'Not installed';
+      const b = el('button', { className: `px prov${on ? ' on' : ''}${busy ? ' busy' : ''}`, type: 'button', title: d.ok ? '' : d.reason ?? '' },
+        el('span', { textContent: 'Devin' }), led(on ? 'on' : busy ? 'busy' : ''), el('small', { textContent: sub }));
+      b.setAttribute('aria-label', `Devin, ${sub}`);
+      b.onclick = () => {
+        if (busy) return;
+        if (ai.busy) ai.stop();
+        ai.keyBusy = 'devin'; $('login-error').hidden = true; ai.render();
+        send({ type: 'ob_devin' });
+      };
+      return b;
     },
     // Gemini on the sign-in row: no sign-in, so it opens (or closes) the Gemini key field.
     geminiCard(g) {

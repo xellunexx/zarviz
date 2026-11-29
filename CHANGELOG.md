@@ -3,6 +3,57 @@
 ## Unreleased
 
 ### Added
+- **Devin as the chat's brain (Classic).** Devin is now a provider like any other: provider `devin`, with its models
+  registered in gg-core as `devin/<id>` (so no id collides with another provider's), from the same check the
+  Subagents page uses.
+  - Where it appears: the Model page lists it, hybrid models and backups can use it, and `ensureModel` falls back to
+    it when nothing else is signed in. Onboarding's Classic step has a **Devin** card that checks Devin again and
+    makes it the brain, or says what to do ("Run devin auth login", "Not installed").
+  - Sign-in: Devin's is its own (`devin auth login`), so the Model page shows its state with no Sign out or key
+    field, and gg-core's sign-in refresh never overwrites it.
+  - `DevinChatAgent` (`devin.mjs`) streams the reply and thinking and keeps the saved history (`getMessages`).
+    Each turn sends the message with the live block, and images go as ACP image blocks.
+    - Stop cancels the turn and keeps the session; whatever the cancelled turn sends late never reaches the next
+      reply, because turns on a link run one after another.
+    - A failure ends the link, and the next message starts a fresh Devin seeded with the transcript.
+    - `warm()` (called when you start talking or typing) starts Devin ahead of the message.
+  - One Devin session lasts across the chat agent's frequent rebuilds (settings changes), as long as the
+    conversation, model, folder and tools stay the same. A new conversation gets a new session seeded with the
+    transcript (Claude Code's `renderTranscript`).
+  - Same lock-down as the subagent engine: Devin's own tools are denied, and only Jarvis's tools run, through
+    `safety.mjs`.
+  - Measured against devin 3000.15.14 on SWE-2.1 (free):
+    - A new session's first reply took 9.2–13.0 s unwarmed and 7.0 s warmed. Later replies took 2.0–2.9 s, and a
+      turn with a Jarvis tool call took 10.1 s.
+    - An image of "7319" was read correctly.
+    - The live block reached Devin, and a rebuilt agent kept the same session.
+  - Live mode stays on Gemini (Devin has no realtime audio). It can hand work to a Devin subagent.
+- `test/devinchat.test.mjs`: first turn, a rebuild keeping the session, a new conversation seeded with the
+  transcript, images, stop and go on (no leaked words), a failure and recovery, the gg-core registry rows, and the
+  sidekick and onboarding glue. `fakedevin.mjs` gained chat scripts.
+
+### Fixed
+- **The compaction meter read Devin's context as Jarvis's.** Jarvis folds old turns when the last model call's
+  reported input passes 90,000 tokens. Devin is sent only the new message and reports its own prompt and history:
+  127,524 to 139,999 tokens on a real conversation whose saved history was 28,633. Every turn looked full, and folds
+  would have kept cutting the conversation for nothing.
+  - An agent that keeps its own context now says so (`ownsContext`), and the meter uses Jarvis's estimate of its own
+    history for it. Usage is still logged.
+- **A fold would have sent the whole history into Devin a second time.** After history was rewritten (a fold or a
+  trim), the chat agent pasted the transcript into the Devin session that already held those turns. Now that session
+  ends and a fresh one gets the history once. A session that has had no turn yet is still reused.
+  - Regression test: it fails with the fix off ("a fresh Devin for the rewritten history") and passes with it on.
+- **Side calls failed on Devin.** The fold summary, the memory pass and the skill pass ran on the chat's provider
+  through gg-core's API agent, and Devin has no API. They now run as one turn of a short-lived Devin session, closed
+  after (`brain.mjs`).
+  - On the real Devin, the memory pass returned "Ken lives in Sofia." and "Ken drinks his coffee black." in 8.0 s.
+- **Devin tried its own refused tools first.** One chat turn spent 48 s on two refused shell calls. Every new Devin
+  session now opens with a note (`DEVIN_TOOL_NOTE`) that its built-in tools are off and to use the `jarvis` MCP
+  server.
+  - On the real Devin, a "check the Node version" request made 0 attempts at its own shell and ran Jarvis's
+    `run_command` directly.
+- `devin.mjs`: a Devin link that had been started but wasn't connected yet counted as dead, so `warm()` followed by
+  a message started a second Devin. Now only a failed or closed link is replaced.
 - **Devin as a subagent engine** (`showcase/tauri/sidecar/devin.mjs`). A crew slot on the Subagents page can now be
   set to "Devin (local)", next to Codex. The agent runs on the local Devin CLI (`devin acp`, the Agent Client
   Protocol over stdio) with its own sign-in (`devin auth login`). Jarvis's tools reach it as an MCP server given at
@@ -30,5 +81,10 @@
   Windows wrapper resolution.
 
 ### Changed
+- `devin.mjs` is split into `DevinLink` (process, ACP session, tool bridge), `DevinAgent` (subagents: a stop closes
+  it) and `DevinChatAgent` (the chat).
+- `parseModels` also reads each model's context window and whether it's free.
+- The Subagents picker lists Devin's models with the other signed-in providers. Its own "Devin (local)" group only
+  says why Devin is unavailable. A crew slot accepts both `devin:<id>` and `devin:devin/<id>`.
 - `codex.mjs` exports `RELAY`, `ndjson`, `listenBridge` and `eventQueue` so the Devin route can share them.
 - `test/cp13-providers.test.mjs` pins the new `crewRunnable` source, which now has the Devin branch.

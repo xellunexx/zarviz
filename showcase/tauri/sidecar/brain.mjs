@@ -5,6 +5,7 @@ import { Agent } from '@kenkaiiii/gg-agent';
 import { REDACTION_MARKER, environmentSecrets, redactText } from '@kenkaiiii/gg-ai';
 import { getLowestThinkingLevel, getModel, getSummaryModel } from '@kenkaiiii/gg-core';
 import { ClaudeCodeAgent } from './claudecode.mjs';
+import { DEVIN_PROVIDER, DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { redactArgs } from './safety.mjs';
 
@@ -28,20 +29,26 @@ export function sideThinking(provider, model, cap) {
   return LEVELS.indexOf(cap) < LEVELS.indexOf(lowest) ? cap : lowest;
 }
 
-async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking }) {
+async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking, devin }) {
   const thinking = sideThinking(provider, model, chatThinking);
   const common = { model, system, tools: [], maxTurns: 1, thinking, signal };
+  // Devin has no API to call: a side call is one turn of its own short-lived Devin session (devin.mjs), closed after.
   const agent = cc
     ? new ClaudeCodeAgent({ ...common, executable: cc.executable, env: cc.env, cwd })
+    : provider === DEVIN_PROVIDER ? new DevinAgent({ ...common, cwd, devin })
     : new Agent({
       ...common, provider,
       resolveCredentials: async () => { const c = await credsFor(model); return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) }; },
       baseUrl: (await credsFor(model).catch(() => null))?.baseUrl,
     });
   let out = '';
-  for await (const e of agentEvents(agent.prompt(text))) {
-    if (e.type === 'text_delta') out += e.text;
-    else if (e.type === 'error') throw e.error;
+  try {
+    for await (const e of agentEvents(agent.prompt(text))) {
+      if (e.type === 'text_delta') out += e.text;
+      else if (e.type === 'error') throw e.error;
+    }
+  } finally {
+    agent.close?.(); // a Devin session's process ends with the call
   }
   if (!out.trim()) throw new Error('empty reply');
   return out;
