@@ -1,0 +1,17 @@
+{
+  "name": "jarvis-holo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Jarvis's holograms: plan code shared by the sidecar and the overlay, and the three.js renderer bundled into the overlay.",
+  "type": "module",
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "0.21.0",
+    "astronomy-engine": "2.1.19",
+    "katex": "0.19.1",
+    "mathjs": "15.3.0",
+    "three": "0.185.1",
+    "three-globe": "2.45.6",
+    "topojson-client": "3.1.0",
+    "world-atlas": "2.0.2"
+  }
+}

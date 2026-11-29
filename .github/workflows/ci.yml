@@ -34,10 +34,17 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: showcase/tauri/sidecar/package-lock.json
+          cache-dependency-path: |
+            showcase/tauri/sidecar/package-lock.json
+            showcase/holo/package-lock.json
 
       - name: Install sidecar dependencies
         working-directory: showcase/tauri/sidecar
+        run: npm ci
+
+      # The hologram code the sidecar shares with the overlay (showcase/holo/shared) imports its own packages.
+      - name: Install hologram dependencies
+        working-directory: showcase/holo
         run: npm ci
 
       - name: Test sidecar
