@@ -12,6 +12,7 @@ import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.m
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
+import { findClaudeCode } from './codetools.mjs';
 import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
@@ -254,6 +255,7 @@ let routed = null, defaultPick = null;
 // The user's own pick while another model stands in because it can't run (ensureModel): only the pick is saved.
 let chosen = null;
 let turnWords = ''; // what they said this turn, verbatim: attached to every handoff (route, agents)
+let turnAt = 0; // when those words came: a yes counts only for a question asked before them (a Claude Code run's start)
 const saveConfig = () => writeJson(CONFIG_PATH, savedMain({ config, chosen, routed, defaultPick }), { backup: true });
 if (brainMigrated) saveConfig();
 
@@ -808,7 +810,10 @@ const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
+    // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
+    // question (never a system turn, never a Live call, where the row is the way).
+    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -1608,6 +1613,7 @@ const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
+  turnAt = Date.now();
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.

@@ -15,7 +15,9 @@ import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
-import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
+import { agentSystem, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
+import { preToolUseHook } from './ccguard.mjs';
+import os from 'node:os';
 
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
 console.log = console.info = (...a) => console.error(...a);
@@ -69,6 +71,34 @@ export function trimRun(msgs, budgetChars) {
   return msgs.map((m, i) => (m.role === 'tool' && i > 1 && i < keep ? { ...m, content: m.content.map((r) => ({ ...r, content: short(r.content) })) } : withoutThinking(m)));
 }
 
+// A claude_code run (route 'claude-own'): the user's own Claude Code with its own tools in the project folder, Jarvis's
+// plan and finish, and the guard hook (ccguard.mjs); no turn cap of ours and no trimming (its context is its own).
+export function claudeOwnOptions({ a, md, common, home = os.homedir() }) {
+  const cwd = a.project ?? a.dir, access = a.access === 'full' ? 'full' : 'edit';
+  return {
+    ...common, model: md.model ?? undefined, maxTurns: undefined, transformContext: undefined,
+    system: claudeCodeNote({ userName: a.userName, project: cwd, access }), executable: md.cc.executable, cwd,
+    own: { access, trusted: !!md.own?.trusted, guard: preToolUseHook({ home, cwd, readOnly: a.readOnly ?? [] }) },
+  };
+}
+/** Claude Code ended without finish: its last words as the result (an outcome under 90 characters, a report under
+ *  1,200), or null when it said nothing. */
+export function textResult(text) {
+  const t = String(text ?? '').trim();
+  if (!t) return null;
+  const first = (t.match(/^[^\n]*?[.!?](?=\s|$)/)?.[0] ?? t.split('\n')[0]).trim();
+  return { outcome: first.length < 90 ? first : `${first.slice(0, 88)}…`, report: t.length <= 1200 ? t : `${t.slice(0, 1199)}…` };
+}
+const lastText = (messages) => {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'assistant') continue;
+    const t = typeof m.content === 'string' ? m.content : (m.content ?? []).filter((p) => p.type === 'text').map((p) => p.text).join('');
+    if (t.trim()) return t;
+  }
+  return '';
+};
+
 async function run({ agent: a, model: md, content }) {
   allow = a.allow !== false;
   route = steersAfterTurn(md.route) ? md.route : 'api';
@@ -116,6 +146,7 @@ async function run({ agent: a, model: md, content }) {
   };
   const Fake = process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;
   if (Fake) agent = new Fake({ ...common, provider: md.provider });
+  else if (route === 'claude-own') agent = new ClaudeCodeAgent(claudeOwnOptions({ a, md, common }));
   else if (route === 'claude-code') agent = new ClaudeCodeAgent({ ...common, executable: md.cc.executable, env: md.cc.env, cwd: a.dir });
   // Codex runs headless with our tools served to it over MCP (codex.mjs); md.codex is the CLI to run.
   // Types that make or move files (the Builder, Writer, Tidier) may let Codex write in their folder while actions are
@@ -146,12 +177,19 @@ async function run({ agent: a, model: md, content }) {
       else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
       else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
       else if (e.type === 'max_turns') outOfTurns = true;
+      else if (e.type === 'agent_done' && typeof e.costUsd === 'number') send({ t: 'cost', usd: e.costUsd });
       else if (e.type === 'error') throw e.error;
     }
   };
   await once(content);
   // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn.
   while (queued.length && !outOfTurns) await once(queued.splice(0).join('\n'));
+  // Claude Code that ended without finish: its last words are the result, rather than another (billed) turn.
+  if (!result && route === 'claude-own') {
+    const r = textResult(lastText(agent.getMessages?.() ?? []));
+    const c = r && checkFinish(r, { dir: a.dir, deliverTo: a.deliverTo, returns: a.returns });
+    if (c && !c.error) { result = c.result; send({ t: 'finish', result }); }
+  }
   if (!result && !outOfTurns) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
   if (result) return end(true);
   end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result');

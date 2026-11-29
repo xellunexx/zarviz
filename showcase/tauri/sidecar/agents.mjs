@@ -6,23 +6,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import { trustedByClaudeCode } from './claudecode.mjs';
 import { askedLine, exactWords, userWordsBlock, withWords } from './quote.mjs';
+import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
 export const agentsRoot = jarvisRoot;
-export const AGENT_TYPES = ['maker', 'researcher', 'organizer', 'operator'];
+// claude_code: the user's own Claude Code does the task, with its own tools (use_claude_code; never send_agent or a job).
+export const AGENT_TYPES = ['maker', 'researcher', 'organizer', 'operator', 'claude_code'];
+const SEND_TYPES = AGENT_TYPES.filter((t) => t !== 'claude_code');
 // What it hands back: files when something was asked to be made, a written answer (to the chat) otherwise.
 export const RETURNS = ['files', 'answer'];
-export const DEFAULT_RETURNS = { maker: 'files', researcher: 'answer', organizer: 'answer', operator: 'answer' };
+export const DEFAULT_RETURNS = { maker: 'files', researcher: 'answer', organizer: 'answer', operator: 'answer', claude_code: 'answer' };
 const returnsOf = (a) => (RETURNS.includes(a?.returns) ? a.returns : DEFAULT_RETURNS[a?.type] ?? 'files');
 // Every type works with files, commands and the web; the screen and the user's lists stay the chat's. The operator is
 // the exception: a long task in other apps, handed over from a Live call, with the chat's own screen tools (their
 // allowActions and Allow prompts come with them, through agentrun.mjs) and nothing else.
 const WORK_TOOLS = ['read_file', 'list_files', 'search_files', 'write_file', 'run_command', 'web_search', 'web_fetch'];
 export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open'];
-export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS };
+// claude_code works with Claude Code's own tools; of Jarvis's it gets only plan and finish (agentrun.mjs).
+export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS, claude_code: [] };
 export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'draw', 'open', 'see_photo',
   'remember_commitment', 'update_commitment', 'remember_fact', 'forget_fact', 'plan_steps', 'show_list', 'list_commitments', 'about_jarvis'];
 /** The tools an agent of this type gets, from the full set createTools made. */
@@ -178,7 +183,7 @@ function checkPlace(raw, dir) {
   return { place: { kind: fs.statSync(real).isDirectory() ? 'folder' : 'file', path: real, name: path.basename(real) } };
 }
 /** Claude Code and Codex run their own CLI loop: a message sent meanwhile is taken after the current turn. */
-export const steersAfterTurn = (route) => route === 'claude-code' || route === 'codex' || route === 'devin';
+export const steersAfterTurn = (route) => route === 'claude-code' || route === 'claude-own' || route === 'codex' || route === 'devin';
 
 const REPORT_MAX = 1200;
 /** finish's arguments checked: a short outcome, a report (needed when it returns an answer), where it worked, and
@@ -260,7 +265,16 @@ Today is ${now.toDateString()}.`;
 }
 
 // ---------- the manager ----------
+/** What a claude_code run is told on top of Claude Code's own prompt: who it works for and how its result gets back. */
+export function claudeCodeNote({ userName = 'the user', project, access = 'edit' } = {}) {
+  return `You are working for ${userName} in the background: their assistant Jarvis handed you this task, and ${userName} said yes to this run. Nobody reads your messages while you work, so don't ask questions; do what the brief says. Work in ${project}.${access === 'edit' ? ' Commands are off for this run (Edit files only): if the task needs them, say so in finish.' : ''} When you're done (or can't go on), call the finish tool once: outcome is one plain sentence under 90 characters; report is what you did or found, plain text under 1,200 characters, the answer first; place is the folder or file you worked on. Then stop.`;
+}
+
 const LIMITS = { running: 3, local: 1, workMs: 30 * 60_000, turns: 80, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000 };
+// A Claude Code run: its own turns (no cap of ours), a build or test reports only when it ends, and coding takes longer.
+const CLAUDE_CODE_LIMITS = { ...LIMITS, workMs: 2 * 3600_000, turns: Infinity, stuckMs: 15 * 60_000 };
+const limitsOf = (a) => (a?.type === 'claude_code' ? CLAUDE_CODE_LIMITS : LIMITS);
+const minutes = (ms) => (ms >= 3600_000 ? `${ms / 3600_000} hour${ms === 3600_000 ? '' : 's'}` : `${ms / 60_000} minutes`);
 const GLYPH = { act_in_app: 'gear', read_window: 'eye', take_screenshot: 'eye', list_windows: 'eye', write_file: 'pen', web_fetch: 'lens', web_search: 'lens', run_command: 'gear', read_file: 'eye', list_files: 'eye', search_files: 'eye' };
 const IMAGE = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const one = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -274,7 +288,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
 export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now() }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   const agents = new Map(), procs = new Map();
-  const running = () => [...agents.values()].filter((a) => a.state === 'working' || a.state === 'waiting');
+  const running = () => [...agents.values()].filter((a) => a.state === 'working' || (a.state === 'waiting' && !a.ask?.start));
   const pub = (a) => ({
     id: a.id, title: a.title, type: a.type, sub: a.subLabel ?? null, state: a.state, step: a.step ?? '', tool: a.tool ?? null, started: a.started, ended: a.ended ?? null,
     workMs: a.workMs + (a.state === 'working' && a.workFrom ? now() - a.workFrom : 0), live: a.state === 'working',
@@ -316,7 +330,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const newId = () => { for (;;) { const id = `a${Math.random().toString(36).slice(2, 5)}`; if (!agents.has(id)) return id; } };
   const actionsOff = 'File edits and commands are switched off, and agents need them. Tell the user to turn on "Allow File Edits & Commands" if they want one.';
 
-  async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false } = {}) {
+  async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false, folder, access } = {}) {
     await loaded;
     // A specialist from the crew: its type, its role in front of the brief, and the model picked for it.
     const inherited = !subagent && cont ? agents.get(String(cont))?.sub : null; // a continued run stays with its specialist (if still on the crew)
@@ -330,6 +344,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (!AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
     if (returns != null && !RETURNS.includes(returns)) throw new Error(`returns must be one of ${RETURNS.join(', ')}.`);
     if (!String(brief ?? '').trim()) throw new Error('The brief is empty: say everything the agent needs, it sees none of this conversation.');
+    if (type === 'claude_code') return askClaudeCode({ title, brief: String(brief), folder, access, modelName, cont, returns, scheduled });
     const md = await config.model(sub ? { spec: sub.spec, slot: sub.slot } : modelName ? String(modelName) : undefined); // a model they named for it, else the usual
     // What they said this turn, verbatim (sidekick.mjs); a scheduled run belongs to no turn.
     const words = scheduled ? '' : String(config.userWords?.() ?? '').trim();
@@ -397,6 +412,85 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     return a;
   }
 
+  // claude_code: asked first. The run is made and shown waiting for the user's yes, its question naming the task, the
+  // folder, the access level and the model; nothing is spawned until that yes (answerStart), Skip Allow prompts or not.
+  const ACCESS = { edit: 'Edit files (no commands)', full: "Full access (commands aren't limited to the folder)" };
+  async function claudeCodeReady() {
+    const c = await config.claudeCode?.();
+    if (!c?.loggedIn) throw new Error(`Claude Code isn't installed or signed in on this computer. Tell ${userName}: install Claude Code and sign in to it (claude auth login in a terminal), then ask again.`);
+    return c;
+  }
+  async function askClaudeCode({ title, brief, folder, access = 'edit', modelName, cont, returns, scheduled }) {
+    if (scheduled) throw new Error(`A Claude Code run can't be scheduled: each one needs ${userName}'s yes when it starts.`);
+    if (!ACCESS[access]) throw new Error('access is edit or full.');
+    await claudeCodeReady();
+    const ro = config.readOnly?.() ?? [];
+    const named = namedReadOnly(brief, home, ro);
+    if (named) throw new Error(`The brief names a folder no coding tool may change. ${named.why ?? READ_ONLY_REASON}`);
+    const where = folder ? checkProjectFolder(String(folder), home, { readOnly: ro }) : null;
+    if (where?.level === 'block') throw new Error(where.reason);
+    let a = cont ? agents.get(String(cont)) : null;
+    if (cont && (!a || a.type !== 'claude_code')) throw new Error(`No Claude Code run ${cont}. The ids are in the Agents part of the live state.`);
+    if (a && (a.state === 'working' || a.state === 'waiting')) throw new Error(`${a.id} is still going: use tell_agent to steer it.`);
+    if (a) Object.assign(a, { brief, runs: (a.runs ?? 1) + 1, result: null, reason: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
+    else {
+      await fs.promises.mkdir(dirOf, { recursive: true });
+      const name = folderName(title, new Date(now()), await fs.promises.readdir(dirOf).catch(() => []));
+      a = { id: newId(), type: 'claude_code', title: one(title, 60) || 'Claude Code', brief, folder: name, dir: path.join(dirOf, name), runs: 1, deliverTo: null, delivered: [] };
+      for (const s of ['files', 'work', 'inputs']) await fs.promises.mkdir(path.join(a.dir, s), { recursive: true });
+    }
+    const words = String(config.userWords?.() ?? '').trim();
+    if (words) a.request = words;
+    const project = where?.path ?? a.project ?? a.dir, model = modelName ? String(modelName) : null;
+    Object.assign(a, {
+      project, access, ccModel: model, returns: RETURNS.includes(returns) ? returns : 'answer',
+      state: 'waiting', told: false, started: now(), workMs: 0, workFrom: null, turns: 0, tokens: { in: 0, out: 0 }, costUsd: null,
+      model: { provider: 'anthropic', model: model ?? 'default', route: 'claude-own' },
+      ask: { id: 'start', start: true, at: now(), question: `Start Claude Code on "${one(brief, 160)}" in ${project}, with ${ACCESS[access]}, on ${model ?? "Claude Code's default model"}?` },
+    });
+    agents.set(a.id, a);
+    await saveState(a);
+    tell('ask', a);
+    log('agent_ask_start', { id: a.id, access, folder: project });
+    return a;
+  }
+  const claudeJson = () => { try { return JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')); } catch { return null; } };
+  // The answer to a run's start question. A no always counts. A yes counts from its row, or from the chat only when the
+  // user's own words this turn, after the question, say yes (userYes), and with two runs waiting, name this one.
+  async function answerStart(a, allow, via) {
+    if (!allow) {
+      Object.assign(a, { state: 'stopped', reason: 'Not started: you said no', ask: null, ended: now(), told: true });
+      await record(a); tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason });
+      return { started: false };
+    }
+    if (via === 'chat') {
+      if (!config.userYes?.(a.ask.at)) return { error: `Only ${userName} can start it: Start on its row, or ${userName} saying yes to it themselves. Ask them.` };
+      const others = [...agents.values()].filter((x) => x !== a && x.state === 'waiting' && x.ask?.start);
+      const w = String(config.userWords?.() ?? '').toLowerCase();
+      const named = w.includes(a.id.toLowerCase()) || a.title.toLowerCase().split(/\W+/).filter((x) => x.length >= 4).some((x) => w.includes(x));
+      if (others.length && !named) return { error: `Two Claude Code runs are waiting for a yes: ask ${userName} which one (or they press Start on its row).` };
+    }
+    const fail = async (reason) => {
+      Object.assign(a, { state: 'failed', reason, ask: null, ended: now(), told: false });
+      await record(a); tell('fail', a); log('agent_end', { id: a.id, state: a.state, reason });
+      return { error: reason };
+    };
+    let cc;
+    try { cc = await claudeCodeReady(); } catch (e) { return fail(e.message); }
+    const busy = running().length;
+    if (busy >= LIMITS.running) return { error: `${busy} agents are already working, and ${LIMITS.running} at once is the most. It stays waiting: say yes again when one is done.` };
+    const md = { provider: 'anthropic', model: a.ccModel ?? undefined, route: 'claude-own', cc: { executable: cc.executable }, own: { trusted: trustedByClaudeCode(a.project, claudeJson()) } };
+    Object.assign(a, { ask: null, state: 'working', told: true, workFrom: now() });
+    let before = '';
+    if (a.runs > 1) before = `\n\nThis continues earlier work. Earlier runs:\n${(await fs.promises.readFile(path.join(a.dir, 'history.md'), 'utf8').catch(() => '')).slice(-4000)}`;
+    const opening = a.request ? `${userWordsBlock(userName, a.request)}\n\nBrief from ${userName}'s assistant:\n${a.brief}` : `Brief from ${userName}:\n${a.brief}`;
+    await saveState(a);
+    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: null, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: null, project: a.project, access: a.access }, model: md, content: `${opening}${before}` });
+    tell('launch', a);
+    log('agent_start', { id: a.id, type: a.type, provider: 'anthropic', model: md.model ?? 'default', route: md.route, run: a.runs, access: a.access });
+    return { started: true };
+  }
+
   function spawn(a, startMsg) {
     const child = fork(runner, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced', env: { ...process.env, JARVIS_AGENT: a.id } });
     const p = { child, beat: now(), event: now(), end: null, stopping: null, kill: null };
@@ -417,7 +511,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     else if (m.t === 'ui' && m.m?.kind === 'hands') ui(m.m); // an operator acting: clicks go through the overlay
     else if (m.t === 'turn') {
       p.event = now(); a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
-      if (a.turns > LIMITS.turns) stop(a.id, { state: 'failed', reason: `Used all its ${LIMITS.turns} turns` });
+      if (a.turns > limitsOf(a).turns) stop(a.id, { state: 'failed', reason: `Used all its ${limitsOf(a).turns} turns` });
     } else if (m.t === 'plan') { p.event = now(); a.step = one(m.text, 60); update(a); }
     else if (m.t === 'ask' && config.skipAllow?.()) {
       // "Skip Allow prompts": the agent's yes/no is answered yes here, and nothing else changes (BLOCK verdicts never ask).
@@ -431,6 +525,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
     } else if (m.t === 'finish') a.result = m.result;
+    else if (m.t === 'cost' && typeof m.usd === 'number') a.costUsd = (a.costUsd ?? 0) + m.usd;
     else if (m.t === 'end') p.end = m;
   }
   function resume(a) {
@@ -448,12 +543,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state !== 'done') a.result = null; }
     else if (p.end?.ok && a.result) a.state = 'done';
     else { a.state = 'failed'; a.result = null; a.reason = p.end?.error ? one(p.end.error, 120) : `It crashed (${code ?? signal})`; }
+    // A Claude Code run's cost (from its own end report) goes in its report, so the chat can say it.
+    if (a.state === 'done' && typeof a.costUsd === 'number') a.result = { ...a.result, report: `${a.result.report ? `${a.result.report}\n\n` : ''}Cost: $${a.costUsd.toFixed(2)}` };
     // Done and failed are news for the chat; stopping one (them, or closing Jarvis) isn't.
     a.told = a.state === 'stopped';
     if (a.state === 'done' && a.deliverTo) await deliver(a);
     await record(a);
     tell(a.state === 'done' ? 'done' : a.state === 'failed' ? 'fail' : 'gone', a);
-    log('agent_end', { id: a.id, state: a.state, reason: a.reason ?? null, turns: a.turns, in: a.tokens.in, out: a.tokens.out, ms: a.workMs });
+    log('agent_end', { id: a.id, state: a.state, reason: a.reason ?? null, turns: a.turns, in: a.tokens.in, out: a.tokens.out, ms: a.workMs, ...(typeof a.costUsd === 'number' ? { costUsd: a.costUsd } : {}) });
   }
   // A copy of each file it made goes where they asked; nothing there is overwritten.
   async function deliver(a) {
@@ -484,16 +581,18 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     for (const a of running()) {
       const p = procs.get(a.id);
       if (!p || p.stopping) continue;
-      if (pub(a).workMs > LIMITS.workMs) stop(a.id, { state: 'failed', reason: 'Took longer than 30 minutes' });
+      const L = limitsOf(a);
+      if (pub(a).workMs > L.workMs) stop(a.id, { state: 'failed', reason: `Took longer than ${minutes(L.workMs)}` });
       else if (t - p.beat > LIMITS.beatMs) stop(a.id, { state: 'failed', reason: 'Froze (no heartbeat for a minute)' });
-      else if (a.state === 'working' && t - p.event > LIMITS.stuckMs) stop(a.id, { state: 'failed', reason: 'Got stuck (nothing happened for 3 minutes)' });
+      else if (a.state === 'working' && t - p.event > L.stuckMs) stop(a.id, { state: 'failed', reason: `Got stuck (nothing happened for ${minutes(L.stuckMs)})` });
     }
   }
   const watch = setInterval(check, 5000);
   watch.unref?.();
 
-  function answer(id, allow) {
+  function answer(id, allow, { via = 'row' } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
+    if (a?.ask?.start && a.state === 'waiting') return answerStart(a, !!allow, via);
     if (!a?.ask || !p) return false;
     p.child.send({ t: 'reply', id: a.ask.id, value: !!allow });
     resume(a);
@@ -558,7 +657,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       name: 'send_agent',
       description: `Start a background agent: it works on its own in its own folder (~/Jarvis/Agents) while you keep talking, and shows as a row in the top-right corner of the screen. Use it when ${userName} asks for an agent or for work in the background, or for long hands-off work (a website, a document or slides, deep research, tidying a folder) after offering it and hearing yes. Never for a quick answer or anything on the screen. type: maker (makes files: pages, documents, code, pictures), researcher (finds things out on the web and writes notes), organizer (moves and renames files, with one yes for the batch), operator (works other apps on the screen for a long multi-step task, with the same Allow prompts: only when the live state says to use one). title: 2 to 5 words for its row. brief: everything it needs, complete and specific, because it sees none of this conversation: what to make or find, for whom, the style, every name and detail ${userName} gave (quote their own words where they matter, never reword a name or a number), and what done looks like. Their exact words are attached to the brief for you, so the agent always has them. subagent: a specialist from the Subagents list in the live state (its type and model are then set for you, so type and model can be left out); give it a prompt for its own part of the job. model: only when they named a model for this agent ("use Gemini for it", "have Opus do it"): its name as they said it; otherwise leave it out. inputs: paths of files it should have, or "snap" for the picture sent with this request. deliver_to: a folder they named for the result ("on my Desktop" → ~/Desktop). continue: the id of a finished agent, to carry on in its folder. returns: files when they asked for something made (a page, a document, slides, a picture, "save it as…"); answer when they want something found out or done (a question, a check, tidying, a lookup), and then it reports back to you, with no file. Left out: files for a maker, answer otherwise. Once it starts, say nothing more: its launch on screen is your reply.`,
       parameters: z.object({
-        type: z.enum(AGENT_TYPES).optional(), subagent: z.string().max(40).optional(), title: z.string().min(1).max(60), brief: z.string().min(1).max(8000),
+        type: z.enum(SEND_TYPES).optional(), subagent: z.string().max(40).optional(), title: z.string().min(1).max(60), brief: z.string().min(1).max(8000),
         inputs: z.array(z.string().max(500)).max(10).optional(), deliver_to: z.string().max(500).optional(), continue: z.string().max(12).optional(),
         returns: z.enum(RETURNS).optional(),
         model: z.string().max(80).optional(),
@@ -582,9 +681,26 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       execute: async ({ id }) => { if (!stop(id)) throw new Error(`${id} isn't working.`); return `Stopping ${id}.`; },
     },
     {
+      name: 'use_claude_code',
+      description: `Hand a task to ${userName}'s own Claude Code, which does it in the background with its own tools and their setup (skills, plugins, MCP servers, CLAUDE.md). Only when ${userName} names Claude Code ("have Claude Code fix…", "use Claude Code for…"); otherwise use send_agent. It starts only after ${userName}'s yes on its row, so say one short line that it's waiting for their yes. folder: the project folder they named (a path; leave out for its own folder under ~/Jarvis/Agents). access: edit (the default: reads and edits files, no commands) or full (also runs commands, which aren't limited to the folder): full only when the task needs commands, like building, testing or installing. title: 2 to 5 words. brief: everything it needs, complete and specific (it sees none of this conversation). model: only when they named one. continue: the id of an earlier Claude Code run, to carry on in its folder.`,
+      parameters: z.object({
+        title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), folder: z.string().max(400).optional(),
+        access: z.enum(['edit', 'full']).optional(), model: z.string().max(60).optional(), continue: z.string().max(12).optional(),
+      }),
+      execute: async ({ title, brief, folder, access, model, continue: cont }) => {
+        const a = await start({ type: 'claude_code', title, brief, folder, access, model, continue: cont });
+        return `${a.id} is waiting for ${userName}'s yes on its row: ${a.ask.question} Tell them in one short line; it starts when they press Start or say yes to you.`;
+      },
+    },
+    {
       name: 'answer_agent', description: `Answer an agent that is waiting for ${userName}'s yes, when they say it to you ("allow it", "no, don't"). Only with their answer, never on your own.`,
       parameters: z.object({ id: z.string().max(12), allow: z.boolean() }),
-      execute: async ({ id, allow }) => { if (!answer(id, allow)) throw new Error(`${id} isn't waiting for an answer.`); return allow ? `Allowed; ${id} carries on.` : `Told ${id} no; it carries on without that.`; },
+      execute: async ({ id, allow }) => {
+        const r = await answer(id, allow, { via: 'chat' });
+        if (r === false) throw new Error(`${id} isn't waiting for an answer.`);
+        if (r?.error) throw new Error(r.error);
+        if (r?.started !== undefined) return r.started ? `Started ${id}; it reports back when it's done.` : `${id} won't start.`;
+        return allow ? `Allowed; ${id} carries on.` : `Told ${id} no; it carries on without that.`; },
     },
     {
       name: 'agent_report', description: 'What an agent was asked, what it made and where: its history and file list.',

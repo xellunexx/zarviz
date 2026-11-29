@@ -43,6 +43,7 @@ export async function addJob({ title, brief, type = 'researcher', returns, subag
   if (!title) throw new Error('A job needs a title: 2 to 5 words.');
   if (!brief) throw new Error('The brief is empty: say everything the agent needs each time it runs; it sees none of this conversation.');
   if (brief.length > 8000) throw new Error('Keep the brief under 8,000 characters.');
+  if (type === 'claude_code') throw new Error("A Claude Code run can't be scheduled: each one needs the user's yes when it starts.");
   if (!AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
   if (returns != null && !RETURNS.includes(returns)) throw new Error(`returns must be one of ${RETURNS.join(', ')}.`);
   if (load().jobs.length >= MAX_JOBS) throw new Error(`There are already ${MAX_JOBS} scheduled jobs, the most there can be. Remove one first.`);
@@ -59,6 +60,7 @@ export async function addJob({ title, brief, type = 'researcher', returns, subag
 export async function updateJob(id, { paused, due, repeat, title, brief, type } = {}, now = Date.now()) {
   const j = find(id);
   if (!j) return null;
+  if (type === 'claude_code') throw new Error("A Claude Code run can't be scheduled: each one needs the user's yes when it starts.");
   if (type !== undefined && !AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
   if (type !== undefined) j.type = type;
   if (title !== undefined && String(title).trim()) j.title = String(title).trim().slice(0, 60);
