@@ -364,6 +364,49 @@ function sdkOptions(o, resume, link) {
   };
   return { bridge, abortController, options };
 }
+// ---------- Claude Code with its own tools (the claude_code agent type) ----------
+// The user's own Claude Code does the task: its tools, its prompt, their skills, plugins, MCP servers and CLAUDE.md,
+// signed in its own way. Jarvis adds only its plan and finish tools (through the bridge) and the guard hook
+// (ccguard.mjs). access: 'edit' (edits go through, the shell is refused) or 'full' (every permission check skipped).
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash']);
+const NOT_PASSED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR'];
+export function ownSdkOptions({ access, cwd, model, append = '', trusted = false, guard = [], bridge, executable, abortController, stderr }) {
+  const env = { ...process.env };
+  for (const k of NOT_PASSED) delete env[k];
+  const full = access === 'full';
+  return {
+    cwd,
+    ...(model ? { model } : {}),
+    tools: { type: 'preset', preset: 'claude_code' },
+    systemPrompt: { type: 'preset', preset: 'claude_code', append },
+    settingSources: trusted ? ['user', 'project', 'local'] : ['user'],
+    mcpServers: { [MCP_SERVER]: bridge.config },
+    allowedTools: bridge.allowedTools(),
+    permissionMode: full ? 'bypassPermissions' : 'acceptEdits',
+    ...(full ? { allowDangerouslySkipPermissions: true } : {}),
+    canUseTool: async (name, toolInput) => (!full && SHELL_TOOLS.has(name)
+      ? { behavior: 'deny', message: 'Commands are off for this run (Edit files only). Say so in finish if the task needs them.' }
+      : { behavior: 'allow', updatedInput: toolInput }),
+    hooks: { PreToolUse: guard },
+    includePartialMessages: true,
+    pathToClaudeCodeExecutable: executable,
+    env,
+    ...(abortController ? { abortController } : {}),
+    ...(stderr ? { stderr } : {}),
+  };
+}
+/** Whether Claude Code already trusts this folder (its ~/.claude.json entry has the trust dialog accepted). */
+export function trustedByClaudeCode(dir, claudeJson, platform = process.platform) {
+  const key = (p) => { const s = String(p).replace(/\\/g, '/').replace(/(.)\/+$/, '$1'); return platform === 'win32' || platform === 'darwin' ? s.toLowerCase() : s; };
+  const want = key(dir);
+  return Object.entries(claudeJson?.projects ?? {}).some(([k, v]) => key(k) === want && v?.hasTrustDialogAccepted === true);
+}
+function ownOptions(o, link) {
+  const bridge = createToolBridge({ tools: o.tools ?? [], signal: () => link.signal, onEvent: (event) => link.onEvent?.(event) });
+  const abortController = new AbortController();
+  return { bridge, abortController, options: ownSdkOptions({ ...o.own, cwd: o.cwd, model: o.model, append: o.system ?? '', bridge, executable: o.executable, abortController, stderr: (d) => link.stderr?.(d) }) };
+}
+
 /** Starts a spare for a next request with these options, unless one is already waiting for exactly that. */
 export function warmSpare(o, resume) {
   const key = spareKey(o, resume);
@@ -399,7 +442,7 @@ async function* claudeCodeLoop(messages, o) {
   let run, input, q, warmUsed = false;
   const begin = async (s) => {
     const fresh = {};
-    run = s ?? { link: fresh, ...sdkOptions(o, o.resume, fresh) };
+    run = s ?? { link: fresh, ...(o.own ? ownOptions(o, fresh) : sdkOptions(o, o.resume, fresh)) };
     Object.assign(run.link, link);
     input = new Channel();
     input.push(toSdkUserMessage(first));
@@ -427,7 +470,7 @@ async function* claudeCodeLoop(messages, o) {
   };
   if (aborted) onAbort(); else o.signal?.addEventListener('abort', onAbort, { once: true });
 
-  let hitMaxTurns = false;
+  let hitMaxTurns = false, costUsd = null;
   try {
     for await (const item of channel) {
       if (item.kind === 'wake') continue;
@@ -447,6 +490,7 @@ async function* claudeCodeLoop(messages, o) {
         throw new Error(detail || `Claude Code stopped: ${message.subtype}`);
       }
       if (message.is_error) throw new Error(message.result || mapper.syntheticError || 'Claude Code request failed.');
+      if (typeof message.total_cost_usd === 'number') costUsd = message.total_cost_usd;
       break;
     }
   } finally {
@@ -457,7 +501,7 @@ async function* claudeCodeLoop(messages, o) {
   }
   if (aborted) mapper.pairDanglingToolCalls(INTERRUPTED_NOTE);
   if (hitMaxTurns) yield { type: 'max_turns', totalTurns: mapper.turn, maxTurns: o.maxTurns ?? 0 };
-  yield { type: 'agent_done', totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage } };
+  yield { type: 'agent_done', totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage }, ...(costUsd != null ? { costUsd } : {}) };
   return { message: mapper.lastAssistant ?? { role: 'assistant', content: [] }, totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage } };
 }
 
