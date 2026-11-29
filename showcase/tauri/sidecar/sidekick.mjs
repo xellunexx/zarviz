@@ -11,8 +11,8 @@ import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
-import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
-import { findClaudeCode } from './codetools.mjs';
+import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
+import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
@@ -819,6 +819,9 @@ const agents = createAgents({
   },
 });
 tools.push(...agents.tools);
+// Claude Code's and Antigravity's management commands, and an agent chat opened in Antigravity (codetools.mjs): each
+// change asked every time, Skip Allow prompts or not; folders checked like a Claude Code run's.
+tools.push(...createCodeTools({ ask, isYes, userName, checkFolder: (d) => checkProjectFolder(d, HOME, { readOnly: lockedDirs() }) }));
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });

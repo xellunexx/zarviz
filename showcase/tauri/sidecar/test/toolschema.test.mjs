@@ -20,6 +20,20 @@ assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => fal
   assert.deepEqual(extra.map((t) => t.name), ['add_connection', 'remove_connection', 'connection_tools', 'use_connection']);
   tools.push(...extra);
 }
+// Claude Code and Antigravity (codetools.mjs) and the agents' own tools (use_claude_code among them).
+{
+  const { createCodeTools } = await import('../codetools.mjs');
+  const { isYes } = await import('../safety.mjs');
+  const code = createCodeTools({ ask: async () => null, isYes, findAntigravity: () => ({ exe: 'x', cli: 'y', env: {} }), checkFolder: () => ({ level: 'safe', path: '/x' }) });
+  assert.deepEqual(code.map((t) => t.name), ['coding_tool', 'use_antigravity']);
+  tools.push(...code);
+  const os = await import('node:os'), fs = await import('node:fs'), nodePath = await import('node:path');
+  const { createAgents } = await import('../agents.mjs');
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-schema-'));
+  const agentTools = createAgents({ fork: () => null, ui: () => {}, config: {}, root, runner: 'x', safety: {}, home: root }).tools;
+  assert.ok(agentTools.some((t) => t.name === 'use_claude_code'));
+  tools.push(...agentTools);
+}
 
 // Regression: the old fetch_url's url had format "uri", which OpenAI strict schemas reject, failing every OpenAI request.
 const formats = [];
