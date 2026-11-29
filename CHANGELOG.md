@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Added (after 8f1e12c)
+- **Jarvis can hand work to your own Claude Code and to Antigravity, after your yes for each run.** Until now it used
+  Claude Code only as its brain ("Sign in with Claude"), with Jarvis's tools; your Claude Code's own tools, skills,
+  plugins, MCP servers and CLAUDE.md were out of reach. Design: `docs/superpowers/specs/2026-11-29-claude-code-agents-design.md`.
+  - **A new background agent type, `claude_code`** (`use_claude_code`, only when you name Claude Code). Your own
+    `claude` (on PATH or `~/.local/bin`, signed in) runs the task through the Claude Agent SDK with its own tools and
+    your user settings. A project's own settings load only when Claude Code already trusts that folder. It shows a row
+    in the corner, can be stopped, reports its result and cost, and can't be scheduled.
+  - **Nothing starts before your yes for that run**, also with Skip Allow prompts on. The run waits on its row, and the
+    question names the task, the folder, the access and the model. A yes counts from the row's Start, or from your own
+    words in a request of yours said after the question. Agent news, jobs and reminders never count, and a Live call
+    uses the row. With two runs waiting, a bare yes approves neither.
+  - **Two access levels:** Edit files (`acceptEdits`, shell tools refused) or Full access (`bypassPermissions`). The
+    question says that commands aren't limited to the folder.
+  - **Jarvis's hard blocks still apply inside a run** (`ccguard.mjs`, a `PreToolUse` hook, which runs in every
+    permission mode). Secrets are never read, Jarvis's own folders and the second brain's evidence are never written,
+    and what `classifyCommand` never runs stays refused.
+  - **Folders** (`checkProjectFolder`): anywhere a project can be, also outside the home folder. Never Jarvis's own
+    folders, a system or startup folder, a secrets folder, a whole drive or the whole home folder. A brief that names
+    a locked folder is refused too.
+  - **Limits for these runs:** up to 2 hours of work, 15 minutes without news before it counts as stuck, no turn cap of
+    Jarvis's own. A run waiting for its yes takes none of the 3 working slots.
+  - **Antigravity** (`use_antigravity`, only when you name it): after a yes, an agent chat opens in its window on a
+    folder. Antigravity has no headless mode, so the results stay there.
+  - **Managing both** (`coding_tool`): looking needs no yes (`mcp list` / `get`, `plugin list`, `agents --json`,
+    `doctor`, versions, extensions). Every change is asked (`mcp add-json -s user` / `remove`, plugin install,
+    uninstall, enable and disable, `update`, extension install and uninstall, `--add-mcp`). Nothing goes through a
+    shell, so a prompt or name can't run anything.
+  - **Never run, from Jarvis or inside a run:** `claude purge`, `auth`, `setup-token`, `ultrareview`, `install`,
+    `gateway`, `import`, `respawn`, and `antigravity-ide tunnel` / `serve-web`.
+  - Tests: `safety (project folders)`, `safety (coding tools)`, `ccguard`, `claudecodeown`, `claudecodeownrun`,
+    `claudecodeagent`, `codetools`, plus `toolschema` for the new schemas.
+
 ### Fixed (after e4c8eb1)
 - **Jarvis gave up in the middle of screen-heavy requests on Claude Opus 5.5.** It happened 4 times on 29 Nov. After a
   few screenshots, Anthropic refused the next step: "Invalid `signature` in `thinking` block. The block is bound to a
