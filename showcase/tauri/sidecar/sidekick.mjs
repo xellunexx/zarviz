@@ -56,7 +56,7 @@ import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_VOICES } from './gemini.mjs';
-import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred } from './microsoft.mjs';
+import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred, whenVoices } from './microsoft.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
@@ -315,6 +315,8 @@ async function useTts(id, key) {
   if (speech.provider === id) speech.setKey(key);
 }
 aimSpeaker(tts().id);
+// Microsoft's voices come with its key check, which can finish after the Settings page was sent: send it again then.
+whenVoices(() => { if (panelOpen) panel(); if (onboarding) obState(); });
 // Read once, and again later if the keychain couldn't be read yet (locked at login, or its prompt unanswered): before,
 // one failed read left spoken replies off until the app restarted.
 const voiceKeysLoaded = retryLoad(async () => {
@@ -2437,7 +2439,7 @@ function panelState() {
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
-    microsoftKey: hasVoiceKey('microsoft'), microsoftVoice: msVoice(), microsoftVoices: microsoftVoices(),
+    microsoftKey: hasVoiceKey('microsoft'), microsoftVoice: msVoice(), microsoftVoices: microsoftVoices([msVoice(), ...Object.values(MS_LOOK_VOICES)]),
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,

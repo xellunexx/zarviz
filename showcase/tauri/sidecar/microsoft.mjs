@@ -45,12 +45,23 @@ export function makeCred(key, region) {
 
 // The resource's voices, read by microsoftAccount: name → { name, label, locale, styles }.
 const catalog = new Map();
-/** The voices to offer: the resource's own (multilingual ones, Bulgarian and English first), else MS_VOICES. */
-export function microsoftVoices() {
-  if (!catalog.size) return MS_VOICES.map((id) => ({ id, name: id }));
+const listeners = new Set();
+/** fn() once the resource's voice list has been read (each time): the Settings page sent before it was in is stale. */
+export const whenVoices = (fn) => { listeners.add(fn); };
+const label = (v) => `${v.label} · ${v.locale}${v.styles.length ? ` · ${v.styles.length} styles` : ''}`;
+/**
+ * The voices to offer: the resource's own (multilingual ones, Bulgarian and English first), else MS_VOICES. Those in
+ * `include` (the one in use, each look's own) are always offered, first, even before the list is read or when it
+ * doesn't rank them in: a picker that doesn't list the voice in use shows another and could save it.
+ */
+export function microsoftVoices(include = []) {
   const rank = (v) => (/Multilingual/.test(v.name) ? 0 : v.locale.startsWith('bg-') ? 1 : v.locale.startsWith('en-') ? 2 : 3);
-  return [...catalog.values()].filter((v) => rank(v) < 3).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
-    .map((v) => ({ id: v.name, name: `${v.label} · ${v.locale}${v.styles.length ? ` · ${v.styles.length} styles` : ''}` }));
+  const listed = catalog.size
+    ? [...catalog.values()].filter((v) => rank(v) < 3).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).map((v) => ({ id: v.name, name: label(v) }))
+    : MS_VOICES.map((id) => ({ id, name: id }));
+  const first = [...new Set(include.filter(Boolean))].filter((id) => !listed.some((v) => v.id === id))
+    .map((id) => ({ id, name: catalog.has(id) ? label(catalog.get(id)) : id }));
+  return [...first, ...listed];
 }
 export const voiceStyles = (name) => catalog.get(name)?.styles ?? [];
 
@@ -66,6 +77,7 @@ export async function microsoftAccount(cred, { fetchImpl = fetch, timeout = 8000
     if (Array.isArray(list) && list.length) {
       catalog.clear();
       for (const v of list) if (v?.ShortName) catalog.set(v.ShortName, { name: v.ShortName, label: v.LocalName || v.DisplayName || v.ShortName, locale: v.Locale ?? '', styles: Array.isArray(v.StyleList) ? v.StyleList : [] });
+      for (const fn of listeners) { try { fn(); } catch {} }
     }
     return { ok: true, credit: null };
   } catch {

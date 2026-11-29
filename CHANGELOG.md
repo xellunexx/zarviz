@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed (after ae16b75)
+- **The Microsoft voice picker could miss the voice in use (Florian) and show Ava instead.**
+  - The resource's voice list comes with the key check, which finished about 10 s after Jarvis started. A Settings
+    page sent before then had only the six built-in voices, and nothing sent it again.
+  - Measured: the real check takes about 1.1 s and loads 152 voices, Florian included, so the list itself was fine.
+  - Now the engine announces when the list is in (`whenVoices`) and the page is sent again.
+  - The picker always offers the voice in use and every look's own voice, first, even before the list arrives or
+    when the list doesn't rank them in. A picker that doesn't list the selected voice shows another, and touching it
+    could save that one.
+  - Regression test: it failed before the fix (the voice in use was missing) and passes now.
+
 ### Changed (after a772225)
 - **JARVIS's Microsoft voice is Florian** (`de-DE-FlorianMultilingualNeural`, male, multilingual).
   - Andrew's Bulgarian sounded foreign, and the native Bulgarian voice Борислав was worse; Microsoft has only two

@@ -69,7 +69,15 @@ assert.match(ssml('Hi', { voice: 'bg-BG-KalinaNeural', style: 'cheerful' }), /xm
 // The voice list (read by the key check): it fills the styles and the voices offered, multilingual, then Bulgarian and
 // English ones; the rest aren't offered. Before it's read, the built-in few.
 assert.deepEqual(microsoftVoices().map((v) => v.id), MS_VOICES);
+// Regression (2026-11-29): before the list was read, the picker offered only the built-in few, which left out the voice
+// in use (JARVIS's Florian): it showed Ava instead, and touching it would have saved the wrong voice. The voices passed
+// in (the one in use, each look's own) are always offered, first.
+assert.deepEqual(microsoftVoices(['de-DE-FlorianMultilingualNeural', 'en-US-AvaMultilingualNeural']).map((v) => v.id),
+  ['de-DE-FlorianMultilingualNeural', ...MS_VOICES], 'the voice in use first, no voice twice');
 {
+  const { whenVoices } = await import('../microsoft.mjs');
+  let heard = 0;
+  whenVoices(() => heard++); // the Settings page is sent again once the real list is in
   const list = [
     { ShortName: 'fr-FR-DeniseNeural', LocalName: 'Denise', Locale: 'fr-FR' },
     { ShortName: 'en-US-AriaNeural', LocalName: 'Aria', Locale: 'en-US', StyleList: ['cheerful', 'sad', 'whispering'] },
@@ -82,6 +90,10 @@ assert.deepEqual(microsoftVoices().map((v) => v.id), MS_VOICES);
   assert.equal(seen.url, 'https://westeurope.tts.speech.microsoft.com/cognitiveservices/voices/list');
   assert.equal(seen.init.headers['Ocp-Apim-Subscription-Key'], 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4');
   assert.deepEqual(microsoftVoices().map((v) => v.id), ['en-US-AvaMultilingualNeural', 'bg-BG-KalinaNeural', 'en-US-AriaNeural']);
+  assert.equal(heard, 1, 'told once the list is in');
+  // A voice in use that the list doesn't offer (or ranks out) is still there, named by its id.
+  assert.deepEqual(microsoftVoices(['fr-FR-DeniseNeural']).map((v) => v.id), ['fr-FR-DeniseNeural', 'en-US-AvaMultilingualNeural', 'bg-BG-KalinaNeural', 'en-US-AriaNeural']);
+  assert.equal(microsoftVoices(['fr-FR-DeniseNeural'])[0].name, 'Denise · fr-FR', 'with its name when the list has it');
   assert.match(microsoftVoices()[2].name, /Aria · en-US · 3 styles/);
   assert.deepEqual(voiceStyles('en-US-AriaNeural'), ['cheerful', 'sad', 'whispering']);
   // So a cue on a voice with styles goes in as one.
@@ -199,7 +211,8 @@ for (const [status, words] of [[401, /refused the key \(check the key and its re
   assert.match(side, /m\.type === 'panel_microsoftkey'[\s\S]{0,200}makeCred\(m\.key\.slice\(0, 200\), String\(m\.region \?\? ''\)/);
   assert.match(side, /t\.id === 'microsoft' \? !parseCred\(key\)/, 'its saved key is checked as a credential, not a plain key');
   assert.match(side, /else if \(id === 'microsoft'\) speech\.setVoice\(msVoice\(\)\);/);
-  assert.match(side, /microsoftKey: hasVoiceKey\('microsoft'\), microsoftVoice: msVoice\(\), microsoftVoices: microsoftVoices\(\)/);
+  assert.match(side, /microsoftKey: hasVoiceKey\('microsoft'\), microsoftVoice: msVoice\(\), microsoftVoices: microsoftVoices\(\[msVoice\(\), \.\.\.Object\.values\(MS_LOOK_VOICES\)\]\)/);
+  assert.match(side, /whenVoices\(\(\) => \{ if \(panelOpen\) panel\(\); if \(onboarding\) obState\(\); \}\);/, 'the page is sent again when the list is in');
   assert.match(panel, /microsoft: 'Microsoft'/);
   assert.match(panel, /tts === 'microsoft' \? \{ placeholder: 'Region, e\.g\. westeurope'/);
   assert.match(panel, /act\(`microsoftvoice:\$\{e\.target\.value\}`\)/);
