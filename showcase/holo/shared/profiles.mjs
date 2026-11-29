@@ -5,7 +5,7 @@ const freeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 
 export const PROFILES = freeze({
   // Jarvis's own: materials as authored, image-based light, soft shadows, a gentle glow, exposure that follows the
   // measured light.
-  'real-v1': { tone: 'aces', exposure: 'auto', bloom: { strength: 0.35, radius: 0.4, threshold: 0.9 }, environment: 'room', shadows: true, material: 'authored' },
+  'real-v1': { tone: 'aces', exposure: 'auto', bloom: { strength: 0.12, radius: 0.25, threshold: 2.2 }, environment: 'room', shadows: true, material: 'authored', light: { key: 1.4, env: 0.65 } },
   // What the user rated in jarvis-live: its map's fixed exposure and glow (createNeuralMap.ts:249-266), the ghost
   // material for parts that aren't shaders, and a single volume shader laid out "apart" as three views
   // (build.ts:412-414).

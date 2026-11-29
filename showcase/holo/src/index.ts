@@ -1,9 +1,11 @@
 // Jarvis's hologram renderer, loaded by the overlay page (desktop.html) as one ES module. It puts itself on
 // window.Jarvis.holo and says so ('jarvis-holo-ready'), so host.js can tell the sidecar which build it is.
-declare const HOLO_BUILD: string;
+import * as THREE from 'three';
+import { createRenderer, glb, MAX_LIVE } from './renderer.ts';
+import { MAX_PIXELS, stageSize } from './stage.ts';
+import { frameVerdict, measureFrame } from '../shared/checks.mjs';
 
-type Holo = { BUILD: string; gpu: () => string | null; [k: string]: unknown };
-const w = window as unknown as { Jarvis?: { holo?: Holo } };
+declare const HOLO_BUILD: string;
 
 /** The graphics card WebGL2 runs on here (a laptop may pick its weaker one). */
 function gpu(): string | null {
@@ -17,9 +19,14 @@ function gpu(): string | null {
   } catch { return null; }
 }
 
-window.Jarvis = window.Jarvis ?? ({} as never);
-w.Jarvis!.holo = { ...(w.Jarvis!.holo ?? {}), BUILD: HOLO_BUILD, gpu };
+const w = window as unknown as { Jarvis?: Record<string, unknown> };
+w.Jarvis = w.Jarvis ?? {};
+window.Jarvis.holo = {
+  ...((w.Jarvis.holo as object) ?? {}),
+  BUILD: HOLO_BUILD, gpu, THREE,
+  createRenderer, glb, stageSize, MAX_PIXELS, MAX_LIVE, measureFrame, frameVerdict,
+};
 window.dispatchEvent(new Event('jarvis-holo-ready'));
 
-declare global { interface Window { Jarvis: unknown } }
+declare global { interface Window { Jarvis: { holo?: unknown; [k: string]: unknown } } }
 export {};
