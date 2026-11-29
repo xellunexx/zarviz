@@ -108,14 +108,17 @@ export function parseModels(text) {
   return families.filter((f) => f.entries.length).map(familyModel);
 }
 function familyModel(f) {
-  // The model whose levels the family is: the one name that most of its entries are, once a level is cut off.
+  // The model whose levels the family is: the one name that comes with two or more levels once a level is cut off.
+  // Entries without a level at the end (a paid Ultrafast variant, the bare model) don't count either way: SWE-2.1 has
+  // as many Ultrafast variants as levels. A family with several such names (Fusion: many different models) has none.
   const stems = new Map();
   for (const e of f.entries) {
     const lv = e.id.match(LEVEL_END)?.[1];
     if (lv) stems.set(e.id.slice(0, -lv.length - 1), [...(stems.get(e.id.slice(0, -lv.length - 1)) ?? []), [lv, e]]);
   }
-  const [stem, found] = [...stems].sort((a, b) => b[1].length - a[1].length)[0] ?? [];
-  if (!stem || found.length < 2 || found.length * 2 < f.entries.length - 1) {
+  const leveled = [...stems].filter(([, found]) => found.length >= 2);
+  const [stem, found] = leveled[0] ?? [];
+  if (leveled.length !== 1) {
     const one = f.entries.find((e) => /-medium$/.test(e.id)) ?? f.entries[0];
     return one;
   }

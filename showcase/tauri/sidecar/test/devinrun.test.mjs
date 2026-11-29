@@ -165,6 +165,13 @@ assert.ok(DENY.includes('Exec') && DENY.includes('Fetch'));
   assert.equal(list[3].auto, 'max');
   assert.equal(list[0].levels, undefined, 'one model: no levels');
   assert.equal(list[4].levels, undefined, 'Fusion: one entry, no levels');
+  // Regression (2026-11-29): SWE-2.1 as Devin really lists it, with as many paid Ultrafast variants as levels. They
+  // outnumbered the levels, so it came out as one "SWE-2.1 Medium" with no Effort setting and could never run at max.
+  const real = parseModels(['SWE-2.1 (swe-2.1)', ...['swe-2-1-medium', 'swe-2-1', 'swe-2-1-low', 'swe-2-1-high', 'swe-2-1-xhigh', 'swe-2-1-max'].map((id) => `  ${id}    ${id}  [262K context, Free]`),
+    ...['swe-2-1-low-lightning', 'swe-2-1-medium-lightning', 'swe-2-1-lightning', 'swe-2-1-high-lightning', 'swe-2-1-xhigh-lightning', 'swe-2-1-max-lightning'].map((id) => `  ${id}    ${id}  [262K context, $5 / 1M Input]`)].join('\n'));
+  assert.equal(real[0].id, 'swe-2-1');
+  assert.deepEqual(real[0].levels, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(real[0].auto, 'max', 'max is Free: automatic max');
 
   // The Devin id to run for a model at a level: that level's variant, the nearest one up when it has no such level,
   // the automatic one when no level is given, its lowest for Off (null), and an old variant id kept as it is.

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed (after 2c8e2c4)
+- **SWE-2.1 had no Effort setting, so it could never run at max.** Devin lists it with 6 levelled variants and 6 paid
+  Ultrafast (`-lightning`) ones. `parseModels` gave a family levels only when its levelled variants made up most of
+  its entries, so SWE-2.1 fell back to a single "SWE-2.1 Medium" that "doesn't think". SWE-2 and SWE-2 Flash have no
+  Ultrafast variants and were right.
+  - Now a family has levels when exactly one model in it has two or more levels. Entries without a level at the end
+    don't count either way, and Fusion (many different models) still stays a single entry.
+  - On the real `devin models` list: SWE-2.1 gets levels low…max, with max automatic since it's Free.
+  - On the real Devin: the session offers `thought_level` low…max for SWE-2.1 and accepted max, and a chat turn at
+    `swe-2-1-max` answered in 2.6 s.
+  - Regression test with SWE-2.1 exactly as Devin lists it: it failed before the fix (`swe-2-1-medium`) and passes
+    now.
+
 ### Added (after 1fa7378)
 - **Devin effort levels, Max by default where it's free.** Each Devin family (SWE-2, SWE-2 Flash, SWE-2.1, …) is now
   one model on the Model page, with Jarvis's Effort setting showing the levels Devin lists for it (`parseModels`
