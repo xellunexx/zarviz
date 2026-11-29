@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
 fn ms(n: u64) {
     sleep(Duration::from_millis(n));
@@ -29,6 +29,15 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: data as _, dwFlags: flags, ..Default::default() } } }
+}
+
+/// A real mouse move to a screen point (logic.rs abs_mouse), not just the cursor put there: an app that follows the
+/// pointer while a button is down (Paint's brush) sees every one of these, where SetCursorPos left it sampling.
+fn move_input(x: f64, y: f64) -> INPUT {
+    let (px, py) = pt_to_px(x, y);
+    let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    let (dx, dy) = abs_mouse(px, py, vx, vy, vw, vh);
+    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ..Default::default() } } }
 }
 
 pub fn press_combo(mods: u8, vk: u16) {
@@ -79,6 +88,40 @@ pub fn click(x: f64, y: f64) {
     ms(40);
     send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
     ms(40);
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    ms(40);
+}
+
+/// A drag step's path as screen points: [[x, y], …], already on screen when `global` (the sidecar maps screenshot
+/// pixels), else from the window's corner. Anything that isn't a pair of numbers becomes NaN, so drag_problem stops it.
+fn drag_points(s: &Value, r: &Rect) -> Vec<(f64, f64)> {
+    let global = s.get("global").and_then(Value::as_bool) == Some(true);
+    let (ox, oy) = if global { (0.0, 0.0) } else { (r.x, r.y) };
+    s.get("path").and_then(Value::as_array).map_or(vec![], |path| {
+        path.iter()
+            .map(|p| {
+                let n = |i: usize| p.get(i).and_then(Value::as_f64).unwrap_or(f64::NAN);
+                (ox + n(0), oy + n(1))
+            })
+            .collect()
+    })
+}
+
+/// Holds the left button down along a path (screen points) and lets go at its end: drawing a stroke in Paint, moving
+/// a slider. The path is walked in small steps (logic.rs drag_moves) so the app sees one continuous movement.
+pub fn drag(points: &[(f64, f64)]) {
+    let moves = drag_moves(points, 6.0);
+    let Some(&(x0, y0)) = moves.first() else { return };
+    move_to(x0, y0);
+    send(&[move_input(x0, y0)]);
+    ms(60);
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+    ms(60);
+    for &(x, y) in &moves[1..] {
+        send(&[move_input(x, y)]);
+        ms(8);
+    }
+    ms(60);
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     ms(40);
 }
@@ -851,6 +894,16 @@ impl Ctx {
                 self.done.push(format!("clicked at {},{}", x as i64, y as i64));
                 self.clicked_spot = true;
             }
+            "drag" => {
+                let pts = drag_points(s, &self.w.r);
+                if let Some(why) = drag_problem(&pts, &self.w.r) {
+                    return Err(format!("Step {n}: {why}"));
+                }
+                self.emit_step("drag", None, Some(pts[0]), "", None);
+                drag(&pts);
+                let (a, b) = (pts[0], pts[pts.len() - 1]);
+                self.done.push(format!("dragged from {},{} to {},{} through {} points", a.0 as i64, a.1 as i64, b.0 as i64, b.1 as i64, pts.len()));
+            }
             "wait" => {
                 let secs = s.get("seconds").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 5.0);
                 let end = Instant::now() + Duration::from_secs_f64(secs);
@@ -978,9 +1031,18 @@ pub fn act(arg: &str) -> ! {
                 }
             }
         }
+        // A drag presses, moves and lets go: every point of it is checked, not just where it starts, since it could
+        // end (and drop something) over an app it must never touch.
+        if what == "drag" {
+            for (x, y) in drag_points(s, &c.w.r) {
+                if let Some(name) = window_at(x, y).and_then(|u| hands_off(&u.exe)) {
+                    c.stop(format!("Blocked for safety: that drag crosses {name}, and I never click in it."));
+                }
+            }
+        }
         // Raw keys and typing land in the front app: take the cursor and keyboard, and if another app is in front
         // stop instead of typing into it.
-        if ["key", "type", "click_at"].contains(&what) {
+        if ["key", "type", "click_at", "drag"].contains(&what) {
             if !take_real() {
                 let msg = c.busy();
                 c.stop(msg);
@@ -1000,7 +1062,7 @@ pub fn act(arg: &str) -> ! {
         }
     }
     // A click or key may have changed the page: hand back what's there now, so no read_window round trip is needed.
-    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "fill", "choose", "scroll", "set"].contains(d));
+    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "drag", "fill", "choose", "scroll", "set"].contains(d));
     if changing {
         // After a switch to a window the plan opened, show that one while it is still open.
         let w2 = c.switched.then(|| windows().into_iter().find(|x| x.id == c.w.id)).flatten().or_else(|| resolve(&c.target)).unwrap_or_else(|| c.w.clone());

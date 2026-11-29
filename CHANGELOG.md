@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added (after b4485d1)
+- **Drag: Jarvis can draw in Paint (Windows).** It had no way to hold the mouse button down and move, only single
+  clicks (`act_in_app` steps, and the hands helpers' `click` pressed and released at one point). Asked to draw a school
+  in Paint, it truthfully said it couldn't. `act_in_app` now has `{do:'drag', path:[[x,y],…]}`:
+  - It takes points in the latest screenshot's pixels and maps them like `click_at` (a screenshot from this request,
+    the window where it was), then the Windows helper presses, moves through the path and lets go (`act.rs`).
+  - Safety, like a click: Allow actions must be on, and the protected (`HANDS_OFF`) apps are checked at **every**
+    point of the path, not just the start. A path must stay inside the target window and have 2–500 points
+    (`logic.rs` `drag_problem`). It borrows the real cursor, waiting for the user to let go first.
+  - The moves are real input events (`SendInput` absolute moves, `logic.rs` `abs_mouse`), walked in steps of at most
+    6 px (`drag_moves`).
+    - The first try moved the cursor with `SetCursorPos`, and Paint's brush only sampled it: corners were lost and
+      lines cut across.
+    - With real moves, a test school (building, roof, door, two windows, a flag; eight drags) came out right on the
+      real Paint.
+  - Offered and run on Windows only. The Mac helper has no drag yet (Swift can't be compiled and checked here), so on
+    macOS and Linux the step is refused in words and isn't in the tool's description.
+  - Tests: drag checks in the helper's self-test (`cargo test`, `jarvis-hands --self-test`), plus `hands.test.mjs` for
+    the mapping, the 500-point limit and the refusal elsewhere.
+
 ### Fixed (after 62a824b)
 - **The chat never switched from a used-up ChatGPT plan to the saved OpenAI API key.** gg-core serves the API key
   instead of the plan once the plan is marked used up (`AuthStorage.markUsageExhausted`), and goes back to the plan

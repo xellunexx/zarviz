@@ -55,6 +55,24 @@ assert.ok(calls().some((c) => c[0] === 'capture' && c[3] === '1568'));
 assert.ok(!calls().some((c) => c[0] === 'locate'), 'no locate round trip before the shot');
 assert.equal(calls().find((c) => c[0] === 'capture').length, 4, 'no preview thumbnail requested');
 
+// A drag (drawing in Paint, moving a slider): the path is in the latest screenshot's pixels, like click_at, and goes to
+// the helper as screen points. Windows only: the Mac helper has no drag yet, so there it's refused in words.
+{
+  const drag = { target: 'TextEdit', steps: [{ do: 'drag', path: [[10, 10], [100, 10], [100, 80]] }] };
+  const desc = tool('act_in_app').description;
+  if (process.platform === 'win32') {
+    fs.writeFileSync(log, '');
+    await tool('act_in_app').execute(drag, ctx);
+    const act = calls().find((c) => c[0] === 'act');
+    assert.deepEqual(JSON.parse(act[1]).steps, [{ do: 'drag', path: [[10, 10], [100, 10], [100, 80]], global: true }], 'screenshot pixels → screen points (1:1 here), marked global');
+    assert.match(desc, /\{do:'drag', path:/, 'the model is told it can drag');
+    assert.ok(tool('act_in_app').parameters.safeParse({ steps: [{ do: 'drag', path: Array.from({ length: 501 }, () => [1, 1]) }] }).success === false, 'at most 500 points');
+  } else {
+    await assert.rejects(tool('act_in_app').execute(drag, ctx), /drag isn't available on this computer yet/);
+    assert.doesNotMatch(desc, /\{do:'drag'/, 'not offered where it can\'t run');
+  }
+}
+
 // While it acts, the overlay hears where each step lands (in order) and when the real cursor is taken, between
 // "on" and "off". Never what is typed.
 {

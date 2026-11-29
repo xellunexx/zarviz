@@ -352,8 +352,48 @@ pub fn risky(s: &str) -> bool {
 
 /// The waits (by index) that come right after a click or key, so they can end once the page has reacted.
 pub fn react_waits(dos: &[&str]) -> Vec<usize> {
-    let reacts = ["click", "click_text", "press_button", "key", "click_at", "choose"];
+    let reacts = ["click", "click_text", "press_button", "key", "click_at", "drag", "choose"];
     (1..dos.len()).filter(|&i| dos[i] == "wait" && reacts.contains(&dos[i - 1])).collect()
+}
+
+/// The most points one drag step takes (a plan can hold several drags).
+pub const DRAG_MAX: usize = 500;
+
+/// Why a drag's path (screen points) can't run, or None: it needs 2 to DRAG_MAX points, each a real number and inside
+/// the window it acts in, so a stroke can't wander onto another app (and drop something there).
+pub fn drag_problem(points: &[(f64, f64)], win: &Rect) -> Option<String> {
+    if points.len() < 2 {
+        return Some("a drag needs at least two points".to_string());
+    }
+    if points.len() > DRAG_MAX {
+        return Some(format!("a drag takes at most {DRAG_MAX} points; split it into several drags"));
+    }
+    points
+        .iter()
+        .position(|&(x, y)| !x.is_finite() || !y.is_finite() || x < win.x || y < win.y || x > win.max_x() || y > win.max_y())
+        .map(|i| format!("point {} is outside the window, and a drag stays inside the app it works in", i + 1))
+}
+
+/// A physical pixel as an absolute mouse-move position: 0..65535 across the virtual desktop (vx, vy, vw, vh: its
+/// left, top, width and height in pixels, all monitors), which is how SendInput takes real moves.
+pub fn abs_mouse(px: i32, py: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
+    let n = |p: i32, v: i32, len: i32| ((p - v) as f64 * 65535.0 / (len - 1).max(1) as f64).round().clamp(0.0, 65535.0) as i32;
+    (n(px, vx, vw), n(py, vy, vh))
+}
+
+/// The cursor's positions along a path: every given point, with points in between so no move is longer than `gap`,
+/// so the app sees one continuous stroke instead of a few jumps.
+pub fn drag_moves(points: &[(f64, f64)], gap: f64) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = points.first().copied().into_iter().collect();
+    for w in points.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        let n = ((x1 - x0).hypot(y1 - y0) / gap.max(1.0)).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let t = k as f64 / n as f64;
+            out.push(if k == n { (x1, y1) } else { (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t) });
+        }
+    }
+    out
 }
 
 /// Of many matches (every post's "Reply" button), the one that belongs with the anchor text: the first one at or
@@ -831,6 +871,23 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
         ("a field that kept its old text stops", type_verdict(Some("old search"), Some("old search"), "new") == TypeVerdict::Dropped),
         ("a label's … matches three typed dots", fold("Add a reply…") == fold("Add a reply...") && fold("Add a reply…").contains(&fold("Add a reply..."))),
         ("long scrolled-off text keeps its start and end", offscreen_text((0..50).map(|i| (i as f64, format!("line number {i}"))).collect(), 100).last().map(String::as_str) == Some("line number 49")),
+        // A drag (drawing in Paint, moving a slider): checked before anything moves, and walked in small steps.
+        ("a drag inside the window is fine", drag_problem(&[(110.0, 120.0), (300.0, 120.0), (300.0, 400.0)], &Rect::new(100.0, 100.0, 800.0, 600.0)).is_none()),
+        ("a drag needs two points", drag_problem(&[(110.0, 120.0)], &Rect::new(100.0, 100.0, 800.0, 600.0)).is_some()),
+        ("a drag has at most DRAG_MAX points", drag_problem(&vec![(150.0, 150.0); DRAG_MAX + 1], &Rect::new(100.0, 100.0, 800.0, 600.0)).is_some()),
+        ("a drag point outside the window stops it", drag_problem(&[(110.0, 120.0), (950.0, 120.0)], &Rect::new(100.0, 100.0, 800.0, 600.0)).map_or(false, |e| e.contains("point 2"))),
+        ("a drag point that isn't a number stops it", drag_problem(&[(110.0, 120.0), (f64::NAN, 120.0)], &Rect::new(100.0, 100.0, 800.0, 600.0)).is_some()),
+        ("a drag moves in steps of at most the gap, ending on the last point", {
+            let m = drag_moves(&[(0.0, 0.0), (20.0, 0.0), (20.0, 15.0)], 6.0);
+            m.first() == Some(&(0.0, 0.0)) && m.last() == Some(&(20.0, 15.0)) && m.windows(2).all(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt() <= 6.0 + 1e-9)
+        }),
+        // Real mouse moves are given as 0..65535 across the virtual desktop (all monitors), from its top-left corner.
+        ("an absolute move maps a desktop's corners to 0 and 65535", abs_mouse(0, 0, 0, 0, 1920, 1080) == (0, 0) && abs_mouse(1919, 1079, 0, 0, 1920, 1080) == (65535, 65535)),
+        ("an absolute move counts from a monitor left of the main one", abs_mouse(0, 0, -1280, 0, 3200, 1080) == (abs_mouse(1280, 0, 0, 0, 3200, 1080).0, 0)),
+        ("a drag keeps every point it was given", {
+            let m = drag_moves(&[(0.0, 0.0), (20.0, 0.0), (20.0, 15.0)], 6.0);
+            [(20.0, 0.0), (20.0, 15.0)].iter().all(|p| m.contains(p))
+        }),
     ]
 }
 
