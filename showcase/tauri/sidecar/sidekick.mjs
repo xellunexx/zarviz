@@ -56,7 +56,7 @@ import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_VOICES } from './gemini.mjs';
-import { MS_DEFAULT_VOICE, makeCred, microsoftVoices, parseCred } from './microsoft.mjs';
+import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred } from './microsoft.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
@@ -180,8 +180,9 @@ const LOOKS = [
 const lookVoice = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[2];
 // The look's voice with Gemini and with VoiceStudio: the user's pick for it, else its own default.
 const geminiVoice = () => config.geminiVoices?.[config.look] ?? GEMINI_LOOK_VOICES[config.look] ?? GEMINI_DEFAULT_VOICE;
-// The Microsoft voice, one per look like Gemini's.
-const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_DEFAULT_VOICE;
+// The Microsoft voice, one per look like Gemini's: the one picked for this look, else the look's own (a male voice for
+// JARVIS), else Ava.
+const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_LOOK_VOICES[config.look] ?? MS_DEFAULT_VOICE;
 const studioVoice = () => config.studioVoices?.[config.look] ?? null;
 // Its name is its look's: JARVIS, GlayOS, Ultren, Sarah, Adrian or Rita X. Jarvis is the app.
 const lookName = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[1];
@@ -1907,6 +1908,7 @@ function setLook(l) {
   // Each look has its own voice with every service.
   if (tts().id === 'fish') speech.setVoice(lookVoice());
   else if (tts().id === 'gemini') speech.setVoice(geminiVoice());
+  else if (tts().id === 'microsoft') speech.setVoice(msVoice());
   else speech.setLocalVoice(studioVoice());
   ui({ kind: 'look', look: l }); menu();
   // Spoken only: the picker shows the words. Not over a reply, and a quick run of picks only says the last one.

@@ -160,6 +160,23 @@ for (const [status, words] of [[401, /refused the key \(check the key and its re
   assert.equal(calls.length, 0);
   assert.equal(got.errors[0].status, 401);
 }
+// Each look has its own Microsoft voice, of the same gender as its Gemini voice (JARVIS was a woman's voice before),
+// all multilingual so they read Bulgarian too. Genders checked on a real Switzerland West resource's voice list.
+{
+  const { MS_LOOK_VOICES } = await import('../microsoft.mjs');
+  const { GEMINI_LOOK_VOICES } = await import('../gemini.mjs');
+  assert.deepEqual(Object.keys(MS_LOOK_VOICES).sort(), Object.keys(GEMINI_LOOK_VOICES).sort(), 'every look has one');
+  assert.equal(MS_LOOK_VOICES.jarvis, 'en-US-AndrewMultilingualNeural', 'JARVIS: a male voice');
+  const male = new Set(['en-US-AndrewMultilingualNeural', 'en-US-BrianMultilingualNeural']);
+  for (const look of ['jarvis', 'ultren', 'adrian']) assert.ok(male.has(MS_LOOK_VOICES[look]), `${look}: male`);
+  for (const look of ['glayos', 'sarah', 'rita']) assert.ok(!male.has(MS_LOOK_VOICES[look]), `${look}: female`);
+  assert.ok(Object.values(MS_LOOK_VOICES).every((v) => /Multilingual/.test(v)));
+  const fs = await import('node:fs');
+  const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(side, /const msVoice = \(\) => config\.microsoftVoices\?\.\[config\.look\] \?\? MS_LOOK_VOICES\[config\.look\] \?\? MS_DEFAULT_VOICE;/, 'their pick, else the look\'s, else Ava');
+  assert.match(side, /else if \(tts\(\)\.id === 'microsoft'\) speech\.setVoice\(msVoice\(\)\);/, 'changing look changes the Microsoft voice too');
+}
+
 // The speaker can use it: a provider like Fish and Gemini, 24 kHz, its default voice, no models to pick.
 {
   const { PROVIDERS } = await import('../speaker.mjs');

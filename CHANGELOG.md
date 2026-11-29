@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed (after be7a886)
+- **The Microsoft voice was a woman's for every look, JARVIS included.** Every look got the same default, Ava. Each
+  look now has its own (`MS_LOOK_VOICES`), with the same gender as its Gemini voice and all multilingual, so a
+  Bulgarian reply is read too: JARVIS Andrew, Ultren Brian, Adrian Andrew, GlayOS Emma, Sarah Ava, Rita Emma.
+  - A voice picked in Settings still wins.
+  - Genders and availability were checked on the user's own Switzerland West resource (Andrew and Brian male, Ava
+    and Emma female; all offered).
+- **Changing look while Microsoft was speaking didn't change the voice.** `setLook` fell through to VoiceStudio's
+  branch for Microsoft. It now sets the look's Microsoft voice.
+
 ### Fixed (after 2c8e2c4)
 - **SWE-2.1 had no Effort setting, so it could never run at max.** Devin lists it with 6 levelled variants and 6 paid
   Ultrafast (`-lightning`) ones. `parseModels` gave a family levels only when its levelled variants made up most of

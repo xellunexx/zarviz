@@ -13,6 +13,13 @@ export const MS_FORMAT = 'raw-24khz-16bit-mono-pcm';
 export const MS_RATE = 24000;
 // Microsoft lists it as recognizing Bulgarian (and many more) by itself, so it reads a Bulgarian reply too.
 export const MS_DEFAULT_VOICE = 'en-US-AvaMultilingualNeural';
+// Each look's voice until one is picked: the same gender as its Gemini voice (gemini.mjs GEMINI_LOOK_VOICES), all
+// multilingual so a Bulgarian reply is read too. Genders and availability checked on a Switzerland West resource's
+// voice list (Nov 2026): Andrew and Brian male, Ava and Emma female.
+export const MS_LOOK_VOICES = {
+  jarvis: 'en-US-AndrewMultilingualNeural', ultren: 'en-US-BrianMultilingualNeural', adrian: 'en-US-AndrewMultilingualNeural',
+  glayos: 'en-US-EmmaMultilingualNeural', sarah: 'en-US-AvaMultilingualNeural', rita: 'en-US-EmmaMultilingualNeural',
+};
 // Offered until the resource's own list is read (names from Microsoft's voice docs).
 export const MS_VOICES = ['en-US-AvaMultilingualNeural', 'en-US-AndrewMultilingualNeural', 'en-US-EmmaMultilingualNeural', 'en-US-BrianMultilingualNeural', 'bg-BG-KalinaNeural', 'bg-BG-BorislavNeural'];
 export const MS_MODELS = ['neural']; // Microsoft has no models to pick between; the speaker wants one
