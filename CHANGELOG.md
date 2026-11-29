@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Fixed (after 87ab023)
+- **Jarvis said "I'll remember" and kept almost nothing (6 facts after a whole day of asking).**
+  - Facts were saved only by a background pass when a conversation ended, or when a long one was folded. Nothing in
+    Jarvis ends a conversation by itself (it resumes on every launch), and with Devin as the chat model Jarvis never
+    folds (Devin keeps its own context). The 29 Nov log had 0 memory passes. All 6 facts came from the 6 folds, the
+    last one before the switch to Devin. 28 messages had never been read for facts.
+  - The prompt told the model "you don't save them yourself … just say you will", so it promised and did nothing.
+    Asked anyway, it improvised: a skill (right), a rule file in Devin's own folder, and a blocked write to this
+    repo's `AGENTS.md`.
+  - New `remember_fact` tool: "remember this" is saved in that same turn, through the same gate as the background
+    pass (`cleanFact`: one line, 3 to 240 characters, never anything that looks secret). Every model gets it, Devin
+    through the tool bridge, Lite mode too. The prompt now tells the model to call it.
+  - The memory pass no longer waits for a conversation to end. It runs once the user has been quiet for 3 minutes,
+    straight away once 10 of their messages are unread, and a minute after launch for what an earlier run left.
+  - Each pass reads only what came after its mark, a hash of the last message it read and where it was, and moves the
+    mark after each part. A long unread stretch goes in parts of up to 40,000 characters. After a fold, reading
+    starts after the summary, since the fold read what it replaced. A failed pass waits longer before the next one
+    (3, 6, 12, 24, then 48 minutes).
+- **Connected memory servers never got anything.** Jarvis could call them only by hand (`use_connection`), and the
+  prompt said facts were saved for it.
+  - New `memsink.mjs`: every kept fact also goes to the connections switched on under Memory → "Also save to".
+  - How to save one fact on a server is worked out once by the side model, from that server's own tools: a recipe of
+    1 to 3 calls with `{{fact}}`, `{{id}}`, `{{user}}` and `{{date}}` in their arguments. It's kept in
+    `memory-sinks.json` and reused, and worked out again when the server's tools change, or when a recipe that never
+    worked fails. In that case the side model is told the error, with at most 3 tries per run.
+  - A recipe never uses a read-only tool, nor one that can change, send or delete things, so nothing a server
+    already holds is touched. Facts forgotten in Jarvis stay on the servers (one way).
+  - Facts already kept are sent too once a server is switched on, up to 25 per run.
+  - The user chose to leave `chroma-memory` off: it points at claude-mem's own Chroma folder, which claude-mem's
+    worker has open, and two writers can corrupt it.
+- **Safety:** connection tools named `clear` or `reset` now always ask, like `delete` and `wipe` (a memory server's
+  `clear_memories`). A test case was added.
+
 ### Fixed (after ae16b75)
 - **The Microsoft voice picker could miss the voice in use (Florian) and show Ava instead.**
   - The resource's voice list comes with the key check, which finished about 10 s after Jarvis started. A Settings

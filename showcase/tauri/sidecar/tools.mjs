@@ -12,7 +12,8 @@ import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWri
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { addCommitment, addFact, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
@@ -259,7 +260,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1101,6 +1102,21 @@ A drawing stays until the user clears it or the window changes; your next drawin
         onCommitments(c);
         if (c.advanced) return `Ticked off this time. ${c.id} repeats ${repeatLabel(c.repeat)}; next due ${fmtWhen(c.due)}.`;
         return `${c.id} is now ${c.status}${c.due ? `, due ${fmtWhen(c.due)}` : ''}${c.repeat ? `, repeating ${repeatLabel(c.repeat)}` : ''}.`;
+      },
+    },
+    {
+      // Saved the moment they ask, on every model: the memory pass (brain.mjs) also learns facts in the background,
+      // but "remember this" mustn't wait for it.
+      name: 'remember_fact',
+      description: `Save a lasting fact about ${userName} for every future conversation: when they ask you to remember something, or tell you something lasting (who they are, the people they mention and who those are, their projects, apps and tools, their preferences and how they like to work). text: one short sentence naming ${userName}, under 200 characters. replaces: the id of a saved fact this one changes (ids are in the memory section of the <live-state> block). One call per fact. Not for reminders or to-dos (remember_commitment), how to do something (save_skill), or secrets: passwords, keys, codes, card and account numbers are never kept.`,
+      parameters: z.object({ text: z.string().max(400), replaces: z.string().max(40).optional() }),
+      execute: async ({ text, replaces }) => {
+        const t = cleanFact(text);
+        if (!t) throw new Error('Not saved: a fact is one sentence of 3 to 240 characters, and never a password, key, code, card or account number.');
+        const old = replaces ? await forgetFact(replaces) : null;
+        const f = await addFact(t);
+        onFacts([f]);
+        return `Saved ${f.id}${old ? ` in place of ${replaces}` : ''}: ${f.text}`;
       },
     },
     {

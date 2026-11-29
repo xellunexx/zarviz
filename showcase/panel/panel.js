@@ -433,12 +433,12 @@
   // ---------------------------------------------------------------- Memory
   // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
   function memory() {
-    const on = ui.mtab === 'commits' ? 'commits' : 'facts';
+    const on = ui.mtab === 'commits' || ui.mtab === 'sinks' ? ui.mtab : 'facts';
     return [
       el('div', { className: 'mhead' },
-        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['commits', 'Commitments']], on, (id) => { ui.mtab = id; }),
+        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['commits', 'Commitments'], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
-      ...(on === 'commits' ? commitList() : factList()),
+      ...(on === 'commits' ? commitList() : on === 'sinks' ? sinkList() : factList()),
     ];
   }
   // ---------------------------------------------------------------- Abilities
@@ -485,6 +485,20 @@
     const old = $('facts-foot');
     if (old && ft) old.replaceWith(ft); else if (old) old.remove(); else if (ft) $('mem-panel').after(ft);
     if (fit()) refreshFacts();
+  }
+  // Connections that get a copy of every fact I keep (a memory server like a knowledge graph). How to save there is
+  // worked out once from the server's own tools; the line under each name says how it's going.
+  const sinkLine = (x) => (!x.on ? 'Off' : x.error ? `Not saving: ${x.error}` : x.none ? 'It has no way to keep a memory' : x.learning ? 'Working out how to save here…'
+    : !x.connected ? 'Waiting for it to connect' : x.via ? `${x.sent} of ${x.total} saved, with ${x.via}` : 'Starting…');
+  function sinkList() {
+    const list = state.memorySinks ?? [];
+    const { box, nav } = paged('sinks', list, (x) => el('li', { className: 'acct' }, el('div', { className: 'setting' },
+      el('span', { id: `lbl-sink-${x.name}` }, el('span', { className: 'acct-name' }, x.name), el('small', { className: x.on && (x.error || x.none) ? 'late' : '', textContent: sinkLine(x) })),
+      el('span', { className: 'row-btns' }, el('button', { className: 'px switch', type: 'button', role: 'switch', 'aria-checked': String(!!x.on), 'aria-labelledby': `lbl-sink-${x.name}`, 'data-k': `memsink:sw:${x.name}`,
+        on: { click: () => act(`memsink:${x.on ? 'off' : 'on'}:${x.name}`) } })))),
+    { label: 'Also save to', empty: 'No apps connected yet. Connect a memory server by asking me, and it shows here.' });
+    return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-sinks' }, box),
+      foot(list.length ? el('p', { className: 'usage', textContent: 'Every memory is also saved to the ones switched on.' }) : null, nav)];
   }
   function commitList() {
     const { box, nav } = paged('commits', state.commitments, (x) => el('li', { className: 'item mem' },
@@ -1390,6 +1404,10 @@
         { name: 'notion', remote: true, where: 'https://mcp.notion.com/mcp', enabled: true, state: 'needs-login', toolCount: 0, error: 'Requires login.' },
         { name: 'everything', remote: false, where: 'npx -y @modelcontextprotocol/server-everything', enabled: true, state: 'error', toolCount: 0, error: 'spawn npx ENOENT' },
         { name: 'files', remote: false, where: 'npx -y @modelcontextprotocol/server-filesystem ~/Desktop', enabled: false, state: 'off', toolCount: 0, error: null }],
+      memorySinks: [{ name: 'hindsight', on: true, connected: true, learning: false, none: false, via: 'retain', sent: 3, total: 3, error: null },
+        { name: 'knowledge-graph', on: true, connected: true, learning: true, none: false, via: null, sent: 0, total: 3, error: null },
+        { name: 'linear', on: false, connected: true, learning: false, none: false, via: null, sent: 0, total: 3, error: null },
+        { name: 'notes', on: true, connected: true, learning: false, none: false, via: null, sent: 0, total: 3, error: 'memory_store: project is required' }],
       name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS'], ['glayos', 'GlayOS'], ['ultren', 'Ultren'], ['sarah', 'Sarah'], ['adrian', 'Adrian'], ['rita', 'Rita X']],
       size: 'default', sizes: [['default', 'Default'], ['small', 'Small'], ['cursor', 'Cursor']],
       replies: 'voice', fishKey: true, fishModel: 'drama-3', fishFree: false,
@@ -1424,7 +1442,7 @@
       intro: false,
     };
     if (q.has('busy')) Object.assign(s, { busy: true, status: { state: 'busy', text: 'Reading notes.md' } });
-    if (q.has('empty')) Object.assign(s, { recent: [], facts: [], commitments: [], jobs: [], skills: [], connections: [], usage: null });
+    if (q.has('empty')) Object.assign(s, { recent: [], facts: [], commitments: [], jobs: [], skills: [], connections: [], memorySinks: [], usage: null });
     if (q.has('many')) {
       const things = ['Prefers short answers', 'Drinks oat flat whites', 'Works late on Thursdays', 'Has a cat called Miso', 'Training for a 10k in March', 'Learning Japanese', 'Uses Figma for design', 'Ships on Fridays', 'Allergic to peanuts', 'Sister is called Ana'];
       s.facts = Array.from({ length: 100 }, (_, i) => ({ id: `f${i}`, text: `${things[i % things.length]}${i >= things.length ? ` (${Math.floor(i / things.length) + 1})` : ''}` }));

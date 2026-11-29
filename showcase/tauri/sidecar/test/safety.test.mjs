@@ -494,6 +494,10 @@ console.log('safety loophole tests: passed');
     [{ name: 'post' }, ASK, true],
     [{ name: 'list_posts', annotations: { readOnlyHint: true } }, SAFE, undefined],
     [{ name: 'get_sender', annotations: { readOnlyHint: true } }, SAFE, undefined],
+    // Wiping a store is as risky as deleting from it (a memory server's clear_memories, reset_index).
+    [{ name: 'clear_memories' }, ASK, true],
+    [{ name: 'resetIndex' }, ASK, true],
+    [{ name: 'retain' }, ASK, false],
   ];
   for (const [c, want, always] of callsTable) { const v = checkMcpCall(c); if (v.level !== want || v.always !== always) bad.push(`call: ${JSON.stringify(c)} → ${v.level}/${v.always}, wanted ${want}/${always}`); }
   assert.equal(bad.length, 0, `\n${bad.join('\n')}`);

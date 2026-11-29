@@ -1,6 +1,7 @@
 // Side calls next to the conversation: folding old turns into a summary, the memory pass that learns
 // lasting facts about the user, and the skill pass that keeps a how-to from a request that took many steps. One tool-less turn each, on the cheaper summary model, on this computer's
 // own sign-in. What comes back is redacted and checked before anything is stored.
+import { createHash } from 'node:crypto';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { REDACTION_MARKER, environmentSecrets, redactText } from '@kenkaiiii/gg-ai';
 import { getLowestThinkingLevel, getModel, getSummaryModel } from '@kenkaiiii/gg-core';
@@ -124,6 +125,13 @@ const redact = (t) => redactText(String(t), { secrets: (secrets ??= environmentS
 // Things redactText doesn't know (it catches keys and tokens): card-like digit runs and named secrets.
 const SECRETISH = /\b(?:\d[ -]?){12,19}\b|\b(?:password|passcode|passphrase|pin code|api key|secret key|access token|2fa code|one-time code)\b/i;
 
+/** A fact as it's kept: one line, redacted, 3 to 240 characters, nothing that looks secret. null: it can't be kept.
+ *  The one gate for every way a fact comes in (the memory pass, a fold, remember_fact). */
+export function cleanFact(text) {
+  const t = redact(String(text ?? '')).replace(/\s+/g, ' ').trim();
+  return t.length < 3 || t.length > 240 || t.includes(REDACTION_MARKER) || SECRETISH.test(t) ? null : t;
+}
+
 /** The model's JSON → { summary, facts: [{ text, replaces? }] }. Throws if there's no usable JSON. */
 export function parseBrain(text, { knownIds = [], wantSummary = false } = {}) {
   const raw = String(text ?? '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '');
@@ -132,8 +140,8 @@ export function parseBrain(text, { knownIds = [], wantSummary = false } = {}) {
   const j = JSON.parse(raw.slice(a, b + 1));
   const known = new Set(knownIds);
   const facts = (Array.isArray(j.facts) ? j.facts : []).flatMap((f) => {
-    const t = redact(typeof f === 'string' ? f : f?.text ?? '').replace(/\s+/g, ' ').trim();
-    if (t.length < 3 || t.length > 240 || t.includes(REDACTION_MARKER) || SECRETISH.test(t)) return [];
+    const t = cleanFact(typeof f === 'string' ? f : f?.text ?? '');
+    if (!t) return [];
     const replaces = typeof f?.replaces === 'string' && known.has(f.replaces) ? f.replaces : undefined;
     return [replaces ? { text: t, replaces } : { text: t }];
   }).slice(0, 20);
@@ -162,6 +170,35 @@ export async function memoryFacts({ messages, name, facts = [], ask, clean }) {
 export function oneAtATime() {
   let last = Promise.resolve();
   return (fn) => { const p = last.then(fn); last = p.catch(() => {}); return p; };
+}
+
+// ---------- what the memory pass has read ----------
+// A conversation never has to end for its facts to be learned: a pass reads only what came after its mark, the last
+// message it read (a hash) and how many messages there were then. Folding only removes older messages, so the marked
+// one is looked for at or before where it was; when it's gone (folded away), reading starts after the newest summary,
+// since the fold already read what that summary replaced.
+
+export const messageMark = (m) => createHash('sha256').update(JSON.stringify(m ?? null)).digest('hex').slice(0, 16);
+
+/** The index of the first message a pass hasn't read: 0 with no mark. */
+export function unreadFrom(messages, mark, isSummary = () => false) {
+  if (!mark?.hash) return 0;
+  for (let i = Math.min((mark.count ?? messages.length) - 1, messages.length - 1); i >= 0; i--) if (messageMark(messages[i]) === mark.hash) return i + 1;
+  return messages.findLastIndex(isSummary) + 1;
+}
+
+/** Splits messages into runs of whole messages whose transcript stays under max characters (a longer message is a
+ *  run of its own), so a long unread stretch goes to the side model in parts it can take. [{ start, end }], end exclusive. */
+export function memoryChunks(messages, { max = 40_000, name = 'User', clean = (t) => t } = {}) {
+  const runs = [];
+  let start = 0, size = 0;
+  messages.forEach((m, i) => {
+    const n = transcript([m], name, clean).length + 1;
+    if (i > start && size + n > max) { runs.push({ start, end: i }); start = i; size = 0; }
+    size += n;
+  });
+  if (messages.length > start) runs.push({ start, end: messages.length });
+  return runs;
 }
 
 // ---------- the skill pass ----------

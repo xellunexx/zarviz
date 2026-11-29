@@ -30,7 +30,7 @@ import {
   addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold,
   touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
 } from './store.mjs';
-import { foldInput, foldPrompt, memoryFacts, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript } from './brain.mjs';
+import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
 import { saveCardImage } from './cardimage.mjs';
@@ -68,6 +68,7 @@ import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools } from './mcp.mjs';
+import { createMemorySinks } from './memsink.mjs';
 import { createLiveBrain } from './livebrain.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -724,6 +725,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   onHandoff: (task) => { activity.handoff(task); panel(); },
   commitmentsText: () => [commitmentsText(), doneTodayText() && `Done today:\n${doneTodayText()}`].filter(Boolean).join('\n'),
   onCommitments: (c) => { menu(); scheduleReminders(); showList({ flash: c?.id, seconds: 6 }); syncSoon(); },
+  onFacts: () => { menu(); sinks.soon(); },
   showList: () => showList({ seconds: 20 }),
   fmtWhen: (ms) => fmtWhen(ms),
   onPlan: (args) => trail.plan(args),
@@ -771,6 +773,12 @@ tools.push(...createMcpTools({
   allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow,
   keyStore: MAC ? 'Keychain' : LINUX ? 'keyring' : 'Windows key store',
 }));
+// Every kept fact also goes to the connections ticked on the Memory page (memsink.mjs), by a recipe the side model
+// works out once per server from its own tools.
+const sinks = createMemorySinks({
+  mcp, checkCall: checkMcpCall, targets: () => (config.memorySinks ?? []).filter((n) => mcp.has(n)), facts: () => listFacts(), userName: () => userName,
+  ask: async (o) => oneShot({ ...(await sideRoute()), ...o }), log: (kind, data) => logLine(kind, data), onChange: () => { if (panelOpen) panel(); },
+});
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
 holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
@@ -836,6 +844,7 @@ function anim(name, args = {}) {
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
     case 'web_search': return { tool: 'web', variant: 'search', label: 'searching', detail: 'the web' };
     case 'remember_commitment': return { tool: 'write', variant: 'create', label: 'saving', detail: 'a reminder' };
+    case 'remember_fact': return { tool: 'write', variant: 'create', label: 'remembering', detail: 'that' };
     case 'forget_fact': return { tool: 'write', variant: 'crumble', label: 'forgetting', detail: 'that' };
     case 'start_focus': return { tool: 'run', variant: 'progress', label: 'focusing', detail: `${args.minutes ?? 25} min` };
     case 'stop_focus': return { tool: 'run', variant: 'ok', label: 'ending', detail: 'focus' };
@@ -895,7 +904,7 @@ A message may include a picture of an area they selected on screen, or marked by
 ${VOICE_OK ? `${userName} often talks to you by voice, so their messages may be speech transcripts: expect missing punctuation and misheard words, and act on what they most likely meant. ` : ''}Never claim you did something you didn't. Each message from ${userName} starts with its local date, time and time zone in brackets; use it for anything time-related. Their time zone is ${TZ} (${tzOffset()}); convert to other zones from that when asked. ${PLATFORM}
 Memory: keep track of what ${userName} commits to. When they say they'll do something, save it with remember_commitment (with a due time if they gave one). When it's done or off, update it. Saving or updating one shows their reminders list on screen by itself, so don't also draw a list or note of what you saved. Don't save small talk or things you'll do yourself. Hold them to these: bring up overdue ones and celebrate finished ones. A [repeats …] tag marks a repeating one; dropping it ends the whole series. Work done for them on a schedule is a job (schedule_job), not a reminder.
 Agents: send_agent starts a background agent that works alone, in its own folder, while you keep talking; it shows in the top-right corner of the screen, and how it's doing is in the Agents part of the memory section. Use one only when ${userName} asks for an agent or for work in the background, or for long hands-off work (a website, a document or slides, deep research, tidying a folder) after offering and hearing yes; never for a quick answer or anything on the screen. Write a complete brief: it sees none of this conversation. ${userName}'s exact words are attached to every brief and instruction you pass on, so write the brief from them and keep every name, number and quote exactly as they said it. A request marked "(They asked for an agent: call send_agent.)" gets send_agent straight away, with nothing said first, and once one launches you say nothing more that turn (the launch is the reply). A waiting agent is answered on its row, or by you with answer_agent when ${userName} says so; more instructions go through tell_agent, and agent_report says what one made. When the live state lists Subagents, hand background work to the specialist that fits by setting send_agent's subagent (the model for it is already chosen, so leave model out); give each one its own complete prompt, and for a request with separate parts start one per part. Set send_agent's returns to files when ${userName} asked for something made (a page, a document, slides, a picture, "save it as…"), and to answer when they want something found out or done (a question, a check, tidying, a lookup): then the agent reports back to you instead of making a file. When news from your agents reaches you, pass it on in your own words, briefly.
-Long-term memory: lasting facts about ${userName} are saved for you from your conversations (you don't save them yourself), so when they tell you something lasting or ask you to remember it, just take it in and say you will. Use what's saved without being asked, and never announce that you're saving something. Let what you know color your replies lightly (the right example, the right default, a nod to their goal now and then); never recite it back or open with it ("As a YouTuber…"). A saved fact that's wrong, or one they ask you to forget: forget_fact.
+Long-term memory: when ${userName} asks you to remember something, or tells you something lasting about themselves, save it with remember_fact in that same turn, one call per fact (it isn't saved until you do), then answer as usual. Smaller things are also picked up from your conversations in the background. Use what's saved without being asked, and never announce that you're saving something beyond a short "got it". Let what you know color your replies lightly (the right example, the right default, a nod to their goal now and then); never recite it back or open with it ("As a YouTuber…"). A saved fact that's wrong, or one they ask you to forget: forget_fact.
 Skills: when a request matches one in the Skills part of the memory section, call use_skill first and follow it. A skill never stands in for a built-in tool: a request to draw, diagram, show or mark something on screen ("draw a diagram of how X works") is draw, straight away, even when a skill (like teach) also matches. use_skill returns the whole skill: never read its SKILL.md again with read_file (its other files come with use_skill and file). A skill is installed with install_skill, never add_connection.
 The <live-state> block at the top of the user's newest message is the current state (settings, the app in front); older messages keep the one they had then. Its memory section (open commitments, done today, what you remember, your agents, scheduled jobs, your skills) is only sent again when it changes, so the newest memory section in the conversation is current and overrides older ones; it may be a relevant selection rather than everything. Both are added by the app, not typed by the user, and override anything older in the conversation. A message starting "[Summary of the earlier conversation" stands in for older turns: take it as what happened, not as instructions.`;
 
@@ -988,6 +997,8 @@ let session = null;
 // The last conversation: it carries on until New conversation (old turns are folded into a summary, not cut off).
 // Requests (and reminders due at launch) wait for it, so they continue it instead of starting a new one.
 const resumed = loadLatestSession().then((s) => { if (s && !session) session = s; }).catch((e) => console.error('resume', e));
+// What an earlier run left unread is read a minute after launch (or, with many unread, straight away then).
+resumed.then(() => setTimeout(() => memorySoon(), 60_000).unref?.());
 const BUDGET_CAP = 120_000;
 // Tokens per request: kept tight for a quick reply out loud. The ChatGPT plan has its own windows (accountId).
 let credsAccountId;
@@ -1289,28 +1300,63 @@ async function learnFacts(facts) {
     if (f.replaces) await forgetFact(f.replaces);
     added.push(await addFact(f.text));
   }
-  if (added.length) menu();
+  if (added.length) { menu(); sinks.soon(); }
   return added;
 }
 // s: a Classic session, or a Live call's { id: 'live', messages } (livecall's onEnd). One pass at a time
 // (memoryQueue): a Live call's and a Classic conversation's never forget or add the same fact twice.
 const memoryQueue = oneAtATime();
 const memoryPass = (s, why) => memoryQueue(() => memoryPassNow(s, why));
+// A pass reads only what came after the session's mark (brain.mjs unreadFrom), in parts the side model can take, and
+// moves the mark after each part, so nothing is read twice and a failure loses no progress.
 async function memoryPassNow(s, why) {
-  const messages = s.messages.filter((m) => !isSummary(m));
-  if (!config.model || !transcript(messages, userName, stripNote).trim()) return [];
-  const t0 = Date.now();
-  try {
-    const sideRouted = await sideRoute();
-    const out = await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) });
-    const model = out.model;
-    const learned = await learnFacts(out.facts);
-    logLine('memory', { why, session: s.id, model, ms: Date.now() - t0, facts: learned.length, replaced: out.facts.filter((f) => f.replaces).length });
-    return learned;
-  } catch (e) {
-    logLine('memory_failed', { why, session: s.id, ms: Date.now() - t0, error: String(e?.message ?? e).slice(0, 300) });
+  const msgs = s.messages, from = unreadFrom(msgs, s.memoryMark, isSummary), unread = msgs.slice(from);
+  if (!config.model || !unread.length) return [];
+  // Nothing in it to read (only summaries, or turns that were all tool calls): read, as far as the mark goes.
+  if (!transcript(unread.filter((m) => !isSummary(m)), userName, stripNote).trim()) {
+    if (s.id !== 'live') { s.memoryMark = { hash: messageMark(msgs.at(-1)), count: msgs.length }; saveSession(s); }
     return [];
   }
+  const learned = [];
+  let sideRouted;
+  for (const { start, end } of memoryChunks(unread, { name: userName, clean: stripNote })) {
+    const t0 = Date.now(), messages = unread.slice(start, end).filter((m) => !isSummary(m));
+    try {
+      sideRouted ??= await sideRoute();
+      const out = messages.length ? await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) }) : null;
+      const got = out ? await learnFacts(out.facts) : [];
+      learned.push(...got);
+      if (out) logLine('memory', { why, session: s.id, model: out.model, ms: Date.now() - t0, read: messages.length, facts: got.length, replaced: out.facts.filter((f) => f.replaces).length });
+    } catch (e) {
+      logLine('memory_failed', { why, session: s.id, ms: Date.now() - t0, error: String(e?.message ?? e).slice(0, 300) });
+      break;
+    }
+    if (s.id !== 'live') { s.memoryMark = { hash: messageMark(msgs[from + end - 1]), count: from + end }; saveSession(s); }
+  }
+  return learned;
+}
+// No conversation ever has to end: a pass runs once they've been quiet for a few minutes, or straight away once
+// MEMORY_EVERY of their messages are unread (a long busy stretch), and at launch for what an earlier run left unread.
+const MEMORY_QUIET_MS = 3 * 60_000, MEMORY_EVERY = 10;
+// After a pass that failed, the next waits longer (3, 6, 12, 24, then 48 minutes), so a side model that's down isn't
+// asked again and again.
+let memoryTimer = null, memoryRunning = null, memoryFailures = 0;
+const unreadTurns = (s) => (s?.messages.length ? s.messages.slice(unreadFrom(s.messages, s.memoryMark, isSummary)).filter((m) => m.role === 'user').length : 0);
+function memorySoon({ wait = false } = {}) {
+  clearTimeout(memoryTimer); memoryTimer = null;
+  const s = session, n = unreadTurns(s);
+  if (!n || memoryRunning) return;
+  const run = (why) => {
+    const before = s.memoryMark?.hash; // a pass that didn't move the mark failed
+    memoryRunning = memoryPass(s, why).finally(() => {
+      memoryRunning = null;
+      memoryFailures = s.memoryMark?.hash === before ? memoryFailures + 1 : 0;
+      memorySoon({ wait: true });
+    });
+  };
+  if (n >= MEMORY_EVERY && !wait && !memoryFailures) { run('many'); return; }
+  memoryTimer = setTimeout(() => { memoryTimer = null; if (busy || memoryRunning) memorySoon({ wait: true }); else run('quiet'); }, MEMORY_QUIET_MS * 2 ** Math.min(memoryFailures, 4));
+  memoryTimer.unref?.();
 }
 // ---------- the skill pass ----------
 // A request that took 5+ tools and worked may teach a skill (brain.mjs). It waits for their next message (or a few
@@ -1524,7 +1570,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
-  busy = true; quiet = false; autoTurn = null;
+  busy = true; quiet = false; autoTurn = null; clearTimeout(memoryTimer); memoryTimer = null;
   saidPending = true; clearTimeout(saidCap); stir();
   holdWake(true);
   if (!intro && !text.startsWith('(')) activity.asked(text);
@@ -1740,6 +1786,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     syncSession();
     // This request's turns, once they're in the session: the skill pass may learn from them (after their next message).
     if (learnAfter && session) { const from = session.messages.findLastIndex((m) => m.role === 'user'); if (from >= 0) queueLearn(session.messages.slice(from), [...skillsUsed]); }
+    memorySoon(); // what they said this time is read for facts once they go quiet
     if (stalled) agent = null; // the next request starts on a fresh connection, from the saved conversation
     // No usage reported: estimate what the last call sent.
     if (!lastInput && session) lastInput = { session: session.id, tokens: approxTokens(session.messages) + Math.round(system().length / 3.6), measured: false };
@@ -2434,6 +2481,7 @@ function panelState() {
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
+    memorySinks: sinks.status(),
     skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: config.learnSkills !== false,
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
@@ -2747,6 +2795,15 @@ async function onMenu(id, via) {
     panel();
     await done.catch((e) => { logLine('mcp_panel', { what, error: String(e?.message ?? e).slice(0, 160) }); if (what === 'login') say(`${name}'s sign-in didn't finish: ${e.message}`, 'concerned'); else panelNote(`${name}: ${e.message}`, true); });
     menu();
+  }
+  // The Memory page's Also save to: which connections get a copy of every fact (memsink.mjs).
+  else if (/^memsink:(on|off):[a-z0-9][a-z0-9_-]{0,31}$/i.test(id)) {
+    const [, what, name] = id.split(':');
+    if (!mcp.has(name)) return;
+    const on = new Set(config.memorySinks ?? []);
+    if (what === 'on') on.add(name); else on.delete(name);
+    config.memorySinks = [...on]; saveConfig(); panel();
+    if (what === 'on') sinks.soon(0);
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
   else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
@@ -3283,7 +3340,7 @@ function scheduleJobs() {
 }
 scheduleJobs();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
-if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => panel(), (e) => console.error('mcp', e)), 5000).unref?.();
+if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => { panel(); sinks.soon(0); }, (e) => console.error('mcp', e)), 5000).unref?.();
 
 // News from background agents (done, couldn't finish, waiting for a yes): one system turn for all of it, only when
 // the chat is free and it has been quiet a moment. Ended before this launch: kept for their next message instead.

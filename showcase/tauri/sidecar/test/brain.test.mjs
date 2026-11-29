@@ -82,3 +82,32 @@ console.log('brain tests: passed');
   assert.match(skillInput({ index: '- tidy: When tidying', used: [{ slug: 'tidy', steps: '1. Sort.' }], turns: 'Ken: tidy' }), /- tidy: When tidying[^]*followed in this request[^]*tidy:\n1\. Sort\.[^]*Ken: tidy/);
   console.log('skill pass tests: passed');
 }
+
+// What the memory pass reads (#memory): a conversation never has to end. A mark says the last message a pass read;
+// the next pass starts after it, even once older turns were folded into a summary.
+{
+  const { cleanFact, memoryChunks, messageMark, unreadFrom } = await import('../brain.mjs');
+  assert.equal(cleanFact('  Ken   edits videos\nin Final Cut Pro '), 'Ken edits videos in Final Cut Pro', 'one line');
+  for (const bad of ['x', 'Ken\'s password is hunter2', 'Card 4111 1111 1111 1111', 'Ken\'s key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789', 'a'.repeat(241), null]) assert.equal(cleanFact(bad), null, String(bad).slice(0, 30));
+
+  const isSum = (m) => m.role === 'user' && String(m.content).startsWith('[summary]');
+  const u = (t) => ({ role: 'user', content: t }), a = (t) => ({ role: 'assistant', content: [{ type: 'text', text: t }] });
+  const msgs = [u('hi'), a('hello'), u('my dog is Rex'), a('nice'), u('ok'), a('sure')];
+  assert.equal(unreadFrom(msgs, undefined, isSum), 0, 'no mark: everything is unread');
+  const mark = { hash: messageMark(msgs[3]), count: 4 };
+  assert.equal(unreadFrom(msgs, mark, isSum), 4, 'after the marked message');
+  assert.equal(unreadFrom([...msgs, u('ok'), a('sure')], { hash: messageMark(msgs[5]), count: 6 }, isSum), 6, 'a later message that looks the same is not taken for the mark');
+  const folded = [u('[summary] Ken said hi and that his dog is Rex.'), u('ok'), a('sure'), u('new'), a('reply')];
+  assert.equal(unreadFrom(folded, mark, isSum), 1, 'marked message folded away: start after the summary (the fold read it)');
+  assert.equal(unreadFrom(folded, { hash: messageMark(msgs[5]), count: 6 }, isSum), 3, 'marked message moved down by a fold: found where it went');
+  assert.equal(unreadFrom([u('x'), a('y')], { hash: 'gone', count: 2 }, isSum), 0, 'no mark and no summary: read it all again');
+
+  const long = Array.from({ length: 30 }, (_, i) => (i % 2 ? a('y'.repeat(900)) : u(`turn ${i} ${'x'.repeat(900)}`)));
+  const runs = memoryChunks(long, { max: 5000, name: 'Ken' });
+  assert.deepEqual(runs[0], { start: 0, end: 5 }, 'whole messages, under the limit');
+  assert.equal(runs.at(-1).end, 30, 'every message is in a run');
+  assert.ok(runs.every((r, i) => !i || r.start === runs[i - 1].end), 'runs follow each other with no gap');
+  assert.deepEqual(memoryChunks([u('z'.repeat(9000)), u('small')], { max: 5000 }), [{ start: 0, end: 1 }, { start: 1, end: 2 }], 'a message longer than the limit is a run of its own');
+  assert.deepEqual(memoryChunks([]), [], 'nothing unread, nothing to send');
+  console.log('memory pass reading tests: passed');
+}
