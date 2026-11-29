@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed (after cebb381)
+- **A scheduled job that needs the screen got an agent that can't see it.** On 29 Nov a job to watch a Figma tab every
+  5 minutes and type corrections into it was made as an organizer, because `schedule_job` offered only maker,
+  researcher and organizer. Its runs failed one after another. On Opus, the run began writing its own PowerShell UI
+  Automation scripts to read Chrome, outside the screen tools and their Allow prompts.
+  - `schedule_job` can now make an operator job, and its description says when to pick one. An operator still takes
+    the mouse and keys only while the user isn't using them, and only one works at a time.
+  - `update_job` takes `type`, so a job made with the wrong kind of agent can be switched. With `run_now`, it switches
+    first. A wrong type is refused and changes nothing.
+  - A job whose type changed starts a fresh agent of the new type. Before, it carried on in its last run, and a
+    continued agent keeps its own type.
+  - Agents that can't see the screen are told to stop when a brief needs the screen and to say it needs an operator,
+    instead of reaching other apps with scripts.
+  - Tests: `screenjobs.test.mjs` (fails on the old code at the first check: no operator in `schedule_job`).
+
 ### Security (after e5ff76d)
 - **Jarvis can no longer change its own program or settings.**
   - On 29 Nov it patched a test in its own source checkout: `write_file` refused the path, so it wrote a script into

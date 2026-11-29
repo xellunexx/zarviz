@@ -3358,7 +3358,8 @@ async function runJob(j, { now = false } = {}) {
     panel(); return null;
   }
   try {
-    const a = await agents.start({ type: j.type, title: j.title, brief: jobBrief(j, userName), returns: j.returns ?? undefined, subagent: j.subagent ?? undefined, continue: prev?.id, scheduled: true });
+    // Carries on in its last run's folder, unless the job's type changed since: a continued agent keeps its own type.
+    const a = await agents.start({ type: j.type, title: j.title, brief: jobBrief(j, userName), returns: j.returns ?? undefined, subagent: j.subagent ?? undefined, continue: prev?.type === j.type ? prev.id : undefined, scheduled: true });
     await markRun(j.id, { agentId: a.id });
     logLine('job_run', { id: j.id, agent: a.id, now });
     return a;

@@ -1164,10 +1164,10 @@ A drawing stays until the user clears it or the window changes; your next drawin
     },
     ...(jobs ? [{
       name: 'schedule_job',
-      description: `Schedule work for a background agent to do at a set time, once or again and again: "every weekday at 8, sum up the tech news", "on Fridays, tidy my Downloads", "tomorrow at 9, check flight prices to Rome". Unlike remember_commitment (a nudge for ${userName} to do something themselves), the agent does the work at that time and you pass on what it reports. title: 2 to 5 words. brief: everything the agent needs each time it runs, complete and specific (it sees none of this conversation). due: the first time, as in remember_commitment ("in 10m", YYYY-MM-DDTHH:mm). repeat: as in remember_commitment (daily, weekdays, weekly, "every 2 hours", "mon,wed,fri"); leave out for a one-off. type and returns: as in send_agent (a researcher that returns answer suits most checks and summaries). subagent: a specialist from the Subagents list, if one fits.`,
+      description: `Schedule work for a background agent to do at a set time, once or again and again: "every weekday at 8, sum up the tech news", "on Fridays, tidy my Downloads", "tomorrow at 9, check flight prices to Rome". Unlike remember_commitment (a nudge for ${userName} to do something themselves), the agent does the work at that time and you pass on what it reports. title: 2 to 5 words. brief: everything the agent needs each time it runs, complete and specific (it sees none of this conversation). due: the first time, as in remember_commitment ("in 10m", YYYY-MM-DDTHH:mm). repeat: as in remember_commitment (daily, weekdays, weekly, "every 2 hours", "mon,wed,fri"); leave out for a one-off. type and returns: as in send_agent (a researcher that returns answer suits most checks and summaries; operator for a job that works another app on the screen, like watching a page and typing into it: the others can't see the screen. An operator takes the mouse and keys only while ${userName} isn't using them, and only one works at a time). subagent: a specialist from the Subagents list, if one fits.`,
       parameters: z.object({
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), due: z.string().max(40), repeat: z.string().max(60).optional(),
-        type: z.enum(['maker', 'researcher', 'organizer']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
+        type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
       }),
       execute: async (args) => {
         const j = await addJob(args);
@@ -1176,15 +1176,18 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     }, {
       name: 'update_job',
-      description: 'Change a scheduled job (ids are in the Scheduled jobs part of the memory section, or from list_jobs). action: pause, resume, run_now (runs it straight away, the schedule stays as it was) or remove (gone for good). due: a new next time (moves the series). repeat: a new repeat, or "none" to make it a one-off.',
-      parameters: z.object({ id: z.string().max(12), action: z.enum(['pause', 'resume', 'run_now', 'remove']).optional(), due: z.string().max(40).optional(), repeat: z.string().max(60).optional() }),
-      execute: async ({ id, action, due, repeat }) => {
+      description: 'Change a scheduled job (ids are in the Scheduled jobs part of the memory section, or from list_jobs). action: pause, resume, run_now (runs it straight away, the schedule stays as it was) or remove (gone for good). due: a new next time (moves the series). repeat: a new repeat, or "none" to make it a one-off. type: the kind of agent it runs, when it was made with the wrong one (operator for a job that works another app on the screen).',
+      parameters: z.object({ id: z.string().max(12), action: z.enum(['pause', 'resume', 'run_now', 'remove']).optional(), due: z.string().max(40).optional(), repeat: z.string().max(60).optional(), type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional() }),
+      execute: async ({ id, action, due, repeat, type }) => {
         if (!getJob(id)) throw new Error(`No scheduled job with id ${id}. Call list_jobs to see the ids.`);
         if (action === 'remove') { const j = await removeJob(id); jobs.changed(null); return `Removed the job "${j.title}".`; }
-        if (action === 'run_now') { const a = await jobs.run(id); return `Started ${a.id} for "${getJob(id).title}"; it reports back when it's done. The schedule is unchanged.`; }
-        const j = await updateJob(id, { ...(action ? { paused: action === 'pause' } : {}), ...(due !== undefined ? { due } : {}), ...(repeat !== undefined ? { repeat } : {}) });
+        if (action === 'run_now') {
+          if (type !== undefined) jobs.changed(await updateJob(id, { type })); // switched first, so this run is the new type
+          const a = await jobs.run(id); return `Started ${a.id} for "${getJob(id).title}"; it reports back when it's done. The schedule is unchanged.`;
+        }
+        const j = await updateJob(id, { ...(action ? { paused: action === 'pause' } : {}), ...(due !== undefined ? { due } : {}), ...(repeat !== undefined ? { repeat } : {}), ...(type !== undefined ? { type } : {}) });
         jobs.changed(j);
-        return `${j.id} "${j.title}": ${j.paused ? 'paused' : j.due != null ? `next run ${fmtWhen(j.due)}` : 'no next run'}${j.repeat ? `, repeating ${repeatLabel(j.repeat)}` : ''}.`;
+        return `${j.id} "${j.title}": ${type !== undefined ? `now ${/^[aeiou]/.test(j.type) ? 'an' : 'a'} ${j.type}, ` : ''}${j.paused ? 'paused' : j.due != null ? `next run ${fmtWhen(j.due)}` : 'no next run'}${j.repeat ? `, repeating ${repeatLabel(j.repeat)}` : ''}.`;
       },
     }, {
       name: 'list_jobs', description: 'List the scheduled jobs: when each runs next, how often, and its last run.',

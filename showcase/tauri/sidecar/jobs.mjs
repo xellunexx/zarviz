@@ -54,10 +54,13 @@ export async function addJob({ title, brief, type = 'researcher', returns, subag
   return copy(j);
 }
 
-/** paused, due (a new first time; it moves the series), repeat (null or 'none' stops repeating), title, brief. */
-export async function updateJob(id, { paused, due, repeat, title, brief } = {}, now = Date.now()) {
+/** paused, due (a new first time; it moves the series), repeat (null or 'none' stops repeating), title, brief, type (the
+ *  kind of agent it runs, for one made with the wrong kind). */
+export async function updateJob(id, { paused, due, repeat, title, brief, type } = {}, now = Date.now()) {
   const j = find(id);
   if (!j) return null;
+  if (type !== undefined && !AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
+  if (type !== undefined) j.type = type;
   if (title !== undefined && String(title).trim()) j.title = String(title).trim().slice(0, 60);
   if (brief !== undefined && String(brief).trim()) j.brief = String(brief).trim().slice(0, 8000);
   if (due !== undefined) { j.due = dueOf(due, now); if (j.repeat) j.repeatFrom = j.due; }
