@@ -9,6 +9,10 @@
   const typing = (on) => invoke('set_typing', { on }).catch(() => {});
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
+  // The hologram renderer says which build it is and which graphics card it got (holo/stamp.mjs checks the build).
+  const holoHello = () => { if (Jarvis.holo?.BUILD) send({ type: 'holo_hello', build: Jarvis.holo.BUILD, gpu: Jarvis.holo.gpu?.() ?? null }); };
+  addEventListener('jarvis-holo-ready', holoHello);
+  holoHello();
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
   if (Jarvis.agentHome) Jarvis.agentHome.send = send;
   window.__jarvisClick = (x, y) => Jarvis.ink?.click(x, y);

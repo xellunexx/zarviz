@@ -7,7 +7,12 @@ cd "$(dirname "$0")"
 rm -rf dist && mkdir -p dist
 cp ../desktop.html dist/
 cp -R ../jarvis ../onboarding ../panel dist/
-../tauri/sidecar/bundle.sh
+# The hologram renderer (showcase/holo) and the sidecar carry the same build stamp: an overlay bundle from another
+# build refuses to draw instead of drawing nothing (holo/stamp.mjs).
+[ -d ../holo/node_modules ] || (cd ../holo && npm ci --no-audit --no-fund)
+HOLO_BUILD="$(git rev-parse --short HEAD 2>/dev/null || echo local)-$(date +%s)"
+node ../holo/bundle.mjs dist/jarvis/holo "$HOLO_BUILD"
+HOLO_BUILD="$HOLO_BUILD" ../tauri/sidecar/bundle.sh
 # Ship a Node.js runtime with the app, for the target being built (--target <triple>, else this machine).
 TARGET=""; prev=""; for a in "$@"; do [ "$prev" = "--target" ] && TARGET="$a"; prev="$a"; done
 ../tauri/sidecar/fetch-node.sh ${TARGET:+"$TARGET"}

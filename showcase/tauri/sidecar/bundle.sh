@@ -14,8 +14,10 @@ rm -rf dist && mkdir -p dist/node_modules
 # web_fetch (GG Coder's) loads its page and PDF readers by dynamic import, which a bundler can't follow: they stay
 # external and are copied below. linkedom is also bundled, because web_search imports it directly.
 WEB_EXT=(--external:@mozilla/readability --external:turndown --external:turndown-plugin-gfm --external:unpdf)
+# The hologram build stamp, set by build.sh (holo/stamp.mjs); unset, the sidecar counts as a dev build.
+DEFINE=(); [ -n "${HOLO_BUILD:-}" ] && DEFINE=(--define:HOLO_BUILD="\"$HOLO_BUILD\"")
 "$ES" sidekick.mjs --bundle --platform=node --format=esm --target=node22 --outfile=dist/sidekick.mjs \
-  --external:@huggingface/transformers --external:ogg-opus-decoder "${WEB_EXT[@]}" \
+  --external:@huggingface/transformers --external:ogg-opus-decoder "${WEB_EXT[@]}" ${DEFINE[@]+"${DEFINE[@]}"} \
   --banner:js="import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" \
   --log-level=warning
 # Each background agent runs in its own process (agents.mjs forks it from the same folder).
