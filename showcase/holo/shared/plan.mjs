@@ -14,7 +14,7 @@ const SHAPES = ['plane', 'box', 'sphere', 'disk', 'cylinder'];
 /** Parts that are a body of their own: lit as solid unless told otherwise. */
 const BODIES = new Set(['blob', 'lathe', 'extrude', 'mesh']);
 const PATHS = new Set(['tube', 'line', 'arrow', 'flow', 'points']);
-const MOTIONS = new Set(['spin', 'pulse', 'orbit', 'swing']);
+const MOTIONS = new Set(['spin', 'pulse', 'orbit', 'swing', 'slide']);
 let made = 0;
 const fail = (why) => { throw new Error(why); };
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : undefined);
@@ -110,6 +110,13 @@ function part(raw) {
     const m = p.motion;
     if (m && MOTIONS.has(m.kind)) {
         out.motion = { kind: m.kind, speed: m.speed === undefined ? 1 : num(m.speed, -20, 20, 'speed'), amount: m.amount === undefined ? 0.15 : num(m.amount, 0, 5, 'amount'), center: m.center === undefined ? undefined : point(m.center), phase: m.phase === undefined ? 0 : num(m.phase, -100, 100, 'phase') };
+        // Jarvis's additions (its model cards had them): the axis a spin or orbit turns about (y, as in jarvis-live,
+        // unless told), and a slide to "to" and back (a piston). Added only when given, so jarvis-live's plans check
+        // to exactly what they were.
+        if (m.axis !== undefined)
+            out.motion.axis = m.axis === 'x' || m.axis === 'y' || m.axis === 'z' ? m.axis : fail('axis is "x", "y" or "z".');
+        if (m.kind === 'slide')
+            out.motion.to = m.to === undefined ? fail('A slide needs "to": the point it slides to and back from.') : point(m.to);
     }
     return out;
 }
