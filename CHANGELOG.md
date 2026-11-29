@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added (after 401977c)
+- **A launcher for Windows: `Start Jarvis.cmd` (double-click), which runs `start-jarvis.ps1`.** It starts this
+  checkout's debug build (`showcase/tauri/src-tauri/target/debug/jarvis.exe`), building it first with Git Bash
+  (`./build.sh dev`) when it isn't built yet.
+  - `-Restart` stops this checkout's Jarvis first. `-Build` rebuilds first. `-Shortcut` also puts a "Jarvis"
+    shortcut on the desktop; `-ShortcutDir` puts it elsewhere.
+  - Already running: it says so and changes nothing.
+  - It only ever stops processes whose program is in this checkout's `target\debug`, so an installed Jarvis or
+    another checkout's is never touched.
+  - The debug build's console window is hidden. What Jarvis prints goes to `target\debug\jarvis-launch.log` (and
+    `.err.log`).
+  - It finds Git's own `bash.exe` through `git`, not whichever `bash` is first on the PATH (that can be WSL's).
+  - It works from wherever the folder is (paths come from its own location), in the stock Windows PowerShell 5.1.
+  - Tested on this PC: already running; `-Restart` (new process, window up); `-Shortcut` into a temp folder (target,
+    icon, minimized); `-Build` (74 s, then started).
+
 ### Added (after b4485d1)
 - **Drag: Jarvis can draw in Paint (Windows).** It had no way to hold the mouse button down and move, only single
   clicks (`act_in_app` steps, and the hands helpers' `click` pressed and released at one point). Asked to draw a school
