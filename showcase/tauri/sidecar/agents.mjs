@@ -28,6 +28,23 @@ export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', '
 /** The tools an agent of this type gets, from the full set createTools made. */
 export const toolsFor = (type, all) => all.filter((t) => (TYPE_TOOLS[type] ?? []).includes(t.name) && (type === 'operator' || !SCREEN_TOOLS.includes(t.name)));
 
+/** The route for an agent whose model runs on a CLI with its own sign-in (Codex, Devin), however it got that model:
+ *  picked for it, or the default it fell back to. Neither is an API the agent worker can call. null: an ordinary model
+ *  (Claude Code or the API). pick: { provider, model, slot? }. devinModel(model, slot): the Devin id to run at that
+ *  slot's effort (the agents' when there's no slot). where: what picked it, said when the CLI can't run. */
+export function cliRoute(pick, { codexState, devinState, resolveCodex, resolveDevin, devinModel, where = '' }) {
+  const why = (s) => new Error(`${s.reason}${where ? ` (${where})` : ''}`);
+  if (pick?.provider === 'codex') {
+    if (!codexState.ok) throw why(codexState);
+    return { provider: 'codex', model: pick.model, route: 'codex', codex: resolveCodex(), budget: 400_000 };
+  }
+  if (pick?.provider === 'devin') {
+    if (!devinState.ok) throw why(devinState);
+    return { provider: 'devin', model: devinModel(pick.model, pick.slot ?? 'agents'), route: 'devin', devin: resolveDevin(), budget: 400_000 };
+  }
+  return null;
+}
+
 const pad = (n) => String(n).padStart(2, '0');
 export const dayOf = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 export const clockOf = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;

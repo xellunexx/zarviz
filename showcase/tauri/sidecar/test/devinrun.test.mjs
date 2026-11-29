@@ -218,11 +218,28 @@ assert.deepEqual(ready, { ok: true, version: '3000.15.14', models: [
 assert.deepEqual(devinModels(ready), ready.models);
 assert.equal(devinModels({ ok: true }), DEVIN_MODELS);
 
+// A background agent runs on Devin's own route whenever its model is Devin: picked for it (a subagent, the heavy pick), or
+// the default it fell back to (#agent-devin). Regression: a scheduled job with no model of its own started on the plain
+// API route with provider "devin" and died at once ("Unknown provider: devin"), every 5 minutes.
+{
+  const { cliRoute } = await import("../agents.mjs");
+  const deps = { codexState: { ok: true }, devinState: { ok: true }, resolveCodex: () => ({ bin: "codex" }), resolveDevin: () => ({ bin: "devin" }), devinModel: (m, slot) => `${m}-${slot === "agents" ? "max" : "xhigh"}` };
+  assert.deepEqual(cliRoute({ provider: "devin", model: "devin/swe-2-1", slot: "default" }, deps), { provider: "devin", model: "devin/swe-2-1-xhigh", route: "devin", devin: { bin: "devin" }, budget: 400_000 }, "the default model on Devin: its own route, at that slot's effort");
+  assert.equal(cliRoute({ provider: "devin", model: "devin/swe-2-1" }, deps).model, "devin/swe-2-1-max", "no slot: the agents' effort");
+  assert.deepEqual(cliRoute({ provider: "codex", model: "gpt-6-codex" }, deps), { provider: "codex", model: "gpt-6-codex", route: "codex", codex: { bin: "codex" }, budget: 400_000 });
+  assert.equal(cliRoute({ provider: "openai", model: "gpt-6-luna" }, deps), null, "an ordinary model: Claude Code or the API, as before");
+  assert.equal(cliRoute(null, deps), null);
+  assert.throws(() => cliRoute({ provider: "devin", model: "devin/swe-2-1" }, { ...deps, devinState: { ok: false, reason: "Devin is signed out." }, where: "Devin is your main model" }), /^Error: Devin is signed out\. \(Devin is your main model\)$/, "says why, and where Devin was picked");
+}
+
 // sidekick.mjs runs at import, so it is read as text: Devin is checked at startup, offered as a crew engine, and routed.
 const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
 assert.match(side, /^refreshDevin\(\);/m, 'Devin is checked at startup');
 assert.match(side, /p === 'devin' \? devinState\.ok/, 'a crew slot set to Devin counts only when Devin can run');
-assert.match(side, /route: 'devin', devin: resolveDevin\(\)/);
+assert.match(side, /const direct = cliRoute\(want, \{ \.\.\.agentCli, where: /, 'a model picked for the agent goes to its CLI');
+assert.match(side, /const viaCli = cliRoute\(\{ \.\.\.use, slot \}, \{ \.\.\.agentCli, where: `it's your main model on the Model page in \$\{PANEL\}` \}\);\r?\n  if \(viaCli\) return viaCli;/, 'and so does the default it falls back to');
+const agentsSrc = fs.readFileSync(new URL('../agents.mjs', import.meta.url), 'utf8');
+assert.match(agentsSrc, /route: 'devin', devin: resolveDevin\(\)/);
 const panel = fs.readFileSync(new URL('../../../panel/panel.js', import.meta.url), 'utf8');
 assert.match(panel, /label: 'Devin \(local\)'/, 'the Subagents page offers Devin');
 

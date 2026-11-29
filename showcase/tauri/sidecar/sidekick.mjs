@@ -10,7 +10,7 @@ import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.m
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, toolLog } from './safety.mjs';
-import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
+import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
@@ -1027,16 +1027,11 @@ async function agentModel(override) {
   const gp = given ? parseSpec(given.spec) : null;
   // Their own words win: a model they named this turn beats the one picked for the specialist.
   const want = named ? pickOf(named.provider, named.model, null) : turnNamed ?? (gp ? pickOf(gp.provider, gp.model, given.slot) : null) ?? (h ? pickOf(h.provider, h.model, 'agents') : null);
-  // A subagent set to Codex runs on the Codex CLI with its own sign-in (codex.mjs): nothing to look up here, no backups.
-  if (want?.provider === 'codex') {
-    if (!codexState.ok) throw new Error(`${codexState.reason} (Codex is picked for this subagent on the Subagents page in ${PANEL}.)`);
-    return { provider: 'codex', model: want.model, route: 'codex', codex: resolveCodex(), budget: 400_000 };
-  }
-  // A subagent set to Devin runs on the Devin CLI with its own sign-in (devin.mjs), the same way.
-  if (want?.provider === 'devin') {
-    if (!devinState.ok) throw new Error(`${devinState.reason} (Devin is picked for this subagent on the Subagents page in ${PANEL}.)`);
-    return { provider: 'devin', model: devinVariant(devinModels(devinState), want.model, devinLevelFor(want.slot ?? 'agents', want.model)), route: 'devin', devin: resolveDevin(), budget: 400_000 };
-  }
+  // Codex and Devin run on their own CLIs with their own sign-in (codex.mjs, devin.mjs), never as an API: an agent picked
+  // onto one goes there with nothing to look up and no backups, and so does one that falls back to a default on one.
+  const agentCli = { codexState, devinState, resolveCodex, resolveDevin, devinModel: (m, slot) => devinVariant(devinModels(devinState), m, devinLevelFor(slot, m)) };
+  const direct = cliRoute(want, { ...agentCli, where: `${want?.provider === 'codex' ? 'Codex' : 'Devin'} is picked for this subagent on the Subagents page in ${PANEL}` });
+  if (direct) return direct;
   // The first model in line that can actually start: one whose route fails (Claude Code missing, say) is skipped, so a
   // background agent still starts on the next model instead of failing the launch.
   const order = [want, ...chainOrder()];
@@ -1049,6 +1044,8 @@ async function agentModel(override) {
     catch (e) { failure = e; logLine('agent_route', { spec: cand.spec, error: String(e.message) }); const i = order.findIndex((p) => p?.spec === cand.spec); if (i >= 0) order.splice(i, 1); else break; }
   }
   if (!use) throw failure ?? new Error(`No AI model is ready for an agent. Tell ${userName} to check the Model page in ${PANEL}.`);
+  const viaCli = cliRoute({ ...use, slot }, { ...agentCli, where: `it's your main model on the Model page in ${PANEL}` });
+  if (viaCli) return viaCli;
   const provider = use.provider, model = use.model;
   const m = getModel(model), c = cc ? {} : await credsFor(provider, model).catch(() => ({}));
   return {

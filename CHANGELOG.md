@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed (after d3d154b)
+- **Every background agent and scheduled job without its own model failed at once on Devin** ("Unknown provider:
+  devin").
+  - An agent got Devin's own route only when Devin was picked for it: a subagent, a model named in the message, or
+    the heavy pick. One that fell back to the default model, Devin, went down the plain API path with provider
+    "devin", which the agent worker doesn't have.
+  - Seen on 29 Nov: every agent started that day had route `api` with provider `devin` and failed within 0.3 s. That
+    included a one-off at 13:38 and the "Supervise Figma Infraconcept redesign" job, run every 5 minutes from 13:43,
+    each failure arriving in the chat as news.
+  - `cliRoute` (agents.mjs) now routes any agent whose model is Codex or Devin to that CLI, picked or fallen back to,
+    at that slot's effort. A signed-out CLI says where it was picked. Tests cover both ways in, Codex, an ordinary
+    model, and the signed-out message.
+
 ### Fixed (after 8121033)
 - **Every Devin side call failed: folds, the memory pass, skill learning, and the memory-server recipes.**
   - With effort levels, the chat's model is a family (`devin/swe-2-1`) that Devin can't run by itself. The chat and
