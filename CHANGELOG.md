@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Fixed (after f9c72ce)
+- **Jarvis changed the main model by itself and saved it.** On 29 Nov it moved from OpenAI to Devin after the ChatGPT
+  plan ran out, without the user picking Devin, and never went back. Nothing logged it.
+  - `ensureModel` picked the first provider that could run whenever the current model looked like it couldn't (its
+    sign-in missing for a moment, a CLI that's down), and saved that over the pick. Signing out of one provider did
+    the same when the current one merely looked signed out, and so did a sign-in.
+  - Reproduced with the real sidecar: Devin picked but missing, an Anthropic key on file. Before, `settings.json`
+    said `anthropic / claude-haiku-5-5` afterwards, with nothing logged. Now it still says Devin, and the log has
+    `model_change {why: "stand-in", kept: "devin:devin/swe-2-1"}`.
+  - One gate (`mainmodel.mjs`): a pick that can't run gets a stand-in for that run only, stays saved, and comes back
+    by itself once it can run. The user is told when a stand-in starts and when their pick is back. Only their own
+    doing (the Model page, onboarding, signing out of that provider, removing a local server) changes what's saved.
+    Every change of the main model is logged with why.
+- **API keys can live in `~/Jarvis/.env`** (`ANTHROPIC_API_KEY=…`, `OPENAI_API_KEY=…`; names from each provider's
+  key, so all 16 key kinds work).
+  - `~/.gg/auth.json` is shared with GG Coder, which deletes a key a provider rejects with a 401, so a key saved once
+    could go missing.
+  - Jarvis applies the `.env` at launch and before every sign-in check. A key that's missing or different is written
+    back (the `.env` wins); unchanged keys aren't rewritten.
+  - With no file there, Jarvis writes a template with every name commented out, readable only by the user.
+  - The log names keys, never values, and Jarvis's own tools can't read the file (safety.mjs keeps `.env` as a
+    secret). Removing a provider whose key is still in the `.env` says so, since the key would come back.
+
 ### Fixed (after d3d154b)
 - **Every background agent and scheduled job without its own model failed at once on Devin** ("Unknown provider:
   devin").

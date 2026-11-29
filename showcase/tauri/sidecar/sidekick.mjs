@@ -5,6 +5,8 @@
 // in:  {type:'menu', id} {type:'answer', id, text} {type:'ui_ready'}
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
+import { pickMain, savedMain } from './mainmodel.mjs';
+import { applyEnvKeys, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
@@ -237,8 +239,10 @@ brainSkills();
 // Hybrid models (route.mjs): while a heavy job runs on its own model, config.provider and config.model hold that model
 // and `defaultPick` holds the user's default. Only the default is ever saved.
 let routed = null, defaultPick = null;
+// The user's own pick while another model stands in because it can't run (ensureModel): only the pick is saved.
+let chosen = null;
 let turnWords = ''; // what they said this turn, verbatim: attached to every handoff (route, agents)
-const saveConfig = () => writeJson(CONFIG_PATH, routed && defaultPick ? { ...config, provider: defaultPick.provider, model: defaultPick.model } : config, { backup: true });
+const saveConfig = () => writeJson(CONFIG_PATH, savedMain({ config, chosen, routed, defaultPick }), { backup: true });
 if (brainMigrated) saveConfig();
 
 // ---------- spoken replies (Fish Audio, Gemini, Microsoft or VoiceStudio) ----------
@@ -462,7 +466,18 @@ function refreshAuth({ cached = false } = {}) {
   authRun = refreshAuthNow();
   return authRun;
 }
+// API keys kept in ~/Jarvis/.env (envkeys.mjs) are put back before every check: names only in the log, never values.
+const ENV_FILE = path.join(JARVIS_DIR, '.env');
+let envSeen = '';
+async function envKeys() {
+  try {
+    const r = await applyEnvKeys({ file: ENV_FILE, auth, providers: AUTH_PROVIDERS });
+    const sig = JSON.stringify(r);
+    if ((r.applied.length || r.unknown.length || r.created) && sig !== envSeen) { envSeen = sig; logLine('env_keys', r); }
+  } catch (e) { logLine('env_keys', { error: String(e?.message ?? e).slice(0, 160) }); }
+}
 async function refreshAuthNow() {
+  await envKeys();
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
   for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
@@ -543,23 +558,45 @@ async function removeServer(id) {
   forgetLocal(id); local.status.delete(id);
   if (s.custom) { config.localServers = config.localServers.filter((x) => x?.id !== id); saveConfig(); }
   await refreshAuth();
-  if (config.provider === 'local' && serverFor([s], config.model)) { config.provider = null; config.model = null; ensureModel(); saveConfig(); }
+  if (chosen?.provider === 'local' && serverFor([s], chosen.model)) chosen = null;
+  if (config.provider === 'local' && serverFor([s], config.model)) { setMain({ provider: null, model: null }, 'server removed'); ensureModel(); saveConfig(); }
   agent = null; menu();
   panelNote(`${s.label} is ${s.custom ? 'removed' : 'disconnected'}.`);
 }
 // Some models run on only one kind of key (Kimi K2.8 Preview on a Kimi Code plan key, MiMo UltraSpeed on API Credits).
 const canRun = (p, id) => !!signedIn.get(p) && seesImages(p, id) && getAuthStorageKeys(p, id).some((k) => k === p || storedKeys.has(k));
 const runnable = (p) => getModelsForProvider(p).filter((m) => canRun(p, m.id));
+// A local model stays picked while its server is closed; the request says to open it.
+const canUse = (p, id) => (!!p && !!getModel(id) && canRun(p, id)) || (p === 'local' && !!parseLocalModelId(id ?? '') && !!signedIn.get('local'));
+// The one gate for the main model (mainmodel.mjs): a pick that can't run right now gets a stand-in for this run, stays
+// saved, and comes back by itself once it can run. Only the user's own doing (the Model page, onboarding, signing out,
+// removing a server) changes what's saved. Every change is logged with why.
 function ensureModel() {
-  if (config.provider && getModel(config.model) && canRun(config.provider, config.model)) return true;
-  // A local model stays picked while its server is closed; the request says to open it.
-  if (config.provider === 'local' && parseLocalModelId(config.model ?? '') && signedIn.get('local')) return true;
-  const p = ['anthropic', 'openai', 'gemini', ...MENU_PROVIDERS].find((x) => runnable(x).length);
-  if (!p) return false;
-  config.provider = p;
-  config.model = fallbackModel([config.lastModels?.[p], FAST[p], getDefaultModel(p).id], (id) => canRun(p, id), runnable(p));
+  const r = pickMain({
+    current: config.provider ? { provider: config.provider, model: config.model } : null, chosen, canUse,
+    firstRunnable: () => {
+      const p = ['anthropic', 'openai', 'gemini', ...MENU_PROVIDERS].find((x) => runnable(x).length);
+      return p ? { provider: p, model: fallbackModel([config.lastModels?.[p], FAST[p], getDefaultModel(p).id], (id) => canRun(p, id), runnable(p)) } : null;
+    },
+  });
+  if (!r) return false;
+  if (!r.why) return true;
+  const was = chosen;
+  chosen = r.chosen;
+  setMain(r.use, r.why);
   saveConfig();
+  // Told once each way: when a stand-in starts, and when their pick is back.
+  const tell = r.why === 'stand-in' && !was ? `${PROVIDER_LABELS[chosen.provider] ?? chosen.provider} can't run right now, so ${modelName(r.use.model)} is standing in. Your pick stays ${modelName(chosen.model)}, and it comes back by itself.`
+    : r.why === 'back' ? `${modelName(r.use.model)} is back as your model.` : null;
+  if (tell) setTimeout(() => { try { say(tell, r.why === 'back' ? 'happy' : 'concerned'); } catch {} }, 1500).unref?.();
   return true;
+}
+/** Sets the main model and logs it: from, to, why ('picked', 'stand-in', 'back', 'auto', 'signed out'...), and the pick
+ *  kept while a stand-in runs. */
+function setMain({ provider, model }, why) {
+  const from = config.provider ? `${config.provider}:${config.model}` : null, to = provider ? `${provider}:${model}` : null;
+  config.provider = provider; config.model = model;
+  if (from !== to) logLine('model_change', { from, to, why, ...(chosen ? { kept: `${chosen.provider}:${chosen.model}` } : {}) });
 }
 
 // ---------- models: heavy jobs, a model they name, backups and limits ----------
@@ -600,7 +637,7 @@ const refreshDevin = () => probeDevin(resolveDevin()).then((st) => {
     if (config.lastModels?.[DEVIN_PROVIDER]) config.lastModels = { ...config.lastModels, [DEVIN_PROVIDER]: fam(config.lastModels[DEVIN_PROVIDER]) };
     if (was[0] !== config.model || was[1] !== config.lastModels?.[DEVIN_PROVIDER]) saveConfig();
   }
-  if (config.provider === DEVIN_PROVIDER && !ensureModel()) { config.provider = null; config.model = null; }
+  if (config.provider === DEVIN_PROVIDER && !ensureModel()) { chosen ??= { provider: config.provider, model: config.model }; setMain({ provider: null, model: null }, 'nothing can run'); }
   if (config.provider !== DEVIN_PROVIDER) closeDevinChat();
   agentStale = true; panel(); if (onboarding) obState();
 }, () => {});
@@ -1864,7 +1901,7 @@ async function oauthLogin(provider, id = `l${++loginSeq}`) {
     // Claude Code keeps Claude's token itself (signInWithClaudeCode saved the marker).
     if (provider !== 'anthropic') await auth.setCredentials(dualAuthProvider(provider)?.oauthKey ?? provider, creds);
     await refreshAuth();
-    if (!config.provider || !signedIn.get(config.provider)) { config.provider = null; ensureModel(); }
+    ensureModel();
     agent = null;
     if (onboarding) { tell({ phase: 'done' }); obState(); }
     else {
@@ -1911,7 +1948,7 @@ async function useDevin() {
   if (!devinState.ok) throw new Error(devinState.reason);
   const id = fallbackModel([config.lastModels?.[DEVIN_PROVIDER]], (x) => canRun(DEVIN_PROVIDER, x), runnable(DEVIN_PROVIDER));
   if (!id) throw new Error('Devin has no models for this account.');
-  config.provider = DEVIN_PROVIDER; config.model = id; agent = null; saveConfig(); menu();
+  chosen = null; setMain({ provider: DEVIN_PROVIDER, model: id }, 'picked'); agent = null; saveConfig(); menu();
   ob({ kind: 'login', provider: DEVIN_PROVIDER, phase: 'done' }); obState();
 }
 
@@ -1936,7 +1973,11 @@ async function signOut(provider) {
   }
   await refreshAuth();
   if (provider === 'gemini') await syncGeminiVoiceKey();
-  if (config.provider === provider || !signedIn.get(config.provider)) { config.provider = null; config.model = null; ensureModel(); saveConfig(); }
+  if (chosen?.provider === provider) chosen = null;
+  if (config.provider === provider) setMain({ provider: null, model: null }, 'signed out');
+  ensureModel(); saveConfig();
+  const inEnv = keySlots(AUTH_PROVIDERS).filter((k) => k.provider === provider).map((k) => k.name).filter((n) => envNamesWithValue(ENV_FILE).includes(n));
+  if (inEnv.length) panelNote(`${inEnv.join(', ')} is still in ${ENV_FILE}, so the key comes back. Remove it there too.`, true);
   agent = null; menu();
   say(`${label} is removed.`, 'happy'); panelNote(`${label} is removed.`);
 }
@@ -2729,7 +2770,7 @@ async function onMenu(id, via) {
     routeBack(); // the default is being changed: any heavy job's model steps aside
     const [, p, ...rest] = id.split(':');
     if (!canRun(p, rest.join(':'))) return;
-    config.provider = p; config.model = rest.join(':'); config.lastModels = { ...config.lastModels, [p]: config.model }; agent = null; saveConfig(); menu();
+    chosen = null; setMain({ provider: p, model: rest.join(':') }, 'picked'); config.lastModels = { ...config.lastModels, [p]: config.model }; agent = null; saveConfig(); menu();
     // A small local model can't do most of what the full Jarvis asks of it: Lite mode is suggested (#73).
     const small = p === 'local' && !config.lite && isSmallModel(config.model);
     say(`Switched to ${getModel(config.model)?.name ?? config.model}.${small ? ' It looks like a small model, so Lite mode may suit it better: switch it on on the Model page.' : ''}`, small ? 'concerned' : 'happy');

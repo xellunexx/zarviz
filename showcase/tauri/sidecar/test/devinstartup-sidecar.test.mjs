@@ -101,14 +101,20 @@ try {
     await s.stop();
   }
 
-  // 3. Devin gone (signed out) at the next start: then the fallback to another signed-in provider is right.
+  // 3. Devin gone (signed out) at the next start: the provider that is signed in stands in for this run, and the Devin
+  //    pick stays saved for when it's back (mainmodel.mjs). It used to be saved over the pick.
   {
     const before = starts();
     const s = start({ JARVIS_DEVIN: FAKE_DEVIN, FAKE_DEVIN_SIGNED_OUT: '1' });
     await startedUp(before);
-    for (let i = 0; i < 100 && current().provider === 'devin'; i++) await settle(50);
-    assert.equal(config().provider, 'anthropic', 'Devin signed out: the chat falls back to the provider that is signed in');
-    assert.equal(config().lastModels.devin, 'devin/swe-2-1', 'and the Devin pick is remembered for when it is back');
+    const changes = () => fs.readdirSync(LOGS).filter((f) => f.endsWith('.log')).flatMap((f) => fs.readFileSync(path.join(LOGS, f), 'utf8').split('\n')).filter((l) => l.includes(' model_change ')).map((l) => JSON.parse(l.slice(l.indexOf('{'))));
+    for (let i = 0; i < 100 && !changes().some((c) => c.why === 'stand-in'); i++) await settle(50);
+    const c = changes().find((x) => x.why === 'stand-in');
+    assert.match(c?.to ?? '', /^anthropic:/, 'Devin signed out: the chat runs on the provider that is signed in');
+    assert.equal(c.kept, 'devin:devin/swe-2-1', 'standing in for the Devin pick');
+    await settle(1500);
+    assert.equal(config().provider, 'devin', 'and the Devin pick stays saved for when it is back');
+    assert.equal(config().lastModels.devin, 'devin/swe-2-1');
     await s.stop();
   }
 } finally {
