@@ -40,15 +40,15 @@ as real metal.
 - Four building lanes, tried in this order for each request:
   1. **The user's library**: looks the user rated 9 or 10 come back byte for byte for the same subject; looks rated
      1 to 3 are never shown again.
-  2. **Real models**: found 3D models (NASA 3D Resources, Poly Haven, Poly Pizza, Sketchfab, protein structures,
-     terrain relief), shown as authored: their materials, textures and animations kept.
+  2. **Real models**: found 3D models (NASA 3D Resources, Poly Haven, Poly Pizza, Sketchfab), shown as authored:
+     their materials, textures and animations kept.
   3. **Code to 3D in Blender**: Jarvis writes a Blender Python program; Blender 5.3 (installed at
      `C:\Program Files\Blender Foundation\Blender 5.3`) runs it headless and exports a GLB, with baked animation; the
      card plays it.
   4. **Shaders**: GLSL for what has no surface (black holes, nebulae, fire, fields), through jarvis-live's shader part,
      sandbox trial and kill switch.
-  The procedural kinds jarvis-live already has (molecule, atom, surface/formula, solar system with real ephemerides,
-  physics, globe) stay available beside the lanes, now rendered with the new renderer.
+  Code-drawn kinds stay only for pure math (surface, solid, formula), beside the lanes. Real things (atoms,
+  molecules, organs, the solar system, machines, the Earth) come only from lanes 2 to 4 (the user's ruling, below).
 - The user's 1–10 score on every hologram is the only verdict on a look, and the memory of the library.
 - Proof is taken from the pixels actually drawn on the user's card, never from a separate preview.
 - Existing `model` cards render through the same new renderer, so old drawings improve too.
@@ -146,7 +146,7 @@ user asks ─► chat model ─► find_hologram (library + real models) ─► 
   - the library (`backend/holograms/shaders.js` logic generalised from shaders to every look: a look is everything
     that draws it, so a changed look is a new one; 9–10 kept, 1–3 rejected, a later score replaces an earlier one);
   - real-model search and download (`backend/holograms/assets.js`, `polyhaven.js`, `polypizza.js`, `sketchfab.js`,
-    `relief.js`, `molecule.js`) with the hosts allowlist from `assets.js`, size caps, files kept by content hash under
+    no `relief.js` or `molecule.js`: the user's ruling, below) with the hosts allowlist from `assets.js`, size caps, files kept by content hash under
     `~/Jarvis/Data/holo/assets/`, source and licence recorded per file;
   - the Blender runner (below).
 - **Tools**:
@@ -154,10 +154,10 @@ user asks ─► chat model ─► find_hologram (library + real models) ─► 
     (name, source, licence, size, a thumbnail when the source has one). Asked first, as jarvis-live's agents asked the
     library first.
   - `draw` gains a `hologram` mark: `{ look }` (a library id), `{ asset }` (a found model id), `{ blender: script }`,
-    or `{ plan }` (a jarvis-live plan kind: scene with parts including shader parts, molecule, protein, atom, surface,
-    solid, formula, solar, physics, globe). Plus `title`, `labels` (attached to named parts), `style: real | hologram`
+    or `{ plan }` (a jarvis-live plan kind: surface, solid, formula, or a scene of shader parts with lines, arrows and
+    text). Plus `title`, `labels` (attached to named parts), `style: real | hologram`
     (real by default), and the card sizes the draw tool already has (`card_size`, `deep`).
-  - The `model` mark is kept for compatibility and rendered by the new renderer as a scene plan.
+  - The `model` mark is removed (the user's ruling, below): its hand-built boxes and spheres are what the user rated 0.
 - **The lane order is enforced by the sidecar, not left to the model** (my call; jarvis-live checked its library in
   server code for the same reason). Before a fresh build is accepted, the sidecar matches the request's subject against
   the library (jarvis-live's word matching, `shaders.js`). A match shows the kept look. "Another", "new" and
@@ -208,7 +208,7 @@ user asks ─► chat model ─► find_hologram (library + real models) ─► 
 ### The renderer (overlay)
 
 - **`showcase/holo/` (new source)**: the ported jarvis-live build code (`build.ts` scene parts, `real.ts` model loading,
-  `heart.ts`, `science.ts`, the procedural kinds) on top of three.js, bundled by esbuild (already a sidecar
+  `science.ts`, the math kinds) on top of three.js, bundled by esbuild (already a sidecar
   devDependency) into `dist/jarvis/holo.js` by `showcase/tauri/build.sh`, with the Draco and meshopt decoders shipped
   beside it, never fetched. `desktop.html` loads it after `ink3d.js`.
 - **One shared WebGL2 renderer for all hologram cards** (one context, so many cards never exhaust the browser's
@@ -282,11 +282,22 @@ user asks ─► chat model ─► find_hologram (library + real models) ─► 
    `~/Jarvis/.env`, never printing or logging a value; the user adds the missing one later. Without a token that source
    is skipped and the model is told so.
 
+## Decided by the user (29 Nov, after the first renders)
+
+4. **Real things are never drawn from code.** The user rated every ported procedural render 0 except the Möbius
+   strip. Real things come only from real models, Blender builds and shaders; code-drawn kinds stay for pure math
+   (surface, solid, formula). The plan check refuses atom, molecule, heart, solar, physics, protein and globe, and
+   every hand-built part, with a message naming the three lanes. The draw tool's `model` mark goes with them, and
+   real-model search keeps only model sources (no protein, molecule or terrain builders).
+5. **First scores** (the rating sheet, 9/10 on each): the user's S63 engine on studio grey, three kept jarvis-live
+   shader looks under Jarvis's glow (`real-v1`), and a shader look laid apart in three views. `real-v1` is frozen;
+   a retune is a new profile, rated before it replaces it.
+
 ## Left to the builder
 
 - File layout inside `showcase/holo/` and `sidecar/holo/`, TS vs JS for the ported pure parts, and the bundling
   details.
 - Exact thresholds: time and size limits, live-stage cap, idle frame rate, exposure targets, histogram limits.
-- Which procedural kinds are ported first, as long as all listed in the `hologram` mark work at the end of v1.
+- Which math kinds are ported first, as long as all listed in the `hologram` mark work at the end of v1.
 - The wording of the draw tool's description for the new mark, following the style of the existing one.
 - Whether a long Blender build runs in the chat turn or as a background maker agent.

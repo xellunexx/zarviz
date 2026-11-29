@@ -10,6 +10,10 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-29-hologram-generation-design.md`
 
+> **Changed by the user's ruling (29 Nov, after Task 9):** real things are never drawn from code. Tasks 1, 2 and 9
+> shipped trimmed (math kinds only; stand-ins refused); Task 5 keeps only model search and download; Task 12 removes the
+> `model` mark instead of re-rendering it. Order run: 1-4, 7-10, then 5, 6, 11-14. The ledger holds each ruling.
+
 ## Global Constraints
 
 - Port from jarvis-live's **working tree** (`C:\lab\jarvis-live`, branch `claude/project-thread-qillo6`), never git HEAD (HEAD still has the judge). No judge code, no `preview.ts`, no `onScreen.js`, no `verdictLog.js`.
