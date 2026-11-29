@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed (after a772225)
+- **JARVIS's Microsoft voice is Florian** (`de-DE-FlorianMultilingualNeural`, male, multilingual).
+  - Andrew's Bulgarian sounded foreign, and the native Bulgarian voice Борислав was worse; Microsoft has only two
+    native bg-BG voices.
+  - Of six male multilingual voices reading the same Bulgarian line (Onyx, Echo and Alloy Turbo, Florian, Ollie,
+    Alessio), the user picked Florian by ear as the best in both Bulgarian and English. One voice for everything, so
+    no per-sentence switching.
+  - The other looks keep their defaults, and a voice picked in Settings still wins.
+
 ### Fixed (after be7a886)
 - **The Microsoft voice was a woman's for every look, JARVIS included.** Every look got the same default, Ava. Each
   look now has its own (`MS_LOOK_VOICES`), with the same gender as its Gemini voice and all multilingual, so a

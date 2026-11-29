@@ -166,8 +166,10 @@ for (const [status, words] of [[401, /refused the key \(check the key and its re
   const { MS_LOOK_VOICES } = await import('../microsoft.mjs');
   const { GEMINI_LOOK_VOICES } = await import('../gemini.mjs');
   assert.deepEqual(Object.keys(MS_LOOK_VOICES).sort(), Object.keys(GEMINI_LOOK_VOICES).sort(), 'every look has one');
-  assert.equal(MS_LOOK_VOICES.jarvis, 'en-US-AndrewMultilingualNeural', 'JARVIS: a male voice');
-  const male = new Set(['en-US-AndrewMultilingualNeural', 'en-US-BrianMultilingualNeural']);
+  // JARVIS: Florian, picked by ear (2026-11-29) as the best of six male voices reading Bulgarian, and good in English;
+  // the native bg-BG voices and Andrew sounded foreign or worse in Bulgarian.
+  assert.equal(MS_LOOK_VOICES.jarvis, 'de-DE-FlorianMultilingualNeural', 'JARVIS: Florian');
+  const male = new Set(['de-DE-FlorianMultilingualNeural', 'en-US-AndrewMultilingualNeural', 'en-US-BrianMultilingualNeural']);
   for (const look of ['jarvis', 'ultren', 'adrian']) assert.ok(male.has(MS_LOOK_VOICES[look]), `${look}: male`);
   for (const look of ['glayos', 'sarah', 'rita']) assert.ok(!male.has(MS_LOOK_VOICES[look]), `${look}: female`);
   assert.ok(Object.values(MS_LOOK_VOICES).every((v) => /Multilingual/.test(v)));
