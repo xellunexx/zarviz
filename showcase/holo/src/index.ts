@@ -3,7 +3,19 @@
 import * as THREE from 'three';
 import { createRenderer, glb, MAX_LIVE } from './renderer.ts';
 import { MAX_PIXELS, stageSize } from './stage.ts';
+import { build as buildPlan } from './build.ts';
+import { MAX_TEXTURE, MAX_TRIANGLES } from './real.ts';
 import { frameVerdict, measureFrame } from '../shared/checks.mjs';
+
+// Where the bundle sits: the Draco decoder is beside it (bundle.mjs), wherever a chunk that needs it was split to.
+(globalThis as { __holoBase?: string }).__holoBase = new URL('.', import.meta.url).href;
+
+/** A checked plan built for a card. files: asset id → file path, sent by the sidecar beside the plan; in the app they
+ *  load through Tauri's asset protocol, elsewhere (the test page) the path is used as given. */
+function build(plan: unknown, { style = 'real', profile = 'real-v1', files = {} as Record<string, string> } = {}) {
+  const toUrl = (window as { __TAURI__?: { core?: { convertFileSrc?: (p: string) => string } } }).__TAURI__?.core?.convertFileSrc ?? ((p: string) => p);
+  return buildPlan(plan, { style: style as 'real' | 'hologram', profile, resolve: (id) => (files[id] ? toUrl(files[id]) : null) });
+}
 
 declare const HOLO_BUILD: string;
 
@@ -24,7 +36,7 @@ w.Jarvis = w.Jarvis ?? {};
 window.Jarvis.holo = {
   ...((w.Jarvis.holo as object) ?? {}),
   BUILD: HOLO_BUILD, gpu, THREE,
-  createRenderer, glb, stageSize, MAX_PIXELS, MAX_LIVE, measureFrame, frameVerdict,
+  createRenderer, glb, build, stageSize, MAX_PIXELS, MAX_LIVE, MAX_TRIANGLES, MAX_TEXTURE, measureFrame, frameVerdict,
 };
 window.dispatchEvent(new Event('jarvis-holo-ready'));
 

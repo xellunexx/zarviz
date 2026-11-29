@@ -9,7 +9,11 @@ const PRESETS = ['cradle', 'pendulum', 'dominoes', 'collision', 'tower'];
 export const LIMITS = { atoms: 400, bonds: 500, parts: 600, path: 400, text: 160, balls: 80, bones: 80, profile: 120, outline: 200, vertices: 6000, faces: 12000, fragment: 16000, vertex: 6000, uniforms: 24 };
 const SYMBOL = /^[A-Z][a-z]?$/;
 const KNOWN = new Set('H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr'.split(' '));
-const PARTS = new Set(['sphere', 'ellipsoid', 'box', 'cylinder', 'cone', 'torus', 'tube', 'line', 'arrow', 'flow', 'points', 'text', 'blob', 'lathe', 'extrude', 'mesh', 'shader']);
+// Jarvis (the user's ruling, 29 Nov): a scene is a shader with its notes. Shapes typed in as parts were stand-ins the
+// user rated 0 (jarvis-live's flat horse; the first renders here); real things come from real models, Blender builds or
+// shaders. Lines, arrows and text stay, to point at what a shader draws.
+const PARTS = new Set(['line', 'arrow', 'text', 'shader']);
+const STAND_IN = 'shapes typed in as parts are stand-ins: show a real model (find_hologram), build it in Blender, or write a shader';
 const SHAPES = ['plane', 'box', 'sphere', 'disk', 'cylinder'];
 /** Parts that are a body of their own: lit as solid unless told otherwise. */
 const BODIES = new Set(['blob', 'lathe', 'extrude', 'mesh']);
@@ -25,7 +29,7 @@ const assetUrl = (v) => (typeof v === 'string' && /^asset:[0-9a-f]{64}(?:\/[\w-]
 const point = (v) => (Array.isArray(v) && v.length === 3 ? v.map((x) => num(x, -1000, 1000, 'A coordinate')) : fail('A point needs three numbers.'));
 function part(raw) {
     const p = raw;
-    const type = PARTS.has(p?.type) ? p.type : fail(`Unknown part: ${String(p?.type).slice(0, 20)}`);
+    const type = PARTS.has(p?.type) ? p.type : ['sphere', 'ellipsoid', 'box', 'cylinder', 'cone', 'torus', 'tube', 'flow', 'points', 'blob', 'lathe', 'extrude', 'mesh'].includes(p?.type) ? fail(`A ${p.type} part: ${STAND_IN}.`) : fail(`Unknown part: ${String(p?.type).slice(0, 20)}`);
     const out = { id: str(p.id, 40) || `part-${++made}`, type, label: str(p.label, 60), color: /^#[0-9a-f]{3,8}$|^[a-z]{3,20}$/i.test(String(p.color)) ? String(p.color) : undefined };
     if (p.opacity !== undefined)
         out.opacity = num(p.opacity, 0.02, 1, 'opacity');
@@ -144,24 +148,10 @@ export function checkPlan(raw) {
             return { ...base, kind: 'surface', shape: String(m.shape) };
         }
         case 'solid': return { ...base, kind: 'solid', solid: SOLIDS.find((s) => s === m.solid) ?? fail('Unknown solid.') };
-        case 'atom': {
-            const z = whole(m.z, 1, 118, 'z');
-            return { ...base, kind: 'atom', z, a: whole(m.a, z, 320, 'a') };
-        }
-        case 'molecule': {
-            const atoms = Array.isArray(m.atoms) ? m.atoms : [];
-            const bonds = Array.isArray(m.bonds) ? m.bonds : [];
-            if (!atoms.length || atoms.length > LIMITS.atoms || bonds.length > LIMITS.bonds)
-                fail(`A molecule needs 1 to ${LIMITS.atoms} atoms.`);
-            return {
-                ...base, kind: 'molecule', formula: str(m.formula, 60),
-                atoms: atoms.map((a) => { if (!Array.isArray(a) || !SYMBOL.test(a[0]) || !KNOWN.has(a[0]))
-                    fail('Unknown element.'); return [a[0], ...point(a.slice(1))]; }),
-                bonds: bonds.map((b) => (Array.isArray(b) && Number.isInteger(b[0]) && Number.isInteger(b[1]) && b[0] >= 0 && b[1] >= 0 && b[0] < atoms.length && b[1] < atoms.length ? [b[0], b[1], Math.min(3, Math.max(1, Math.round(Number(b[2]) || 1)))] : fail('A bond joins atoms that are not there.'))),
-            };
-        }
+        case 'atom': return fail(`"atom" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
+        case 'molecule': return fail(`"molecule" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
         case 'formula': return { ...base, kind: 'formula', text: str(m.text, LIMITS.text) || fail('The formula is empty.') };
-        case 'solar': return { ...base, kind: 'solar' };
+        case 'solar': return fail(`"solar" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
         case 'model': {
             const models = (Array.isArray(m.models) ? m.models : []).slice(0, 24).map((f) => ({ name: str(f?.name, 60) ?? '', url: assetUrl(f?.url) }));
             if (!models.length)
@@ -170,30 +160,10 @@ export function checkPlan(raw) {
             const marks = (Array.isArray(m.marks) ? m.marks : []).slice(0, 12).map((k) => ({ label: str(k?.label, 40) ?? '', at: point(k?.at) })).filter((k) => k.label);
             return { ...base, kind: 'model', models, style: m.style === 'anatomy' ? 'anatomy' : 'machine', motion: m.motion === 'heart' || m.motion === 'breathe' ? m.motion : undefined, marks: marks.length ? marks : undefined };
         }
-        case 'protein': {
-            const chains = (Array.isArray(m.chains) ? m.chains : []).slice(0, 64).map((c) => {
-                const points = (Array.isArray(c?.points) ? c.points : []).slice(0, 6000).map(point);
-                return { id: str(c?.id, 8) ?? '', points, kinds: (str(c?.kinds, 6000) ?? '').padEnd(points.length, 'c'), nucleic: !!c?.nucleic };
-            }).filter((c) => c.points.length > 1);
-            if (!chains.length)
-                fail('A protein needs a chain.');
-            return { ...base, kind: 'protein', chains,
-                ligands: (Array.isArray(m.ligands) ? m.ligands : []).slice(0, 400).map((l) => [str(l[0], 3) ?? '', ...point(l.slice(1, 4)), str(l[4], 8) ?? '']),
-                pairs: (Array.isArray(m.pairs) ? m.pairs : []).slice(0, 400).map((p) => [point(p[0]), point(p[1]), str(p[2], 2) ?? '']) };
-        }
-        case 'globe': return { ...base, kind: 'globe', url: assetUrl(m.url), focus: str(m.focus, 80), markers: (Array.isArray(m.markers) ? m.markers : []).slice(0, 60).map((p) => ({ label: str(p?.label, 60) ?? '', lat: num(p?.lat, -90, 90, 'lat'), lng: num(p?.lng, -180, 180, 'lng') })) };
-        case 'physics': {
-            const bodies = (Array.isArray(m.bodies) ? m.bodies : []).slice(0, 120).map((b) => ({
-                shape: b?.shape === 'sphere' ? 'sphere' : 'box', at: point(b?.at), size: Array.isArray(b?.size) ? b.size.map((x) => num(x, 0.01, 60, 'size')) : num(b?.size, 0.01, 60, 'size'), fixed: !!b?.fixed,
-                velocity: b?.velocity === undefined ? undefined : point(b.velocity), bounce: b?.bounce === undefined ? undefined : num(b.bounce, 0, 1, 'bounce'), color: /^#[0-9a-f]{6}$/i.test(String(b?.color)) ? String(b.color) : undefined
-            }));
-            const joints = (Array.isArray(m.joints) ? m.joints : []).slice(0, 120).map((j) => [whole(j[0], 0, bodies.length - 1, 'joint'), whole(j[1], 0, bodies.length - 1, 'joint'), point(j[2]), point(j[3])]);
-            const preset = PRESETS.find((p) => p === m.preset);
-            if (!bodies.length && !preset)
-                fail('Physics needs bodies.');
-            return { ...base, kind: 'physics', preset, bodies, joints };
-        }
-        case 'heart': return { ...base, kind: 'heart' };
+        case 'protein': return fail(`"protein" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
+        case 'globe': return fail(`"globe" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
+        case 'physics': return fail(`"physics" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
+        case 'heart': return fail(`"heart" drawn from code is a stand-in: show a real model (find_hologram), build it in Blender, or write a shader.`);
         case 'scene': {
             const parts = Array.isArray(m.parts) ? m.parts : [];
             if (!parts.length)
@@ -203,7 +173,7 @@ export function checkPlan(raw) {
         }
         case 'experience':
         case 'graph':
-        case 'picture': return fail(`A ${m.kind} is not in Jarvis's holograms: draw a scene, a model or one of the other kinds.`);
+        case 'picture': return fail(`A ${m.kind} is not in Jarvis's holograms: show a real model, a Blender build, a shader, or a surface, solid or formula.`);
         default: return fail(`Unknown kind: ${String(m.kind).slice(0, 20)}`);
     }
 }

@@ -12,7 +12,7 @@ import { measureFrame, nextExposure } from '../shared/checks.mjs';
 
 export interface Component { id: string; label: string; object: THREE.Object3D; anchor: THREE.Vector3; always?: boolean; hidden?: () => boolean }
 export interface Built {
-  group: THREE.Group; components: Component[]; facts: string;
+  group: THREE.Group; components: Component[]; facts: string; backdrop?: 'studio' | 'space';
   update?: (t: number, dt: number, apart: number) => void; status?: () => string;
   face?: boolean; still?: boolean; dispose?: () => void; fit?: number;
 }
@@ -24,6 +24,8 @@ export interface Stage {
   orbit: (dx: number, dy: number) => void; zoom: (dy: number) => void; reset: () => void; setApart: (on: boolean) => void; pause: (on: boolean) => void;
   anchors: () => { id: string; text: string; x: number; y: number; visible: boolean }[];
   frames: (yaws: number[]) => Promise<ImageData[]>; frameMs: () => number; moving: () => boolean; killed: () => string | null;
+  /** The backdrop's colour, for measuring what was drawn against it. */
+  background: () => [number, number, number];
   exposure: () => number; dispose: () => void;
 }
 
@@ -50,7 +52,9 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
   const profile = (PROFILES as Record<string, (typeof PROFILES)['real-v1']>)[spec.profile] ?? PROFILES['real-v1'];
   const { renderer } = host, built = spec.built;
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x05080c);
+  // A model stands on a studio grey (the user's own viewer); math and shaders stay in space.
+  const backdrop = ((profile as { backdrop?: Record<string, [number, number, number]> }).backdrop?.[built.backdrop ?? 'space'] ?? [5, 8, 12]) as [number, number, number];
+  scene.background = new THREE.Color(backdrop[0] / 255, backdrop[1] / 255, backdrop[2] / 255).convertSRGBToLinear();
   // Centred on its bounding sphere and fitted to the view.
   const box = new THREE.Box3().setFromObject(built.group);
   const sphere = box.isEmpty() ? new THREE.Sphere(new THREE.Vector3(), 1) : box.getBoundingSphere(new THREE.Sphere());
@@ -60,11 +64,15 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
   pivot.add(built.group);
   scene.add(pivot);
   const camera = new THREE.PerspectiveCamera(FOV, 1, radius / 200, radius * 200);
-  const fitDist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV) / 2)) * 1.08;
+  // Fitted to its box, not its bounding sphere: a long engine with its exhausts fills the card instead of floating small.
+  const half = box.isEmpty() ? new THREE.Vector3(1, 1, 1) : box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+  const tanH = Math.tan(THREE.MathUtils.degToRad(FOV) / 2), wide = Math.max(half.x, half.z);
+  const fitBox = (aspect: number) => Math.max(half.y / tanH, wide / (tanH * Math.max(aspect, 0.2))) + wide;
+  let fitDist = built.fit ? (radius / Math.sin(THREE.MathUtils.degToRad(FOV) / 2)) * 1.08 : fitBox(size.w / Math.max(size.h, 1)) * 1.04;
   let yaw = YAW, pitch = PITCH, dist = fitDist;
 
   const extras: THREE.Object3D[] = [];
-  const light = (profile as { light?: { key: number; env: number } }).light ?? { key: 2.4, env: 1 };
+  const light = (profile as { light?: { key: number; env: number; fill?: number } }).light ?? { key: 2.4, env: 1 };
   if (profile.environment === 'room') { scene.environment = host.environment(); scene.environmentIntensity = light.env; }
   if (profile.shadows) {
     const key = new THREE.DirectionalLight(0xffffff, light.key);
@@ -81,6 +89,19 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
     scene.add(key, key.target, ground);
     extras.push(ground);
   } else scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+  if (light.fill && built.backdrop === 'studio') scene.add(new THREE.HemisphereLight(0xffffff, 0x555d66, light.fill));
+
+  // jarvis-live's light-in-air material and shader parts start unseen (uReveal 0) and appear over 0.8 s; their time runs.
+  const reveals: { value: number }[] = [], times: { value: number }[] = [];
+  built.group.traverse((o) => {
+    const m = (o as THREE.Mesh).material;
+    for (const mat of Array.isArray(m) ? m : m ? [m] : []) {
+      const u = (mat as THREE.ShaderMaterial).uniforms;
+      if (u?.uReveal && !reveals.includes(u.uReveal)) reveals.push(u.uReveal);
+      if (u?.uTime && !times.includes(u.uTime)) times.push(u.uTime);
+    }
+  });
+  let reveal = reveals.length ? 0 : 1;
 
   const target = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, samples: 4 });
   const composer = new EffectComposer(renderer, target);
@@ -107,12 +128,17 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
     camera.aspect = pw / ph; camera.updateProjectionMatrix();
     dirty = true; host.touch(stage);
   }
+  // Views laid out apart (one volume shader as three) spread sideways: the camera backs off with them.
+  const spread = Number(built.group.userData.apartSpread ?? 0);
   const place = () => {
-    camera.position.set(dist * Math.cos(pitch) * Math.sin(yaw), dist * Math.sin(pitch), dist * Math.cos(pitch) * Math.cos(yaw));
+    const d = dist * (1 + apart * spread * 0.62);
+    camera.position.set(d * Math.cos(pitch) * Math.sin(yaw), d * Math.sin(pitch), d * Math.cos(pitch) * Math.cos(yaw));
     camera.lookAt(0, 0, 0);
   };
   // Draws this stage into the shared canvas and copies it to its own, in the same task (the drawing buffer is not kept).
   function render() {
+    for (const u of reveals) u.value = reveal;
+    for (const u of times) u.value = clock;
     place();
     renderer.setSize(pw, ph, false);
     renderer.toneMappingExposure = exposure;
@@ -120,13 +146,14 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
     snapCtx.drawImage(renderer.domElement, 0, 0);
   }
   const animates = () => !!built.update && !built.still && !paused;
-  const moving = () => !disposed && (animates() || performance.now() - lastInput < 400 || settling || Math.abs(apartTo - apart) > 0.002);
+  const moving = () => !disposed && (animates() || reveal < 1 || performance.now() - lastInput < 400 || settling || Math.abs(apartTo - apart) > 0.002);
 
   function draw(t: number) {
     if (disposed || document.hidden) return snap;
     if (!dirty && !(host.live(stage) && moving())) return snap;
     const dt = Math.min(0.1, Math.max(0, t - lastT)); lastT = t;
     if (!paused) clock += dt;
+    reveal = Math.min(1, reveal + dt / 0.8);
     apart += (apartTo - apart) * Math.min(1, dt * 6);
     built.update?.(clock, dt, apart);
     render();
@@ -136,14 +163,14 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
     // Exposure follows the light of what is drawn, measured every 15 frames on a 64 × 64 copy.
     if (profile.exposure === 'auto' && ++frames % 15 === 0) {
       probeCtx.drawImage(snap, 0, 0, 64, 64);
-      const m = measureFrame(probeCtx.getImageData(0, 0, 64, 64));
-      if (m.coverage >= 0.02) { const next = nextExposure(exposure, m.mean); settling = Math.abs(next - exposure) > 0.002; exposure = next; } else settling = false;
+      const m = measureFrame(probeCtx.getImageData(0, 0, 64, 64), { background: backdrop });
+      if (m.coverage >= 0.02) { /* measured against this stage's backdrop */ const next = nextExposure(exposure, m.mean); settling = Math.abs(next - exposure) > 0.002; exposure = next; } else settling = false;
     }
     return snap;
   }
 
   const stage: Stage = {
-    draw, resize, moving, exposure: () => exposure, killed: () => null,
+    draw, resize, moving, exposure: () => exposure, killed: () => null, background: () => backdrop,
     orbit(dx, dy) {
       yaw -= (2 * Math.PI * dx) / Math.max(h, 1);
       pitch = Math.max(-1.4, Math.min(1.4, pitch + (2 * Math.PI * dy) / Math.max(h, 1)));
@@ -163,6 +190,8 @@ export function createStage(host: Host, spec: Spec, size: Size): Stage {
     // Hidden renders from set turns (added to the current one), read back for the checks and the maker's look.
     async frames(yaws) {
       const keep = yaw, gl = renderer.getContext(), out: ImageData[] = [];
+      reveal = 1; // checked as it will stand, not halfway through appearing
+      built.update?.(clock, 0, apart);
       const t0 = performance.now();
       for (let i = 0; i < 3; i++) render();
       gl.finish();

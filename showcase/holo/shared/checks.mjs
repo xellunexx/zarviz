@@ -2,18 +2,18 @@
 // capture, so this is the only way anyone sees what was drawn). Measurements only, never taste: drawn or blank, washed
 // out, too dark, too slow. The user's score is the only verdict on how a look looks.
 
-/** The stage's background (opaque, so "drawn" means "not this colour"). */
+/** The stage's space backdrop (opaque, so "drawn" means "not the backdrop's colour"); models stand on a studio grey. */
 export const BACKGROUND = [5, 8, 12];
-const covered = (d, i) => d[i + 3] > 8 && Math.abs(d[i] - BACKGROUND[0]) + Math.abs(d[i + 1] - BACKGROUND[1]) + Math.abs(d[i + 2] - BACKGROUND[2]) > 24;
+const covered = (d, i, bg) => d[i + 3] > 8 && Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) > 24;
 const luma = (d, i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
 
 /** Over the drawn pixels: how much of the frame they cover, their mean luminance (0 to 1), their 1st and 99th
  *  percentile luminance (0 to 255) and the share at 250 or brighter. */
-export function measureFrame({ data, width, height }) {
+export function measureFrame({ data, width, height }, { background = BACKGROUND } = {}) {
   const all = width * height, hist = new Uint32Array(256);
   let n = 0, sum = 0, hot = 0;
   for (let i = 0; i < all * 4; i += 4) {
-    if (!covered(data, i)) continue;
+    if (!covered(data, i, background)) continue;
     const l = luma(data, i);
     n++; sum += l; hist[Math.min(255, Math.round(l))]++;
     if (l >= 250) hot++;
