@@ -3134,6 +3134,9 @@ await refreshAuth();
 if (oauthOn.get('anthropic')) claudeCode.start();
 // Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).
 if (signedIn.get('local')) await syncLocal();
+// The same for Devin: its models are in the menu only once its check has run (about 2.5 s), so with Devin picked it
+// runs first; otherwise ensureModel sees the Devin model as not runnable and saves another provider's over it.
+if (config.provider === DEVIN_PROVIDER) await refreshDevin();
 await catalogs.load();
 ensureModel();
 refreshCatalogs();

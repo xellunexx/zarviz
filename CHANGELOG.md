@@ -2,7 +2,25 @@
 
 ## Unreleased
 
+### Fixed (after b605022)
+- **A restart dropped Devin as the brain.** At startup, Jarvis checked the saved model before Devin's check had run.
+  The Devin model wasn't in the menu yet, so `ensureModel` saved another signed-in provider's model over it.
+  - Seen on a real restart: the settings were rewritten to `openai:gpt-6-luna` at the second of startup, with no
+    OpenAI pick in `lastModels`.
+  - With Devin picked, its check now runs before that model check, as local model servers' already does. That costs
+    about 2.5 s of startup, and only when Devin is the brain. A Devin that really can't run (signed out,
+    uninstalled) still falls back to another provider, and the Devin pick stays in `lastModels`.
+  - `test/devinstartup-sidecar.test.mjs` spawns the real sidecar with another provider signed in and a fake Devin.
+    With the fix off it fails with "startup saved anthropic:claude-haiku-5-5"; with it on it passes.
+- **Devin's models looked like the original companies'.** Devin resells GPT and Claude models under their own names,
+  so "GPT-6 Astra Medium" under Devin passed for OpenAI's GPT-6 Astra. A pick meant for an OpenAI key went through
+  Devin and hit Devin's weekly quota.
+  - Every Devin model is now named "… · via Devin", plus ", free" when it costs nothing (`devinModelName`), wherever
+    the name shows: the Model page, the subagent picker and onboarding.
+
 ### Added
+- `JARVIS_DEVIN`: another Devin CLI to run, for an install that's not on the PATH. A `.js`/`.mjs` file is run with
+  Node, which the tests use.
 - **Devin as the chat's brain (Classic).** Devin is now a provider like any other: provider `devin`, with its models
   registered in gg-core as `devin/<id>` (so no id collides with another provider's), from the same check the
   Subagents page uses.

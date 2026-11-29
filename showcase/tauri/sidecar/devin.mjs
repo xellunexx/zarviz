@@ -65,6 +65,9 @@ const run = (bin, args, timeout = 15_000) => new Promise((resolve) => {
 /** The Devin CLI to run: { bin, args }. On Windows the PATH entry is a devin.cmd (and a sh script) that only call
  *  the real devin.exe, which can't be spawned without a shell; the .exe it names is run directly instead. */
 export function resolveDevin(env = process.env) {
+  // JARVIS_DEVIN: another Devin CLI to run (an install off the PATH); a .js/.mjs file is run with this Node (tests).
+  const own = env.JARVIS_DEVIN;
+  if (own) return /\.m?js$/i.test(own) ? { bin: process.execPath, args: [own] } : { bin: own, args: [] };
   if (process.platform !== 'win32') return { bin: 'devin', args: [] };
   for (const dir of String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean)) {
     const exe = path.join(dir, 'devin.exe');
@@ -334,10 +337,13 @@ export class DevinAgent {
 export const DEVIN_PROVIDER = 'devin';
 export const DEVIN_PREFIX = 'devin/';
 export const devinModelOf = (id) => (String(id ?? '').startsWith(DEVIN_PREFIX) ? String(id).slice(DEVIN_PREFIX.length) : String(id ?? ''));
+/** A Devin model's name as menus show it: Devin resells other companies' models under their own names ("GPT-6 Astra
+ *  Medium"), so each says it goes through Devin, and on Devin's quota or not ("free"), wherever the name appears. */
+export const devinModelName = (m) => `${m.name} · via Devin${m.free ? ', free' : ''}`;
 /** gg-core model rows for Devin's models (from the probe): images yes (measured), thinking is Devin's own business. */
 export function devinModelInfos(models) {
   return models.map((m) => ({
-    id: `${DEVIN_PREFIX}${m.id}`, name: m.name, provider: DEVIN_PROVIDER, contextWindow: m.contextWindow ?? DEFAULT_WINDOW,
+    id: `${DEVIN_PREFIX}${m.id}`, name: devinModelName(m), provider: DEVIN_PROVIDER, contextWindow: m.contextWindow ?? DEFAULT_WINDOW,
     maxOutputTokens: 32_000, supportsThinking: false, supportsImages: true, supportsVideo: false, costTier: m.free ? 'low' : 'medium',
   }));
 }
