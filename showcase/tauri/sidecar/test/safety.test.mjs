@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkProjectFolder, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkBlenderScript, checkDrawAction, checkHoloAsset, checkLink, checkOpen, checkRead, checkUrl, checkProjectFolder, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -726,4 +726,40 @@ console.log('safety loophole tests: passed');
   }
   for (const s of ['claude -p "check the auth flow"', 'claude -p "explain how tunnels work"', 'git log --grep auth']) assert.notEqual(c(s).level, BLOCK, s);
   console.log('safety (coding tools) tests: passed');
+}
+
+// Holograms (holo/): the model sites Jarvis downloads 3D models from, and what a Blender script may use. A build runs
+// only while "Allow File Edits & Commands" is on; this guard raises the bar inside that (it is not a sandbox).
+{
+  cases('holo asset', checkHoloAsset, [
+    ['https://dl.polyhaven.org/file/ph-assets/Models/gltf/2k/x.gltf', SAFE], ['https://api.sketchfab.com/v3/models/abc/download', SAFE],
+    ['https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/x.glb', SAFE], ['https://files.rcsb.org/download/1crn.cif', SAFE],
+    ['http://dl.polyhaven.org/x.glb', BLOCK], ['https://evil.example/x.glb', BLOCK], ['https://127.0.0.1/x.glb', BLOCK], ['file:///C:/x.glb', BLOCK],
+    ['https://user:pw@dl.polyhaven.org/x.glb', BLOCK], ['https://dl.polyhaven.org.evil.example/x.glb', BLOCK], ['not a url', BLOCK]]);
+  assert.match(checkHoloAsset('https://evil.example/x.glb').reason, /evil\.example is not a model source Jarvis uses/);
+  cases('blender script', checkBlenderScript, [
+    ['import bpy, bmesh, math\nbpy.ops.mesh.primitive_cube_add(size=2)', SAFE],
+    ['from mathutils import Vector\nimport random, colorsys, itertools, functools', SAFE],
+    ['import bpy\nfor i in range(4):\n    bpy.ops.mesh.primitive_uv_sphere_add(location=(i, 0, 0))\nbpy.ops.object.modifier_add(type="BEVEL")', SAFE],
+    ['import bpy\nif __name__ == "__main__":\n    bpy.ops.mesh.primitive_monkey_add()', SAFE],
+    ["import bpy\nbpy.context.object.name = 'import os; open(x)'  # import subprocess", SAFE],
+    ['import bpy\nm = bpy.data.materials.new("steel")\nm.use_nodes = True\nbpy.context.object.data.materials.append(m)', SAFE],
+    ['import os', BLOCK], ['import subprocess', BLOCK], ['from pathlib import Path', BLOCK], ['import socket', BLOCK], ['import urllib.request', BLOCK],
+    ['import ctypes', BLOCK], ['import importlib', BLOCK], ['import sys', BLOCK], ['import shutil', BLOCK], ['import http.client', BLOCK],
+    ['from os import path', BLOCK], ['import bpy, os', BLOCK], ['import math; import os', BLOCK],
+    ["open('x.txt','w')", BLOCK], ["exec('1')", BLOCK], ["eval('1')", BLOCK], ["compile('1','x','exec')", BLOCK], ["__import__('os')", BLOCK],
+    ['x = bpy.__class__.__mro__', BLOCK], ["getattr(bpy, 'ops')", BLOCK], ['globals()', BLOCK], ['vars(bpy)', BLOCK], ['print(__builtins__)', BLOCK],
+    ["bpy.ops.wm.save_as_mainfile(filepath='x.blend')", BLOCK], ["bpy.ops.wm.open_mainfile(filepath='x.blend')", BLOCK], ["bpy.ops.wm.url_open(url='x')", BLOCK],
+    ['bpy.ops.wm.quit_blender()', BLOCK], ["bpy.ops.wm.append(filename='x')", BLOCK],
+    ['bpy.ops.script.reload()', BLOCK], ['bpy.ops.text.run_script()', BLOCK], ["bpy.ops.preferences.addon_enable(module='x')", BLOCK],
+    ["bpy.ops.export_scene.gltf(filepath='x.glb')", BLOCK], ["bpy.ops.import_scene.gltf(filepath='x.glb')", BLOCK], ['bpy.ops.image.save_as()', BLOCK],
+    ['bpy.ops.render.render(write_still=True)', BLOCK],
+    ['bpy.utils.register_class(X)', BLOCK], ['bpy.app.handlers.frame_change_pre.append(f)', BLOCK], ["bpy.data.libraries.load('x.blend')", BLOCK],
+    ["img.save_render('x.png')", BLOCK], ["img.filepath_raw = 'x.png'", BLOCK], ['img.save()', BLOCK],
+    // Handing the dangerous parts of bpy to another name would get past the names above.
+    ['o = bpy.ops\no.wm.save_mainfile()', BLOCK], ['from bpy import ops', BLOCK], ['import bpy as b', BLOCK], ['from bpy import app', BLOCK],
+    ['x'.repeat(60_001), BLOCK]]);
+  assert.match(checkBlenderScript('import os').reason, /may not use os/);
+  if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+  console.log('safety (holograms) tests: passed');
 }

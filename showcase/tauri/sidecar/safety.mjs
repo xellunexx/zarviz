@@ -737,3 +737,79 @@ export function checkMcpCall({ name, annotations } = {}) {
   if (a.readOnlyHint === true) return verdict(SAFE);
   return { ...verdict(ASK, "The server doesn't say it only reads."), always: false };
 }
+
+// ---------------------------------------------------------------- holograms (holo/)
+/** The sites Jarvis takes 3D models and science data from (jarvis-live backend/holograms/assets.js HOSTS). */
+export const HOLO_HOSTS = new Set(['cdn.humanatlas.io', 'apps.humanatlas.io', 'raw.githubusercontent.com', 'api.github.com', 'en.wikipedia.org', 'upload.wikimedia.org', 'thumb.wikimedia.org', 'files.rcsb.org', 'search.rcsb.org', 'data.rcsb.org',
+  'nominatim.openstreetmap.org', 'api.opentopodata.org', 'images-api.nasa.gov', 'images-assets.nasa.gov', 'www.wikidata.org', 'gibs.earthdata.nasa.gov', 'stac.dataspace.copernicus.eu', 'datahub.creodias.eu', 'zipper.creodias.eu',
+  'api.sketchfab.com', 'media.sketchfab.com', 'sketchfab-prod-media.s3.amazonaws.com', 'api.polyhaven.com', 'dl.polyhaven.org', 'cdn.polyhaven.com', 'api.poly.pizza', 'static.poly.pizza']);
+
+/** A 3D model or data file to download for a hologram: https, on one of HOLO_HOSTS, never this computer or network. */
+export function checkHoloAsset(url) {
+  let u;
+  try { u = new URL(String(url)); } catch { return verdict(BLOCK, "That isn't a valid link."); }
+  if (u.protocol !== 'https:') return verdict(BLOCK, `Models are only fetched over https (${u.protocol.replace(/:$/, '')} was given).`);
+  const v = checkUrl(url);
+  if (v.level === BLOCK) return v;
+  if (!HOLO_HOSTS.has(u.hostname)) return verdict(BLOCK, `${u.hostname} is not a model source Jarvis uses.`);
+  return verdict(SAFE);
+}
+
+/** Python with its strings emptied and its comments gone, so words inside them are not read as code. */
+function pythonCode(src) {
+  let out = '', i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '#') { while (i < src.length && src[i] !== '\n') i++; continue; }
+    if (c === '"' || c === "'") {
+      const triple = src.startsWith(c.repeat(3), i), end = triple ? c.repeat(3) : c;
+      i += end.length;
+      while (i < src.length && !src.startsWith(end, i)) { if (src[i] === '\\') i++; else if (!triple && src[i] === '\n') break; i++; }
+      i += end.length;
+      out += `${c}${c}`;
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+const BLENDER_MODULES = new Set(['bpy', 'bmesh', 'mathutils', 'math', 'random', 'colorsys', 'itertools', 'functools']);
+const BLENDER_CALLS = /\b(open|exec|eval|compile|globals|locals|vars|getattr|setattr|delattr|breakpoint|input|help|memoryview)\s*\(/;
+const BLENDER_OPS = [
+  [/\bbpy\s*\.\s*ops\s*\.\s*(wm|script|preferences|text|file|render|export_\w+|import_\w+)\b/, (m) => `bpy.ops.${m[1]}`],
+  [/\bbpy\s*\.\s*ops\s*\.\s*image\s*\.\s*(save\w*|pack|unpack)\b/, (m) => `bpy.ops.image.${m[1]}`],
+  [/\bbpy\s*\.\s*(utils|app)\b/, (m) => `bpy.${m[1]}`],
+  [/\.\s*libraries\s*\.\s*load\b/, () => 'bpy.data.libraries.load'],
+  [/\.\s*(save|save_render|save_as_mainfile|pack|unpack|as_module)\s*\(/, (m) => `.${m[1]}()`],
+  [/\.\s*filepath(?:_raw)?\s*=(?!=)/, () => 'setting a filepath'],
+];
+/** A Blender build script (holo/blender.mjs): only Blender's modelling API and plain maths. Never ASK: the Allow
+ *  switch is the permission. Not a sandbox, a bar: a determined script could get past it. */
+export function checkBlenderScript(text) {
+  const src = String(text ?? '');
+  if (!src.trim()) return verdict(BLOCK, 'The Blender script is empty.');
+  if (src.length > 60_000) return verdict(BLOCK, 'A Blender script may be at most 60,000 characters.');
+  const code = pythonCode(src);
+  const off = (what, why) => verdict(BLOCK, `Blender scripts may not use ${what} (${why}).`);
+  for (const m of code.matchAll(/(?:^|;)\s*import\s+([^\n;]+)/gm)) {
+    for (const name of m[1].split(',')) {
+      const [mod, alias] = name.trim().split(/\s+as\s+/);
+      const root = mod.split('.')[0].trim();
+      if (!BLENDER_MODULES.has(root)) return off(root, 'files, programs and the network are off limits to a drawing');
+      if (root === 'bpy' && (alias || /^bpy\.(ops|utils|app)\b/.test(mod))) return verdict(BLOCK, 'Blender scripts may not give bpy (or its parts) another name; call bpy.ops… directly.');
+    }
+  }
+  for (const m of code.matchAll(/(?:^|;)\s*from\s+([\w.]+)\s+import\s+([^\n;]+)/gm)) {
+    const root = m[1].split('.')[0];
+    if (!BLENDER_MODULES.has(root)) return off(root, 'files, programs and the network are off limits to a drawing');
+    if (root === 'bpy' && /\b(ops|utils|app)\b/.test(m[2])) return verdict(BLOCK, 'Blender scripts may not take bpy.ops, bpy.utils or bpy.app out under another name; call bpy.ops… directly.');
+  }
+  const call = code.match(BLENDER_CALLS);
+  if (call) return off(`${call[1]}()`, 'it can reach files or run other code');
+  const dunder = code.match(/__(?!name__)\w+__/);
+  if (dunder) return off(dunder[0], "it reaches Python's insides");
+  for (const [re, what] of BLENDER_OPS) { const m = code.match(re); if (m) return off(what(m), 'saving, opening, exporting, rendering, add-ons and preferences belong to Jarvis, not to a drawing'); }
+  // bpy.ops handed to another name would get past the names above.
+  if (/\bbpy\s*\.\s*(ops|utils|app)\b(?!\s*\.)/.test(code)) return verdict(BLOCK, 'Blender scripts may not give bpy.ops, bpy.utils or bpy.app another name; call bpy.ops… directly.');
+  return verdict(SAFE);
+}
