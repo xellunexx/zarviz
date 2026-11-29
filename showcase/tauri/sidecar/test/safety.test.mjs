@@ -698,3 +698,17 @@ console.log('safety loophole tests: passed');
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   console.log('safety (project folders) tests: passed');
 }
+
+// Coding tools' commands that sign in or out, delete data, start a billed review or open this computer to remote
+// access: never run, from Jarvis or inside a Claude Code run. Their other commands are ordinary commands.
+{
+  const c = (s) => classifyCommand(s, HOME);
+  for (const s of ['claude purge', 'claude auth logout', 'claude setup-token', 'claude ultrareview', 'claude install latest', 'claude gateway',
+    'claude import cursor', 'claude respawn --all', 'claude.exe auth login', 'antigravity-ide tunnel', 'antigravity-ide serve-web', 'antigravity tunnel',
+    'C:\\Users\\ken\\.local\\bin\\claude.exe purge .']) {
+    assert.equal(c(s).level, BLOCK, s);
+    assert.match(c(s).reason, /never run it/, s);
+  }
+  for (const s of ['claude --version', 'claude mcp list', 'claude -p "hi"', 'antigravity-ide --list-extensions', 'claude doctor']) assert.notEqual(c(s).level, BLOCK, s);
+  console.log('safety (coding tools) tests: passed');
+}

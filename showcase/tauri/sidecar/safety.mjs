@@ -266,6 +266,13 @@ function sideEffect(name, args) {
   return null;
 }
 
+// Coding tools' commands that are never run, from Jarvis or inside a Claude Code run (ccguard.mjs): signing in or
+// out, deleting data, a billed cloud review, reinstalling, importing others' settings, and opening this computer up.
+const CODING_NEVER = {
+  claude: /^(purge|auth|setup-token|ultrareview|install|gateway|import|respawn)$/i,
+  'antigravity-ide': /^(tunnel|serve-web)$/i,
+  antigravity: /^(tunnel|serve-web)$/i,
+};
 const BLOCKED_PROGRAMS = {
   sudo: 'needs admin rights', doas: 'needs admin rights', su: 'switches user', mkfs: 'erases disks', newfs_apfs: 'erases disks',
   newfs_hfs: 'erases disks', fdisk: 'edits disk partitions', gpt: 'edits disk partitions', csrutil: 'changes Mac security',
@@ -349,6 +356,8 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const joined = args.join(' ');
   if (!name) return verdict(SAFE);
   if (BLOCKED_PROGRAMS[name]) return verdict(BLOCK, `\`${name}\` ${BLOCKED_PROGRAMS[name]}.`);
+  const sub = CODING_NEVER[name] && args.find((a) => !a.startsWith('-'));
+  if (sub && CODING_NEVER[name].test(sub)) return verdict(BLOCK, `\`${name} ${sub}\` signs in or out, deletes data, starts a billed review or opens this computer to remote access, so I never run it.`);
   // A command that may change things never names a path in a read-only folder (rm, mv, touch, sed -i, find -delete…).
   // Only the looking ones pass (cat, ls, grep), and cp, ditto, rsync and ln may still read from there: their last
   // path is the one they write.
