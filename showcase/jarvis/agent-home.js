@@ -21,7 +21,12 @@
   if (typeof document === 'undefined') return;
 
   const css = `
-.ah-col { position: fixed; left: 0; top: 0; z-index: 5; width: 300px; display: flex; flex-direction: column; gap: 8px; pointer-events: none; will-change: transform; }
+.ah-col { position: fixed; left: 0; top: 0; z-index: 5; width: 300px; display: flex; flex-direction: column; gap: 8px; pointer-events: none; will-change: transform;
+  opacity: var(--jarvis-opacity, 1); }
+/* Its header and each box's title bar move the whole corner (surface.js dragger); a double click sends it back. */
+.ah-head, .ahs-head { cursor: grab; touch-action: none; user-select: none; }
+.ah-head:active, .ahs-head:active { cursor: grabbing; }
+.ahs-foot { display: flex; gap: 8px; }
 .ah, .ahs { --ink: #e8fffa; --ink-2: #b4d8d1; --ink-3: #8ab8b0; --accent: #78ffe2; --line-hi: #2f7c74; --line-hot: #4fbfa9; --note: #e9a196;
   --s: 2px; --ease: cubic-bezier(.2, .8, .2, 1);
   --notch: polygon(
@@ -118,6 +123,11 @@
 .ahs-tile.pop { animation: ahs-pop .22s var(--ease) both; }
 @keyframes ahs-pop { from { opacity: 0; transform: scale(.82); } to { opacity: 1; transform: none; } }
 .ahs-foot { padding: 0 10px 12px; }
+/* How the last press on its open button or a file tile went: "Opening…", then "Opened" or why it couldn't. */
+.ahs-note { margin: -4px 0 0; padding: 0 14px 10px; font-size: 11px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.ahs-note[hidden] { display: none; }
+.ahs-note.bad { color: var(--note); }
 .ah-fly { position: fixed; left: 0; top: 0; z-index: 6; transform-origin: 50% 50%; width: 40px; height: 40px; pointer-events: none; will-change: transform, opacity; transition: opacity .2s var(--ease); }
 .ah-fly.out { opacity: 0; }
 .ah-live { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -331,6 +341,16 @@
     if (a.result?.needs_you) { const n = mk('p', 'ahs-need', `Needs you: ${a.result.needs_you}`); n.title = n.textContent; inner.append(n); }
     const files = a.result?.files ?? [], shown = files.length > 6 ? files.slice(0, 5) : files;
     const tiles = [];
+    // Every press on a tile or the open button is answered on the box itself: "Opening…" at once (the press landed),
+    // then how it went when the sidecar says (the 'opened' event, showOpened). A press used to end in silence when the
+    // open failed, which could not be told from a button that was dead.
+    const note = mk('p', 'ahs-note'); note.setAttribute('role', 'status'); note.hidden = true;
+    const pressed = (msg) => {
+      clearTimeout(shelf.noteT);
+      note.hidden = false; note.classList.remove('bad'); note.textContent = 'Opening…'; note.title = '';
+      shelf.noteT = setTimeout(() => { note.classList.add('bad'); note.textContent = 'No answer yet. I may be restarting: try again in a moment.'; }, 6000);
+      send(msg);
+    };
     if (files.length) {
       const grid = mk('div', 'ahs-grid');
       for (const f of shown) {
@@ -339,7 +359,7 @@
         b.innerHTML = R.minis?.icon(R.minis.fileKind(f.name, f.dir)) ?? '';
         const n = mk('span', 'ahs-name', f.name); n.dataset.name = f.name;
         b.append(n);
-        b.addEventListener('click', () => send({ type: 'agent_open', id: a.id, path: f.rel }));
+        b.addEventListener('click', () => pressed({ type: 'agent_open', id: a.id, path: f.rel }));
         grid.append(b); tiles.push(b);
       }
       if (files.length > shown.length) {
@@ -347,26 +367,36 @@
         const more = files.length - shown.length;
         b.setAttribute('aria-label', `Open the folder with ${more} more`);
         b.append(mk('span', 'ahs-more', `+${more}`), mk('span', 'ahs-name', 'more'));
-        b.addEventListener('click', () => send({ type: 'agent_folder', id: a.id, files: true }));
+        b.addEventListener('click', () => pressed({ type: 'agent_folder', id: a.id, files: true }));
         grid.append(b); tiles.push(b);
       }
       inner.append(grid);
     }
     const label = R.agentOpenLabel(a.result);
+    const foot = mk('div', 'ahs-foot');
     if (label) {
-      const foot = mk('div', 'ahs-foot'), open = mk('button', 'ahs-chip', label);
+      const open = mk('button', 'ahs-chip', label);
       open.type = 'button';
       if (a.result?.place?.name) open.title = a.result.place.name;
-      open.addEventListener('click', () => send({ type: 'agent_folder', id: a.id }));
+      open.addEventListener('click', () => pressed({ type: 'agent_folder', id: a.id }));
       foot.append(open);
-      if (!files.length) foot.style.paddingTop = '10px';
-      inner.append(foot);
-    } else inner.lastElementChild.style.paddingBottom = '12px';
+    }
+    // Copy: what this job reported, as text (its title, the outcome, what it needs, the files it made).
+    const text = [a.title, a.result?.outcome, a.result?.needs_you ? `Needs you: ${a.result.needs_you}` : '', files.length ? `Files: ${files.map((f) => f.name).join(', ')}` : ''].filter(Boolean).join('\n');
+    const copy = mk('button', 'ahs-chip', 'Copy');
+    copy.type = 'button'; copy.title = 'Copy what this job reported';
+    copy.addEventListener('click', () => R.copyText?.(text, copy));
+    foot.append(copy);
+    if (!files.length) foot.style.paddingTop = '10px';
+    inner.append(foot);
+    inner.append(note);
     el.append(inner);
-    const shelf = { id: a.id, el, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6 };
+    const shelf = { id: a.id, el, mini, ctx: mini.getContext('2d'), at: now(), seed: Math.random() * 6, note, noteT: 0, text };
+    dragBy(headEl);
     shelf.d = sizeCanvas(mini, 24);
     x.addEventListener('click', () => { send({ type: 'agent_dismiss', id: a.id }); closeShelf(shelf, true); });
     shelves.unshift(shelf);
+    R.trace?.('box_add', { id: a.id, boxes: shelves.length });
     glide(() => shelvesEl.prepend(el));
     while (shelves.length > 3) closeShelf(shelves[shelves.length - 1], false);
     setTimeout(place, 260);
@@ -377,10 +407,22 @@
     });
     wake();
   }
+  // The sidecar's answer to a press on a box's open button or file tile (agents.mjs answerOpen).
+  function showOpened(s, e) {
+    clearTimeout(s.noteT);
+    s.note.hidden = false;
+    s.note.classList.toggle('bad', !e.ok);
+    s.note.textContent = e.ok ? 'Opened' : `Couldn't open it: ${e.reason || 'no reason was given'}`;
+    s.note.title = s.note.textContent;
+    if (e.ok) s.noteT = setTimeout(() => { s.note.hidden = true; }, 1800);
+    else say(s.note.textContent);
+  }
   function closeShelf(s, sound) {
     const i = shelves.indexOf(s);
     if (i < 0) return;
+    clearTimeout(s.noteT);
     shelves.splice(i, 1);
+    R.trace?.('box_close', { id: s.id, by: sound ? 'x' : 'auto' });
     if (sound) S('poof');
     s.el.classList.remove('on');
     setTimeout(() => glide(() => s.el.remove()), reduce() ? 130 : 270);
@@ -463,6 +505,7 @@
       const a = e.agent;
       if (e.type === 'hatch_off') return endHatch();
       if (!a?.id) return;
+      if (e.type === 'opened') { for (const s of shelves) if (s.id === a.id) showOpened(s, e); return; }
       let row = rows.get(a.id);
       const fresh = !row;
       if (e.type === 'launch' || e.type === 'update' || e.type === 'ask') {
@@ -508,6 +551,21 @@
   };
   R.agentHome = api;
 
+  // ---------- moving it, and the one policy every box follows (surface.js) ----------
+  // userPos: where the operator dragged it to (null: its usual corner). placedAt: where it is now.
+  let userPos = null, placedAt = [0, 0];
+  function dragBy(handle) {
+    R.surface?.dragger(handle, { size: () => [col.offsetWidth || 300, Math.min(col.offsetHeight, 60)], start: () => placedAt, move: (p) => { userPos = p; place(); } });
+    handle.addEventListener('dblclick', (e) => { if (e.target.closest?.('button')) return; userPos = null; place(); });
+  }
+  dragBy(head);
+  R.surface?.add({
+    id: 'agents', title: 'Agents corner', el: col, move: true, opacity: 'css',
+    // Closing it closes the finished boxes; a working agent's row goes when it ends or is stopped (its own Cancel).
+    close: () => { for (const s of [...shelves]) { send({ type: 'agent_dismiss', id: s.id }); closeShelf(s, false); } },
+    copy: () => shelves.map((s) => s.text).filter(Boolean).join('\n\n'),
+  });
+
   // ---------- clicks on a click-through overlay ----------
   let rects = null, rectsAt = 0;
   const visibleRects = () => {
@@ -521,12 +579,22 @@
   // Linux: part of the window's click shape (host.js).
   R.homeRects = () => visibleRects();
   // Top right of the screen this overlay is on, inside its safe area; again when it moves to another screen.
+  let placedY = null;
   const place = () => {
-    const [x, y] = R.agentHomePlace([col.offsetWidth || 300, col.offsetHeight], R.safe, [innerWidth, innerHeight]);
+    const size = [col.offsetWidth || 300, col.offsetHeight];
+    // Dragged somewhere: it stays there (kept on the screen), and no longer follows the room the capsule takes.
+    const [x, y] = userPos
+      ? [Math.min(Math.max(8, userPos[0]), Math.max(8, innerWidth - size[0] - 8)), Math.min(Math.max(8, userPos[1]), Math.max(8, innerHeight - 60))]
+      : R.agentHomePlace(size, R.safe, [innerWidth, innerHeight]);
+    placedAt = [x, y];
+    // Where the boxes sit follows the room the capsule keeps at the top (notch.js reserve), so they shift when its
+    // output box opens, grows or closes. Each shift is on the record: a press that lands on nothing is often this.
+    if (placedY != null && Math.abs(y - placedY) > 4) R.trace?.('boxes_moved', { from: placedY, to: y, top: R.safe?.top ?? 0 });
+    placedY = y;
     col.style.transform = `translate(${x}px, ${y}px)`;
     // A short screen: the oldest shelves go rather than running off its bottom.
     const room = innerHeight - (R.safe?.bottom ?? 0) - INSET - y;
-    while (shelves.length > 1 && col.offsetHeight > room) { const s = shelves.pop(); s.el.remove(); }
+    while (shelves.length > 1 && col.offsetHeight > room) { const s = shelves.pop(); s.el.remove(); R.trace?.('box_dropped', { id: s.id, room }); }
   };
   addEventListener('resize', place);
   setInterval(place, 1000);

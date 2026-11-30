@@ -249,7 +249,7 @@
       // Resting on it for a moment (not just passing over it after a fast flick).
       fol.rest = something && dz === 0 && sp < 200 ? fol.rest + env0.dt : 0;
       const onIt = fol.rest > 0.2;
-      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]) || R.homeHit?.(p[0], p[1]) || R.notchHit?.(p[0], p[1], false) || R.askBarHit?.(p[0], p[1]);
+      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]) || R.homeHit?.(p[0], p[1]) || R.notchHit?.(p[0], p[1], false) || R.askBarHit?.(p[0], p[1]) || R.pinsHit?.(p[0], p[1]);
     };
     const env0 = { mouse: {}, dt: 0 };
     // From the tip to the body point: the cursor form's arrow tip sits up and left of it. The same offset in every form,
@@ -442,7 +442,7 @@
         const old = b.closed; b.closed = deferred(); b.revealed = deferred(); old.resolve();
         b.pop.v += 4;
       } else {
-        if (b) close(b);
+        if (b) { keepOutput(b); close(b); }
         b = make(kind);
         const tip = tipPoint();
         b.x.x = tip.x - k.P * 4; b.y.x = tip.y - k.P * 6; b.tail.x.x = tip.x; b.tail.y.x = tip.y;
@@ -458,6 +458,13 @@
       return h;
     };
 
+    // A reply about to be replaced or hidden by anything other than its own ×: it goes to the pinned outputs
+    // (pins.js) instead of vanishing. A listening bubble carries the reply it took the place of (savedReply), so that
+    // one is kept too when a new reply arrives; kept: the reply listen() means to put back itself.
+    const keepOutput = (bb) => {
+      const text = bb.savedReply ? bb.savedReply.raw : bb.kind === 'speech' && !bb.input && !bb.kept ? bb.raw || bb.text : '';
+      if (text && String(text).trim()) R.pins?.add(text, { from: 'bubble' });
+    };
     const close = (bb) => {
       if (bb.closing) return;
       bb.closing = 0.0001;
@@ -687,8 +694,9 @@
         ctx.fillStyle = G.DIM;
         ctx.fillText('⋮⋮', f.x + padX(bb), cy + chH / 2 + 0.5);
         const buttons = [];
-        const isCopied = now - (bb.copiedAt || 0) < 1.3;
-        buttons.push({ id: 'copy', label: isCopied ? 'Copied' : 'Copy', accent: isCopied });
+        // "Copied" only once the sidecar says it reached the clipboard; "Copy failed" when it says it didn't.
+        const isCopied = now - (bb.copiedAt || 0) < 1.3, copyFailed = !isCopied && now - (bb.copyFailedAt || 0) < 2.4;
+        buttons.push({ id: 'copy', label: isCopied ? 'Copied' : copyFailed ? 'Copy failed' : 'Copy', accent: isCopied, warn: copyFailed });
         if (!bb.ended || bb.shown < bb.text.length || presence.working || tool) {
           buttons.push({ id: 'stop', label: 'Stop', warn: true });
         }
@@ -928,7 +936,7 @@
       },
       hide: ({ instant = false, variant } = {}) => {
         if (pen.held) penRelease();
-        if (b) close(b);
+        if (b) { keepOutput(b); close(b); }
         if (tool) tool.finish(true);
         presence.summoned = false;
         return k.vanish(instant ? null : variant ?? nextVariant(), instant);
@@ -1040,8 +1048,10 @@
           expanded: b.expanded,
           minimized: b.minimized,
         } : null;
+        if (savedReply) b.kept = true; // put back below if nothing new is said, so not pinned now
         const h = open('speech', '', { stream: true });
         const bb = b;
+        bb.savedReply = savedReply; // a new reply taking this bubble's place keeps it (keepOutput)
         bb.input = { placeholder: opts.placeholder ?? 'Listening…', focused: true, caretAt: now, listen: true, level: 0, target: 0, levels: [], processing: false };
         bb.wait = 0;
         k.S('listen');
@@ -1057,6 +1067,7 @@
           processing() { bb.input.processing = true; return this; },
           close() {
             if (b === bb) {
+              bb.savedReply = null; // it goes back on screen here, so there is nothing to pin
               close(bb);
               if (savedReply) {
                 open('speech', savedReply.raw, { stream: false });
@@ -1161,8 +1172,12 @@
           const hit = b.ctrls.find((c) => x >= c.x - 2 && x <= c.x + c.w + 2 && y >= c.y - 2 && y <= c.y + c.h + 2);
           if (hit) {
             if (hit.id === 'copy') {
-              b.copiedAt = now;
-              R.copyArtifact?.(b.raw || b.text || '');
+              // The label changes when the sidecar answers (core.js copyText), not on the press.
+              const bb = b;
+              R.copyArtifact?.(bb.raw || bb.text || '', null, (ok) => {
+                if (ok) { bb.copiedAt = now; bb.copyFailedAt = 0; } else { bb.copyFailedAt = now; bb.copiedAt = 0; }
+                R.wake?.();
+              });
               k.S('tick');
               return;
             }
@@ -1432,6 +1447,12 @@
         ctx.restore();
       },
     };
+    // The one policy every box follows (surface.js). The bubble is drawn on the canvas, so it says where it is.
+    if (R.surface && !R.surface.get('bubble')) R.surface.add({
+      id: 'bubble', title: 'Reply bubble', move: true, opacity: 'canvas',
+      rect: () => (b?.frame ? [b.frame.x, b.frame.y, b.frame.w, b.frame.h] : null),
+      close: () => { if (b) close(b); }, copy: () => (b && !b.input ? b.raw || b.text || '' : ''), cancel: () => R.send?.({ type: 'cancel_turn' }),
+    });
     return self;
   };
 })();

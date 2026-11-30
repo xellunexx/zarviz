@@ -64,6 +64,9 @@
 .nc-bbtn[data-copied="true"] { background: var(--accent); color: #032722; border-color: var(--accent); }
 .nc-bbtn.danger, .nc-rbtn.danger { color: #ffb4a8; border-color: rgba(255, 138, 120, .38); background: rgba(255, 106, 47, .12); }
 .nc-bbtn.danger:hover, .nc-rbtn.danger:hover { background: rgba(255, 106, 47, .26); color: #fff; border-color: #ff8a78; }
+/* hidden means gone: the buttons and the agents strip set their own display, which otherwise beats the hidden
+   attribute, so Cancel showed with nothing running and an empty agents bar sat in every output box. */
+.nc [hidden] { display: none !important; }
 .nc-rbtns { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; pointer-events: auto; }
 .nc-rbtn { height: 20px; padding: 0 6px; font-size: 10px; }
 .nc-thoughts { margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: rgba(14, 42, 46, .65); border: 1px solid rgba(120, 255, 226, .2); font-size: 11px; line-height: 1.45; color: var(--ink-2); max-height: 110px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -142,7 +145,7 @@
 /* Each state has its colour: listening cyan, thinking indigo, responding blue, waiting for an OK a calm teal,
    trouble amber. The colours ease from one to the next (registered properties, see @property below). */
 .nc[data-mode="listen"] { --glow-a: #7ff3ff; --glow-b: #1fa8ff; }
-.nc[data-mode="think"], .nc[data-mode="tool"] { --glow-a: #a9b6ff; --glow-b: #5a4dff; }
+.nc[data-mode="think"], .nc[data-mode="tool"], .nc[data-mode="agents"] { --glow-a: #a9b6ff; --glow-b: #5a4dff; }
 .nc[data-mode="ask"] { --glow-a: #8ff5e0; --glow-b: #1fb5a0; }
 .nc[data-mode="error"] { --glow-a: #ffcf86; --glow-b: #ff6a2f; }
 @property --glow-a { syntax: '<color>'; inherits: true; initial-value: #6fd6ff; }
@@ -452,6 +455,7 @@
     if (st.retractT) { clearTimeout(st.retractT); st.retractT = 0; requestAnimationFrame(() => { if (st.open) apply(want()); }); }
     if (st.open && !el.classList.contains('closing')) return;
     st.open = true;
+    R.trace?.('capsule_open', { mode: st.mode ?? '', agents: st.agents.length });
     el.classList.remove('closing');
     if (!el.classList.contains('on')) {
       // From the notch's own size, with no transition, then let it spring out.
@@ -476,6 +480,7 @@
       return;
     }
     st.open = false; st.prompt = null; st.lingerAt = 0;
+    R.trace?.('capsule_close', {});
     pour('in');
     hot(false); el.classList.remove('hov');
     el.classList.add('closing');
@@ -508,8 +513,12 @@
   // Grows (or shrinks) to fit what's in it, once the text has laid out.
   // One re-fit per frame at most, however fast the words stream in.
   let fitQ = 0;
+  // Whether an answer is running or being spoken right now: what decides if Cancel shows.
+  const isBusy = () => !!(R.notch._busy?.() || st.mode === 'think' || st.mode === 'tool' || st.mode === 'reply' || st.mode === 'talk' || R.voiceOut?.playing?.());
+  let shownBusy = null;
   const syncControls = () => {
-    const busyNow = !!(R.notch._busy?.() || st.mode === 'think' || st.mode === 'tool' || st.mode === 'reply' || st.mode === 'talk' || R.voiceOut?.playing?.());
+    const busyNow = isBusy();
+    shownBusy = busyNow;
     if (btnStop) btnStop.hidden = !busyNow;
     if (rbtnStop) rbtnStop.hidden = !busyNow;
     const activeText = st.text || st.pinnedText;
@@ -538,38 +547,42 @@
         thoughtsEl.scrollTop = thoughtsEl.scrollHeight;
       }
     }
-    if (agentsEl) {
-      const liveAgents = st.agents.filter((a) => a.state === 'working' || a.state === 'waiting');
-      agentsEl.hidden = !liveAgents.length;
-      if (liveAgents.length) {
-        agentsEl.replaceChildren(...liveAgents.map((a) => {
-          const row = document.createElement('div');
-          row.className = 'nc-agent-row';
-          const dot = document.createElement('span');
-          dot.className = 'nc-agent-dot';
-          const info = document.createElement('span');
-          info.className = 'nc-agent-info';
-          info.textContent = `${a.title || 'Agent'} `;
-          const step = document.createElement('span');
-          step.className = 'nc-agent-step';
-          step.textContent = `· ${a.state === 'waiting' ? 'Waiting for OK' : (a.step || 'Working')}`;
-          info.appendChild(step);
-          const stopB = document.createElement('button');
-          stopB.type = 'button';
-          stopB.className = 'nc-bbtn danger';
-          stopB.textContent = 'Cancel';
-          stopB.title = `Cancel ${a.title || 'agent'}`;
-          stopB.addEventListener('click', (e) => {
-            e.stopPropagation();
-            stopB.disabled = true;
-            stopB.textContent = 'Stopping…';
-            R.send?.({ type: 'agent_stop', id: a.id });
-          });
-          row.append(dot, info, stopB);
-          return row;
-        }));
+  };
+  // The agents strip: one row per background agent still working or waiting, with what it is doing now and its own
+  // Cancel. Rows are kept by id and updated in place. They used to be rebuilt on every re-fit (several times a
+  // second while a reply streams), which swapped the Cancel button out from under the cursor mid-press.
+  const agentRows = new Map(); // id → { row, name, step, stop }
+  const renderAgents = () => {
+    const live = st.agents;
+    let changed = false;
+    for (const id of [...agentRows.keys()]) if (!live.some((a) => a.id === id)) { agentRows.delete(id); changed = true; }
+    for (const a of live) {
+      let r = agentRows.get(a.id);
+      if (!r) {
+        const row = document.createElement('div'); row.className = 'nc-agent-row';
+        const dot = document.createElement('span'); dot.className = 'nc-agent-dot';
+        const info = document.createElement('span'); info.className = 'nc-agent-info';
+        const name = document.createElement('span');
+        const step = document.createElement('span'); step.className = 'nc-agent-step';
+        info.append(name, step);
+        const stop = document.createElement('button'); stop.type = 'button'; stop.className = 'nc-bbtn danger'; stop.textContent = 'Cancel';
+        const id = a.id;
+        stop.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stop.disabled = true; stop.textContent = 'Stopping…';
+          R.send?.({ type: 'agent_stop', id });
+        });
+        row.append(dot, info, stop);
+        r = { row, name, step, stop };
+        agentRows.set(a.id, r); changed = true;
       }
+      r.name.textContent = `${a.title || 'Agent'} `;
+      r.step.textContent = `· ${a.state === 'waiting' ? 'Waiting for your OK' : (a.step || 'Working')}`;
+      r.row.title = `${a.title || 'Agent'}: ${a.state === 'waiting' ? (a.ask?.question || 'waiting for your OK') : (a.step || 'working')}`;
+      r.stop.title = `Cancel ${a.title || 'agent'}`;
     }
+    if (changed) agentsEl.replaceChildren(...[...agentRows.values()].map((r) => r.row));
+    agentsEl.hidden = !live.length;
   };
   const refit = () => { if (st.open && !fitQ) fitQ = requestAnimationFrame(() => { fitQ = 0; if (st.open) {
     syncControls();
@@ -613,7 +626,7 @@
     };
     const playing = R.voiceOut?.playing?.();
     jst.dt = dt; jst.t += dt;
-    jst.mode = st.mode === 'error' ? null : playing ? 'talk' : st.mode === 'tool' ? 'think' : st.mode;
+    jst.mode = st.mode === 'error' ? null : playing ? 'talk' : st.mode === 'tool' || st.mode === 'agents' ? 'think' : st.mode;
     jst.voice = playing ? R.voiceOut.level() : null;
     jst.heard = st.mic;
     jst.happy = st.mode === 'done' ? 0.6 : 0;
@@ -701,6 +714,9 @@
   const frame = (now) => {
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     if (!el.classList.contains('on')) { raf = 0; return; }
+    // The controls follow what is true now, whatever order a turn's last events arrived in: Cancel used to stay up
+    // after an answer ended, because the buttons were last drawn a moment before the turn was marked done.
+    if (isBusy() !== shownBusy) syncControls();
     drawGlobe(dt);
     if (drop()) dropStep();
     else if (st.liq || goo.style.display === 'block') { st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); }
@@ -900,7 +916,7 @@
   };
   jtBox.querySelector('.jt-copy').addEventListener('click', (e) => {
     e.stopPropagation();
-    R.copyArtifact?.(jtBody.textContent || '', e.currentTarget);
+    R.copyText?.(jtBody.textContent || '', e.currentTarget); // a log, copied as it is
   });
   jtMinBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -964,9 +980,10 @@
     return [l, t, Math.max(a.right, b.right) - l, Math.max(a.bottom, b.bottom) - t];
   };
 
-  const toggleFold = () => {
+  const toggleFold = (by = 'button') => {
     if (!hasBody() && !(st.text || st.pinnedText)) return;
     st.folded = !st.folded;
+    R.trace?.('capsule_fold', { folded: st.folded, by });
     if (st.folded) st.preFoldW = st.minW; else st.minW = st.preFoldW ?? 0;
     apply(want());
     const activeText = st.text || st.pinnedText || '';
@@ -985,12 +1002,9 @@
     }
   };
 
-  const cancelActiveWork = () => {
-    R.send?.({ type: 'cancel_turn' });
-    for (const a of st.agents) {
-      if (a?.id) R.send?.({ type: 'agent_stop', id: a.id });
-    }
-  };
+  // Cancel on the capsule stops the answer that is running (the sidecar's one Stop path), and only that. Background
+  // agents are separate jobs: each has its own Cancel on its row, so one press never takes them all down.
+  const cancelActiveWork = () => { R.send?.({ type: 'cancel_turn' }); };
 
   const toggleThoughts = () => {
     st.showThoughts = !st.showThoughts;
@@ -1008,7 +1022,7 @@
   });
   btnCopyThoughts.addEventListener('click', (e) => {
     e.stopPropagation();
-    R.copyArtifact?.(thoughtsBodyEl.textContent || '', btnCopyThoughts);
+    R.copyText?.(thoughtsBodyEl.textContent || '', btnCopyThoughts); // a log, copied as it is
   });
   btnStop.addEventListener('click', (e) => { e.stopPropagation(); cancelActiveWork(); });
   rbtnStop.addEventListener('click', (e) => { e.stopPropagation(); cancelActiveWork(); });
@@ -1060,7 +1074,7 @@
     pillDrag = null;
     st.dragging = false;
     if (!wasMoved && !st.prompt && (st.text || st.pinnedText)) {
-      toggleFold();
+      toggleFold('pill');
     }
   };
   rowEl.addEventListener('pointerup', endPillDrag);
@@ -1114,8 +1128,8 @@
   // A new turn starts clean for incoming tokens, EXCEPT copyable output from the previous turn stays pinned in st.pinnedText
   // until new reply text replaces it or the operator clicks Close (×) — Requirement 11.
   const fresh = ({ keepPinned = true } = {}) => {
-    if (keepPinned && st.text && !st.prompt) st.pinnedText = st.text;
-    else if (!keepPinned) st.pinnedText = '';
+    if (keepPinned && st.text && !st.prompt) setPinned(st.text);
+    else if (!keepPinned) setPinned('');
     st.text = ''; st.heard = ''; st.prompt = null; st.lingerAt = 0; st.speech = null; st.minW = 0; st.statusW = null; st.follow = true;
     st.thoughts = ''; st.toolsLog = [];
     if (!st.pinnedText) st.folded = false;
@@ -1124,6 +1138,13 @@
     syncThoughtViews();
     if (st.open) refit();
   };
+  // The output kept in the box from an earlier turn only ever changes through here: what it was showing is handed to
+  // the pinned outputs (pins.js) instead of vanishing. The one other place it is cleared is the operator's own close
+  // (dismissOutput), which is a dismissal and keeps nothing.
+  const setPinned = (next) => {
+    if (st.pinnedText && st.pinnedText !== next) R.pins?.add(st.pinnedText, { from: 'capsule' });
+    st.pinnedText = next;
+  };
   const closing = () => !st.open || el.classList.contains('closing') || !!st.retractT;
   const linger = () => {
     const activeText = st.text || st.pinnedText || '';
@@ -1131,42 +1152,6 @@
     st.linger = clamp(words * 320, 3000, 14000);
     st.lingerAt = performance.now();
   };
-  const renderAgentsStrip = () => {
-    agentsEl.textContent = '';
-    const active = st.agents.filter((a) => a && (a.state === 'working' || a.state === 'waiting'));
-    if (!active.length) {
-      agentsEl.hidden = true;
-      syncControls();
-      if (st.open) refit();
-      return;
-    }
-    agentsEl.hidden = false;
-    for (const a of active) {
-      const row = document.createElement('div');
-      row.className = 'nc-ag-row';
-      const dot = document.createElement('span');
-      dot.className = 'nc-ag-dot';
-      const txt = document.createElement('span');
-      txt.className = 'nc-ag-txt';
-      const status = a.activity || (a.state === 'waiting' ? 'Needs input' : 'Working…');
-      txt.textContent = `${a.title || 'Agent'} · ${status}`;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'nc-bbtn warn';
-      btn.textContent = 'Cancel';
-      btn.title = `Cancel ${a.title || 'agent'}`;
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        R.send?.({ type: 'agent_stop', id: a.id });
-      });
-      row.append(dot, txt, btn);
-      agentsEl.appendChild(row);
-    }
-    syncControls();
-    if (st.open) apply(want());
-    else show();
-  };
-
   let notchEnabled = false;
   R.notch = {
     get enabled() { return notchEnabled; },
@@ -1188,6 +1173,9 @@
     },
     get active() { return st.open; },
     listen() {
+      // A job is running: talking is a side lane, so the pill says Listening and nothing in the box is touched (its
+      // text keeps streaming where it is; clearing it here split a reply in two).
+      if (R.notch._busy?.()) { st.heard = ''; setMode('listen', 'Listening'); show(); return; }
       fresh({ keepPinned: true }); setMode('listen', 'Listening'); render(); show();
     },
     level(v) { st.mic = clamp(+v || 0, 0, 1); },
@@ -1228,7 +1216,7 @@
       if (closing()) fresh({ keepPinned: false });
       st.lingerAt = 0;
       if (!st.text) {
-        st.pinnedText = '';
+        setPinned(''); // a new reply takes the box: the one before it goes to the pinned outputs
         chunk = String(chunk).replace(/^\s+/, '');
       }
       st.text += chunk; st.heard = ''; st.tokAt = performance.now();
@@ -1248,18 +1236,18 @@
     fail(message) {
       if (st.mode === 'listen' && st.open) return;
       if (closing()) fresh({ keepPinned: false });
-      st.pinnedText = '';
+      setPinned('');
       st.text = String(message ?? 'Something went wrong.'); st.speech = null;
       setMode('error', 'Couldn’t finish'); render(); show(); linger(); announce(st.text);
     },
     // A line on its own (a reminder, a greeting): if copyable output is already pinned/visible, keep it and show status.
     say(text) {
       if (R.notch._busy?.() && (st.text || st.pinnedText)) return;
-      if (st.text) st.pinnedText = st.text;
+      if (st.text) setPinned(st.text);
       st.text = ''; this.text(text); this.done();
     },
     // The reply moved to the research card: the capsule stops showing it.
-    reset() { st.text = ''; st.pinnedText = ''; st.heard = ''; render(); },
+    reset() { st.text = ''; setPinned(''); st.heard = ''; render(); },
     setThoughts(on) {
       st.showThoughts = !!on;
       syncThoughtViews();
@@ -1285,9 +1273,23 @@
       syncThoughtViews();
     },
     get thoughtsShown() { return st.showThoughts; },
+    // Background agents still working or waiting for a yes (host.js keeps the list): shown in the capsule with what
+    // each is doing and its own Cancel. In capsule mode they bring the capsule out by themselves and hold it open;
+    // when the last one ends, a capsule with nothing else in it folds away.
     setAgents(list) {
-      st.agents = Array.isArray(list) ? list : [];
-      renderAgentsStrip();
+      const had = st.agents.length;
+      st.agents = Array.isArray(list) ? list.filter((a) => a && a.id && (a.state === 'working' || a.state === 'waiting')) : [];
+      renderAgents();
+      syncControls();
+      const n = st.agents.length, idle = !R.notch._busy?.() && !st.prompt && (st.mode == null || st.mode === 'done' || st.mode === 'agents');
+      if (n) {
+        if (idle) setMode('agents', n === 1 ? '1 agent working' : `${n} agents working`);
+        if (st.open) refit(); else if (notchEnabled) show();
+      } else if (had && st.open) {
+        if (st.mode === 'agents') setMode('done', '');
+        if (!st.text && !st.pinnedText && !st.prompt && !R.notch._busy?.()) linger();
+        refit();
+      }
     },
     resetPosition() {
       st.pos = null; st.bodyOff = null;
@@ -1334,4 +1336,13 @@
     // The host says whether a turn is still going, so an answered prompt goes back to thinking instead of closing.
     _busy: null,
   };
+  // The one policy every box follows (surface.js).
+  R.surface?.add({
+    id: 'capsule', title: 'Capsule and its output box', el, move: true, opacity: 'css',
+    close: dismissOutput, copy: () => st.text || st.pinnedText || '', cancel: cancelActiveWork,
+  });
+  R.surface?.add({
+    id: 'thoughts', title: 'Thought process', el: jtBox, move: true, opacity: 'css',
+    close: () => { if (st.showThoughts) toggleThoughts(); }, copy: () => jtBody.textContent || '',
+  });
 })();

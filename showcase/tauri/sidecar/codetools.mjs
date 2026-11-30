@@ -1,6 +1,7 @@
 // The coding tools on this computer that Jarvis can hand work to: the user's own Claude Code (as the claude_code agent
 // type, agents.mjs) and Antigravity (an agent chat opened in its window), plus a fixed list of their management
 // commands. Nothing here runs through a shell: programs get an argument list.
+import { actionsOffLine } from './toggles.mjs';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -123,9 +124,9 @@ const shown = (argv) => argv.map((a) => (/[\s"']/.test(a) ? JSON.stringify(a) : 
 /** The chat's tools for them: coding_tool (the list above) and, when Antigravity is installed, use_antigravity. ask is
  *  the plain yes/no (asked even with Skip Allow prompts on); checkFolder is safety's checkProjectFolder. */
 export function createCodeTools({ ask, isYes, userName = 'the user', findClaude = findClaudeCode, findAntigravity: findAg = findAntigravity, checkFolder, runCapture: runIt = runCapture, spawnDetached: start = spawnDetached, named = () => null, allowActions = () => true }) {
-  // Review fixes (29 Nov): a change or a hand-off needs "Allow File Edits & Commands" on, and never carries text that
+  // Review fixes (29 Nov): a change or a hand-off needs "Allow file edits and commands" on, and never carries text that
   // names a folder no coding tool may change (Antigravity's agent has no guard of Jarvis's).
-  const actionsOff = `File edits and commands are switched off. Tell ${userName} to turn on "Allow File Edits & Commands" if they want this.`;
+  const actionsOff = actionsOffLine(userName);
   const notNamed = (...texts) => { for (const t of texts) { const why = t ? named(String(t)) : null; if (why) throw new Error(`That names a folder no coding tool may change. ${why}`); } };
   const tools = [{
     name: 'coding_tool',

@@ -121,7 +121,8 @@
   // while something on it animates.
   const view = document.createElement('canvas'), litC = document.createElement('canvas'), meas = document.createElement('canvas').getContext('2d');
   view.setAttribute('aria-hidden', 'true');
-  Object.assign(view.style, { position: 'fixed', left: '0', top: '0', width: '100vw', height: '100vh', pointerEvents: 'none', visibility: 'hidden', cursor: 'default' });
+  Object.assign(view.style, { position: 'fixed', left: '0', top: '0', width: '100vw', height: '100vh', pointerEvents: 'none', visibility: 'hidden', cursor: 'default',
+    opacity: 'var(--jarvis-opacity, 1)' }); // drawings and cards obey the see-through setting like every other box
   const V = view.getContext('2d'), Lc = litC.getContext('2d');
   const hasFilter = 'filter' in V;
   let W = innerWidth, H = innerHeight, DPR = 1, alloc = false;
@@ -643,7 +644,7 @@
       [x, y] = roomFor(Math.round(w * k), Math.round(h * k), m.part);
     }
     const bar = o.bar === false ? 0 : 26;
-    const c = add({ z: 2, part: m.part, card: true, kind: m.kind, cw: 0, ch: 0, p: 0, done: 0, w, h, ox: x, oy: y, k, deep, sy: 0, scrollMax: Math.max(0, full - h), color: tone(m.tone), live: o.live, box: () => [x - 4, y - 4, w + 8, h + 14],
+    const c = add({ z: 2, part: m.part, card: true, kind: m.kind, src: m, title: o.title ?? null, cw: 0, ch: 0, p: 0, done: 0, w, h, ox: x, oy: y, k, deep, sy: 0, scrollMax: Math.max(0, full - h), color: tone(m.tone), live: o.live, box: () => [x - 4, y - 4, w + 8, h + 14],
       draw(b, l, t) {
         if (this.cw < 4) return;
         chrome(b, x, y, this.cw, this.ch, { edge: o.edge ? colorOf(this, this.color) : ACC });
@@ -652,13 +653,17 @@
           b.fillStyle = 'rgba(120,255,226,0.06)'; b.fillRect(x + 2, y + 2, w - 4, bar - 2);
           b.fillStyle = DEEP; b.fillRect(x + 2, y + bar, w - 4, 1);
           [0, 1].forEach((k) => { b.fillStyle = k ? DEEP : ACC; b.fillRect(x + 12 + k * 12, y + 11, 5, 5); });
-          if (o.title) typed(b, ellipsize(String(o.title).toLowerCase(), w - 206, `500 10px ${MONO}`), x + w / 2, y + 17, `500 10px ${MONO}`, DIM, (t - this.done) / 0.4, { anchor: 'middle' });
+          if (o.title) typed(b, ellipsize(String(o.title).toLowerCase(), w - 260, `500 10px ${MONO}`), x + w / 2, y + 17, `500 10px ${MONO}`, DIM, (t - this.done) / 0.4, { anchor: 'middle' });
           // pin: a pixel pushpin with the full-screen and close buttons, drawn like them; pinned, it sits on a lit tile
           // (the filled-button look), so the state shows by shape as well as colour. The card stays until its ×.
           pinIcon(b, x + w - 70, y + 13, this);
           // save as image: a pixel arrow down into a tray, left of the pin
           { const sx = x + w - 95, sy = y + 13; b.fillStyle = this.hoverSave ? HOT : this.saved && now() - this.saved < 1.2 ? ACC : DIM;
             b.fillRect(sx - 1, sy - 6, 2, 7); b.fillRect(sx - 3, sy - 1, 6, 2); b.fillRect(sx - 2, sy + 1, 4, 1); b.fillRect(sx - 5, sy + 3, 10, 2); b.fillRect(sx - 5, sy + 1, 2, 2); b.fillRect(sx + 3, sy + 1, 2, 2); }
+          // copy: two pixel sheets, left of save. What the card says goes to the clipboard as text (copyCard); it turns
+          // accent once the sidecar says it got there, and coral if it didn't.
+          { const qx = x + w - 119, qy = y + 13; b.fillStyle = this.hoverCopy ? HOT : this.copied && now() - this.copied < 1.2 ? ACC : this.copyFailed && now() - this.copyFailed < 2 ? '#ff8a78' : DIM;
+            for (const [ox, oy] of [[-5, -6], [-1, -2]]) { b.fillRect(qx + ox, qy + oy, 7, 1); b.fillRect(qx + ox, qy + oy + 7, 7, 1); b.fillRect(qx + ox, qy + oy, 1, 8); b.fillRect(qx + ox + 6, qy + oy, 1, 8); } }
           // full screen: four pixel corners (pointing in once it's full)
           { const fx = x + w - 44, fy = y + 13, s = 4, f = this.full ? -1 : 1;
             b.fillStyle = this.hoverFull ? HOT : DIM;
@@ -682,7 +687,7 @@
         if (this.p >= 1 && !this.full) { b.fillStyle = this.hoverGrip ? HOT : rgba(ACC, 0.45); for (let k = 0; k < 3; k++) for (let j = 0; j <= k; j++) b.fillRect(x + w - 6 - j * 4, y + h - 14 + k * 4, 2, 2); }
       },
       hits() {
-        const out = bar ? [{ rect: [x + w - 28, y + 2, 26, 22], kind: 'close', part: m.part }, { rect: [x + w - 54, y + 2, 22, 22], kind: 'full', part: m.part }, { rect: [x + w - 82, y + 2, 24, 22], kind: 'pin', part: m.part }, { rect: [x + w - 106, y + 2, 22, 22], kind: 'save', part: m.part, title: o.title || m.kind }, { rect: [x, y, w - 108, bar], kind: 'drag', part: m.part }] : [{ rect: [x, y, w, Math.min(h, 24)], kind: 'drag', part: m.part }];
+        const out = bar ? [{ rect: [x + w - 28, y + 2, 26, 22], kind: 'close', part: m.part }, { rect: [x + w - 54, y + 2, 22, 22], kind: 'full', part: m.part }, { rect: [x + w - 82, y + 2, 24, 22], kind: 'pin', part: m.part }, { rect: [x + w - 106, y + 2, 22, 22], kind: 'save', part: m.part, title: o.title || m.kind }, { rect: [x + w - 130, y + 2, 22, 22], kind: 'copy', part: m.part }, { rect: [x, y, w - 132, bar], kind: 'drag', part: m.part }] : [{ rect: [x, y, w, Math.min(h, 24)], kind: 'drag', part: m.part }];
         if (!this.full) out.unshift({ rect: [x + w - 18, y + h - 18, 18, 18], kind: 'resize', part: m.part });
         // Links scrolled out of view can't be clicked.
         const more = (this.more?.() ?? []).filter((q) => q.rect[1] >= y + bar && q.rect[1] + q.rect[3] <= y + h);
@@ -1954,7 +1959,7 @@
   Object.assign(cap.style, { position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)', maxWidth: 'min(720px, 80vw)', padding: '8px 16px', font: `500 13px ${MONO}`, color: TEXT, background: GLASS, border: `1.5px solid ${ACC}`, boxShadow: `0 0 12px ${rgba(ACC, 0.45)}`, borderRadius: '2px', opacity: '0', transition: 'opacity .2s', pointerEvents: 'none', textAlign: 'center', zIndex: '5' });
   const mountCap = () => document.body.appendChild(cap);
   if (document.body) mountCap(); else document.addEventListener('DOMContentLoaded', mountCap);
-  const caption = { show(text) { cap.style.bottom = `${(R.safe?.bottom ?? 0) + 18}px`; cap.textContent = text; cap.style.opacity = text ? '1' : '0'; }, hide() { cap.style.opacity = '0'; } };
+  const caption = { show(text) { cap.style.bottom = `${(R.safe?.bottom ?? 0) + 18}px`; cap.textContent = text; cap.style.opacity = text ? 'var(--jarvis-opacity, 1)' : '0'; }, hide() { cap.style.opacity = '0'; } };
 
   // ---------------------------------------------------------------- pacing: each line on the voice clock
   // Spoken lines: the marks are released across the line from when its audio starts (voice-out.js learns how many
@@ -2246,13 +2251,34 @@
     const make = () => { const c = document.createElement('canvas'); c.width = Math.ceil((bw + pad * 2) * scale); c.height = Math.ceil((bh + pad * 2) * scale); return c; };
     const base = make(), lit = make(), B = base.getContext('2d'), L = lit.getContext('2d');
     for (const c of [B, L]) c.setTransform(scale, 0, 0, scale, (pad - bx) * scale, (pad - by) * scale);
-    const keep = { alpha: m.alpha, hover: m.hover, hoverSave: m.hoverSave, hoverClose: m.hoverClose, hoverFull: m.hoverFull, hoverGrip: m.hoverGrip, hoverPin: m.hoverPin };
-    Object.assign(m, { alpha: 1, hover: false, hoverSave: false, hoverClose: false, hoverFull: false, hoverGrip: false, hoverPin: false });
+    const keep = { alpha: m.alpha, hover: m.hover, hoverSave: m.hoverSave, hoverCopy: m.hoverCopy, hoverClose: m.hoverClose, hoverFull: m.hoverFull, hoverGrip: m.hoverGrip, hoverPin: m.hoverPin };
+    Object.assign(m, { alpha: 1, hover: false, hoverSave: false, hoverCopy: false, hoverClose: false, hoverFull: false, hoverGrip: false, hoverPin: false });
     try { m.draw(B, L, now()); } finally { Object.assign(m, keep); }
     B.setTransform(1, 0, 0, 1, 0, 0);
     if (hasFilter) { B.globalAlpha = 0.75; B.filter = `blur(${4 * scale}px)`; B.drawImage(lit, 0, 0); B.filter = 'none'; B.globalAlpha = 1; }
     B.drawImage(lit, 0, 0);
     return base;
+  }
+  // What a drawn card says, as plain text, for Copy: the words in its description (the mark the sidecar sent), in the
+  // order they were given. A row of cells is one line, tab between them. Things that aren't words to read are left
+  // out: ids, colours, sizes, numbers that place it, pictures.
+  const NOT_WORDS = new Set(['id', 'part', 'kind', 'tone', 'color', 'colour', 'icon', 'image', 'img', 'src', 'card_size', 'anchor', 'at', 'style', 'type', 'variant', 'action', 'look', 'font']);
+  function markText(v, out = [], depth = 0) {
+    if (v == null || depth > 6) return out;
+    if (typeof v === 'string') { const t = v.trim(); if (t && !/^(data:|#[0-9a-f]{3,8}$)/i.test(t)) out.push(t); }
+    else if (Array.isArray(v)) {
+      if (v.length && v.every((c) => typeof c === 'string' || typeof c === 'number')) out.push(v.join('\t'));
+      else for (const c of v) markText(c, out, depth + 1);
+    } else if (typeof v === 'object') {
+      for (const [key, val] of Object.entries(v)) if (!NOT_WORDS.has(key) && typeof val !== 'function' && typeof val !== 'number' && typeof val !== 'boolean') markText(val, out, depth + 1);
+    }
+    return out;
+  }
+  const cardText = (m) => [m.title, ...markText(m.src)].filter((t, i, all) => t && t !== all[i - 1]).join('\n');
+  // Copy on a card: its words, through the sidecar (core.js copyText). The button shows how it went.
+  function copyCard(m) {
+    sfx('tick');
+    R.copyText?.(cardText(m), null, (ok) => { if (ok) { m.copied = now(); m.copyFailed = 0; } else { m.copyFailed = now(); m.copied = 0; } touch(2.2); });
   }
   async function saveCard(m, title) {
     sfx('pip');
@@ -2288,11 +2314,11 @@
   };
   const setHover = (h) => {
     const m = h?.m ?? null;
-    if (hovered && hovered !== m) { hovered.hover = false; hovered.hoverClose = false; hovered.hoverFull = false; hovered.hoverSave = false; hovered.hoverPin = false; hovered.hoverGrip = false; hovered.hoverId = null; hovered.setHover?.(false); }
-    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : null; m.setHover?.(h.kind === 'button'); }
+    if (hovered && hovered !== m) { hovered.hover = false; hovered.hoverClose = false; hovered.hoverFull = false; hovered.hoverSave = false; hovered.hoverCopy = false; hovered.hoverPin = false; hovered.hoverGrip = false; hovered.hoverId = null; hovered.setHover?.(false); }
+    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverCopy = h.kind === 'copy'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : null; m.setHover?.(h.kind === 'button'); }
     if (hovered !== m || m) touch(0.2);
     hovered = m;
-    document.documentElement.style.cursor = h && (h.kind === 'button' || h.kind === 'close' || h.kind === 'full' || h.kind === 'save' || h.kind === 'pin' || h.kind === 'link' || h.kind === 'clearall' || h.kind === 'tick' || h.kind === 'pick') ? 'pointer' : h?.kind === 'drag' ? 'grab' : h?.kind === 'resize' ? 'nwse-resize' : 'default';
+    document.documentElement.style.cursor = h && (h.kind === 'button' || h.kind === 'close' || h.kind === 'full' || h.kind === 'save' || h.kind === 'copy' || h.kind === 'pin' || h.kind === 'link' || h.kind === 'clearall' || h.kind === 'tick' || h.kind === 'pick') ? 'pointer' : h?.kind === 'drag' ? 'grab' : h?.kind === 'resize' ? 'nwse-resize' : 'default';
   };
   const ours = (e) => !!hitAt(e.clientX, e.clientY) || !!drag || !!sizing;
   addEventListener('pointerdown', (e) => {
@@ -2308,6 +2334,7 @@
     else if (h.kind === 'clearall') clearEverything();
     else if (h.kind === 'full') toggleFull(h.m);
     else if (h.kind === 'save') saveCard(h.m, h.title);
+    else if (h.kind === 'copy') copyCard(h.m);
     else if (h.kind === 'resize') { sizing = { m: h.m }; sfx('grab'); touch(); }
     // A full-screen card stays up when its body is clicked (there's nothing under it to be after).
     else if (h.kind === 'card' && h.m.full) return;
@@ -2348,6 +2375,13 @@
     }
     return out;
   };
+  // The one policy every box follows (surface.js): drawings and cards close with their ×s or all at once, move by a
+  // card's top bar, copy as their words, and fade with the see-through setting.
+  R.surface?.add({
+    id: 'ink', title: 'Drawings and cards', els: [view, cap], move: true, opacity: 'css',
+    close: () => clearEverything(),
+    copy: () => marks.filter((q) => q.alive && q.card && q.src).map(cardText).filter(Boolean).join('\n\n'),
+  });
   R.ink = {
     send: null, invoke: null,
     // A segment of a drawing from the sidecar: { id, seg, beats, edits, last, win, busy }.

@@ -1,5 +1,7 @@
 // The agent's tools: screen capture, reading and working other apps (the "hands" helper), files, commands,
 // web pages and memory. Every file, command, URL and open goes through safety.mjs first.
+import { actionsOffLine } from './toggles.mjs';
+import { handsSpec } from './windows.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -141,7 +143,8 @@ async function openLinuxApp(name) {
   if (r.err?.code === 'ENOENT') return { err: r.err, stdout: '', stderr: `Found ${app.entry.Name}, but this computer has neither gio nor gtk-launch to start it.` };
   return { ...r, app };
 }
-const actionsOff = `File edits and commands are switched off. Tell the user to turn on "Allow File Edits & Commands" in the ${process.platform === 'darwin' ? 'menu bar' : 'system tray'} menu if they want this.`;
+// Where the switch really is (toggles.mjs): the model used to be sent to a tray menu that has no such item.
+const actionsOff = actionsOffLine('the user');
 
 // "hands": the bundled helper that captures one window or area and reads/controls other apps (hands/main.swift on
 // macOS, hands-win on Windows; same commands and JSON). A .mjs one (a test's fake) runs on this Node.
@@ -262,7 +265,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -334,12 +337,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
   }
   async function readWindow(target = 'front') {
     const t = String(target || 'front');
-    const read = () => Promise.all([hands('ui', t === 'front' ? 'front' : `app:${t}`), hands('windows').catch(() => null)]);
+    // A window id from the registry (windows.mjs) reads that very window where it is, covered or not, without
+    // bringing it forward. It used to be wrapped as an app name ("app:window:12") and never matched anything.
+    const spec = handsSpec(t), byId = spec.startsWith('window:');
+    const read = () => Promise.all([hands('ui', spec), hands('windows').catch(() => null)]);
     const [res, all] = await read().catch(async (err) => {
-      if (t === 'front' || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
+      // An app that isn't open is started; a window id that is gone is just gone (never "an app named window:12").
+      if (t === 'front' || byId || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
       return read();
     });
     lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    onWindowRead(res.window.id, { controls: res.controls.length, summary: [res.window.title, ...(res.texts ?? []).slice(0, 3)].filter(Boolean).join(' · ') });
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
     if (!res.controls.length) return `${head}\n${res.note}`;
@@ -939,7 +947,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
       },
       {
         name: 'read_window',
-        description: "List the buttons, links, fields, checkboxes and other controls in an app's front window (id, role, label, value), plus the text on screen and the text scrolled out of view above and below it, so you can read a whole page without scrolling or a screenshot. Needed before act_in_app steps that use ids. To mark or click something by its visible words you don't need this: use draw or click_text with text. target: 'front', an app name, or 'browser'.",
+        description: "List the buttons, links, fields, checkboxes and other controls in a window (id, role, label, value): target is front, an app's name (its front window), or a window id from the Open windows list in the live state (like window:123), which reads that window where it is, behind others too, without bringing it forward. It also gives the text on screen and the text scrolled out of view above and below it, so you can read a whole page without scrolling or a screenshot. Needed before act_in_app steps that use ids. To mark or click something by its visible words you don't need this: use draw or click_text with text. target: 'front', an app name, or 'browser'.",
         parameters: z.object({ target: z.string().optional() }),
         execute: async ({ target = 'front' }) => readWindow(target),
       },
@@ -1255,7 +1263,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         const cwd = givenCwd ? allowed(checkRead(at(givenCwd), HOME, { selfDirs: selfDirs() })) : (fileDir() || workdir);
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
         // Read-only self-diagnostics (`self_execute_readonly`) stay available even if write actions are off;
-        // every other command still requires "Allow File Edits & Commands".
+        // every other command still requires "Allow file edits and commands".
         if (!allowActions() && v.opClass !== OP_SELF_EXEC_RO) throw new Error(actionsOff);
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         let grant = null;
@@ -1460,7 +1468,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       execute: async (args) => {
         const j = await addJob(args);
         jobs.changed(j);
-        return `Scheduled ${j.id} "${j.title}": first run ${fmtWhen(j.due)}${j.repeat ? `, then ${repeatLabel(j.repeat)}` : ''}. It shows on the Abilities page's Routines tab.${allowActions() ? '' : ' Agents need "Allow File Edits & Commands", which is off: tell them it won\'t run until they turn it on.'}`;
+        return `Scheduled ${j.id} "${j.title}": first run ${fmtWhen(j.due)}${j.repeat ? `, then ${repeatLabel(j.repeat)}` : ''}. It shows on the Abilities page's Routines tab.${allowActions() ? '' : ' Agents need "Allow file edits and commands" (General page of the panel), which is off: tell them it won\'t run until they turn it on.'}`;
       },
     }, {
       name: 'update_job',

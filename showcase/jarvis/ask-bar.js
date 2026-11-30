@@ -113,9 +113,10 @@
     minBtn.addEventListener('click', (e) => { e.stopPropagation(); setMinimized(!minimized); });
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      // Kept after it has closed: closing clears the draft (close() below), so set first it was lost every time.
       const kept = ta.value;
-      draft = kept.trim() ? kept : '';
       cb.onLeft?.();
+      draft = kept.trim() ? kept : '';
     });
     ctrls.append(minBtn, closeBtn);
     mark.addEventListener('pointerdown', (e) => {
@@ -154,6 +155,8 @@
     inner.append(mark, ta, minLabel, ctrls);
     el.append(inner);
     document.body.append(el);
+    // The one policy every box follows (surface.js): what's typed in it is what it shows.
+    R.surface?.add({ id: 'askbar', title: 'Ask bar', el, move: true, opacity: 'css', close: () => cb.onLeft?.(), copy: () => (ta ? ta.value : '') });
   };
 
   const api = {

@@ -10,6 +10,7 @@
   const S = { on: false, seen: 0, enabled: true, game: false };
   const el = document.createElement('div');
   el.setAttribute('aria-hidden', 'true');
+  el.className = 'jv-sidebar'; // named, so the surface audit knows what it is (surface.js: a backdrop, not a box)
   Object.assign(el.style, {
     position: 'fixed', top: '0', right: '0', bottom: '0', width: `${W_PANEL}px`, pointerEvents: 'none',
     background: 'linear-gradient(90deg, rgba(12,22,24,0) 0%, rgba(12,22,24,0.72) 14%, rgba(12,22,24,0.82) 100%)',
@@ -50,5 +51,7 @@
     if (!!R.game !== S.game) { S.game = !!R.game; update(); }
     const agent = R.tiles?.find((t) => t.creature?.agent)?.creature.agent;
     el.style.opacity = S.on && (agent?.visible || R.ink?.busy) ? '1' : '0';
+    // The General page says what Game mode is doing right now: told to the sidecar whenever it goes on or off.
+    if (S.on !== S.told) { S.told = S.on; R.send?.({ type: 'sidebar_state', on: S.on }); }
   }, 250);
 })();

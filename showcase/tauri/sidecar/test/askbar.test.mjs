@@ -41,7 +41,9 @@ assert.deepEqual(place([3000, -40]), [1432 - 320, 41]);
 assert.deepEqual(place([100, 60], [320, 38], { l: 8, t: 8, r: 200, b: 30 }), [8, 8]);
 console.log('askbar tests: passed');
 
-// Clicking away closes it, even with something typed; what was typed comes back, selected, on the next open.
+// Clicking away no longer closes it (nothing on screen is dismissed by a click somewhere else): it stays where it is
+// with what was typed and only hands the keyboard back. Its own × closes it, and what was typed comes back, selected,
+// on the next open.
 {
   const node = () => {
     const on = {}, cls = new Set();
@@ -56,14 +58,22 @@ console.log('askbar tests: passed');
   vm.runInNewContext(fs.readFileSync(new URL('../../../jarvis/ask-bar.js', import.meta.url), 'utf8'),
     { window: w, Math, document, performance: { now: () => now }, innerWidth: 1440, innerHeight: 900 });
   const bar = w.Jarvis.askBar;
-  let left = 0;
-  const open = (o = {}) => bar.open({ ...o, onLeft: () => { left++; bar.close(); } });
+  let left = 0, blurred = 0;
+  const open = (o = {}) => bar.open({ ...o, onLeft: () => { left++; bar.close(); }, onBlur: () => { blurred++; } });
   open();
   const ta = made.find((n) => 'rows' in n);
   const el = made.find((n) => n.className === 'ab');
+  const x = made.find((n) => n.className === 'ab-btn ab-close');
+  const press = () => x.on.click({ stopPropagation() {} });
   ta.value = 'draft of a long question';
   now = 1000; ta.on.blur();
-  assert.equal(left, 1, 'clicking away leaves the ask');
+  assert.equal(left, 0, 'clicking away does not close it');
+  assert.equal(bar.isOpen, true, 'it stays open');
+  assert.ok(el.classList.has('on'));
+  assert.equal(blurred, 1, 'the keyboard goes back to the app that was clicked');
+  assert.equal(bar.value, 'draft of a long question', 'with what was typed still in it');
+  press();
+  assert.equal(left, 1, 'its own close button closes it');
   assert.equal(bar.isOpen, false, 'and the field closes');
   assert.ok(!el.classList.has('on'));
   open(); bar.focus();
@@ -71,12 +81,12 @@ console.log('askbar tests: passed');
   assert.ok(ta.selected, 'selected, so typing replaces it');
   bar.close(); ta.selected = false;
   open(); assert.equal(bar.value, '', 'closed on purpose (Esc or sent): the draft is gone');
-  ta.value = 'kept'; now = 2000; ta.on.blur();
+  ta.value = 'kept'; press();
   open({ value: 'Connect my ' }); bar.focus();
   assert.equal(bar.value, 'Connect my ', 'a prefilled open wins over a draft');
   assert.ok(!ta.selected);
   bar.close();
-  open(); ta.value = '   '; now = 3000; ta.on.blur();
+  open(); ta.value = '   '; press();
   open(); assert.equal(bar.value, '', 'nothing but spaces is not kept');
   console.log('askbar click-away tests: passed');
 }

@@ -66,6 +66,11 @@ import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred,
 import { EL_CHOICES, EL_DEFAULT_VOICE, EL_MODEL, elevenlabsVoices, validVoiceId, whenElevenVoices } from './elevenlabs.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
+import { createSideLane } from './sidelane.mjs';
+import { gameModeNow, setActions } from './toggles.mjs';
+import { createWindowRegistry } from './windows.mjs';
+import { createInflight, resumeNote, resumeQuestion } from './inflight.mjs';
+import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
@@ -810,6 +815,7 @@ const userName = (() => {
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
 let turnVoice = null;
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn } = createTools({
+  onWindowRead: (id, info) => windowRegistry.noteRead(id, info),
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
@@ -870,7 +876,10 @@ const agents = createAgents({
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
-    open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
+    // { ok, error }: the box that asked shows how it went (agents.mjs answerOpen). A failure used to be dropped here.
+    open: (p) => (process.platform === 'win32'
+      ? winOpen(p).then((r) => ({ ok: !r.err, error: r.err ? (r.stderr.trim() || String(r.err.message ?? r.err)).slice(0, 200) : null }))
+      : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], (err) => r({ ok: !err, error: err ? String(err.message ?? err).slice(0, 200) : null })))),
     reveal: async (p) => reveal(p),
   },
 });
@@ -1043,7 +1052,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const se = selfEditGate.status();
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${windowsLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${selfEditLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
@@ -1266,13 +1275,31 @@ function makeAgent(cc) {
 }
 let credsBaseUrl;
 
+// What is running, on disk (inflight.mjs): written when a request starts and removed when it ends by itself, so a
+// request that was cut off (Jarvis stopped, closed or crashed, or typed text interrupted it) is still on record and
+// the operator is asked whether to resume it (offerResume). stoppedBy: what aborted the running request, if anything.
+const inflight = createInflight({ file: path.join(DATA_DIR, 'inflight.json') });
+let stoppedBy = null, currentJob = null;
+let sidebarOn = false; // the fullscreen sidebar is showing right now (the overlay's 'sidebar_state')
+// Ambient window awareness (windows.mjs): the open windows, looked at again every few seconds in the background and
+// given to the model in the live state, so "do this in X" names a window it already knows by id. Nothing is opened,
+// focused or moved to keep it current: the helper only lists.
+const windowRegistry = createWindowRegistry({ list: () => hands('windows') });
+const windowsLine = () => { const t = windowRegistry.text(); return t ? `- ${t.replace(/\n/g, '\n  ')}\n` : ''; };
+const WINDOWS_EVERY_MS = 6000;
+function watchWindows() {
+  if (!HANDS_OK) return;
+  const look = () => { if (!onboarding) windowRegistry.refresh().catch(() => {}); };
+  setInterval(look, WINDOWS_EVERY_MS).unref?.();
+  look();
+}
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter)).catch((e) => console.error('prompt', e))
-    .finally(() => { if (--queued === 0) maybeCompact(); });
+    .finally(() => { if (--queued === 0) { maybeCompact(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
   return running;
 }
 // The welcome tour: job tickets for what it can do and a medal for their goal, spoken when replies are.
@@ -1361,7 +1388,7 @@ async function onListCard(part, m) {
   logLine('list_card', { part, op });
 }
 // Every way a request is cancelled is logged with what did it, so a reply that never came can be traced.
-function interruptQuietly(by) { if (busy) { quiet = true; logLine('stopped', { by }); controller?.abort(); } }
+function interruptQuietly(by) { if (busy) { quiet = true; stoppedBy = by; logLine('stopped', { by }); controller?.abort(); } }
 
 // The live block is per-call state, not conversation: never save it.
 const withoutLive = (msgs) => msgs.map((m) => {
@@ -1705,7 +1732,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
-  busy = true; quiet = false; autoTurn = null; clearTimeout(memoryTimer); memoryTimer = null;
+  busy = true; quiet = false; stoppedBy = null; autoTurn = null; clearTimeout(memoryTimer); memoryTimer = null;
+  // A request of theirs (not a system turn) goes on record before any work is done (inflight.mjs), and is what a
+  // spoken aside is told about while it runs (sidelane.mjs).
+  const ownRequest = !intro && !news && !text.startsWith('(');
+  currentJob = ownRequest ? { request: text, at: Date.now() } : null;
+  if (ownRequest) inflight.begin({ text, byVoice, session: session?.id ?? null });
   saidPending = true; clearTimeout(saidCap); stir();
   holdWake(true);
   if (!intro && !text.startsWith('(')) activity.asked(text);
@@ -1842,7 +1874,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         toolNames.set(e.toolCallId, e.name);
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
-        if (activity.start(e.toolCallId, e.name, e.args ?? {})) panel();
+        { const did = activity.start(e.toolCallId, e.name, e.args ?? {}); if (did) { inflight.step(did); panel(); } }
       } else if (e.type === 'tool_call_end') {
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
@@ -1919,6 +1951,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at
     // CapCut") on every later request, with their own tags queued behind it.
     for (const id of activity.stopped()) ui({ kind: 'agent', e: { type: 'tool_end', id, isError: true } });
+    // Off the record when it ended by itself or the operator stopped it; kept when a new request interrupted it
+    // (typed text, or a spoken one they confirmed): that one is theirs to resume.
+    if (ownRequest) { if (controller?.signal.aborted && stoppedBy === 'new request') inflight.preempt(); else inflight.end(); }
+    stoppedBy = null; currentJob = null;
     syncSession();
     // This request's turns, once they're in the session: the skill pass may learn from them (after their next message).
     if (learnAfter && session) { const from = session.messages.findLastIndex((m) => m.role === 'user'); if (from >= 0) queueLearn(session.messages.slice(from), [...skillsUsed]); }
@@ -2651,7 +2687,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, selfEditSession: selfEditGate.status().session, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, selfEditSession: selfEditGate.status().session, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null, gameModeNow: gameModeNow({ supported: HANDS_OK, enabled: config.gameSidebar !== false, active: sidebarOn }), thoughts: config.showThoughts === true, opacity: cleanOpacity(config.opacity),
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -2717,7 +2753,9 @@ let mics = { list: [], auto: '' };
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
 function onVoice(m) {
   if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
-  if (m.type === 'voice_state' && m.state === 'listening') { interruptQuietly('listening'); speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); } // talking over it stops it
+  // Talking over it hushes its voice (so the mic doesn't hear Jarvis) and nothing else: the job keeps running. Pressing
+  // the talk keys used to abort the running request here (interruptQuietly('listening')): 23 a day in the logs.
+  if (m.type === 'voice_state' && m.state === 'listening') { speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); }
   else if (m.type === 'voice_state' && m.state === 'processing') frontSoon = { at: Date.now(), p: whereNow() };
   else if (m.type === 'voice' && m.text?.trim()) {
     // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs.
@@ -2797,7 +2835,10 @@ async function typeToAsk({ interrupt = false, value = '' } = {}) {
   const ctl = barAsk = new AbortController();
   const text = await ask({ placeholder: 'Ask me anything…', bar: true, ...(value ? { value } : {}) }, ctl.signal);
   if (barAsk === ctl) barAsk = null;
-  if (text?.trim()) enqueue(text.trim(), { interrupt });
+  // Typed text is the command lane: sending it is a deliberate act, so it may interrupt what is running, however the
+  // bar was opened. What it interrupts is kept on record and offered back (inflight.mjs, offerResume).
+  void interrupt;
+  if (text?.trim()) enqueue(text.trim(), { interrupt: true });
 }
 function onWriteTap() {
   if (onboarding) return;
@@ -2814,10 +2855,18 @@ function switchVoiceMode(mode) {
   saveConfig(); voiceConfig(); menu();
 }
 
+// The overlay's own controls (uiwire.mjs): Cancel on any output box goes through the one Stop path below, Copy is
+// written here (the overlay window is never the focused one), and opacity and the thought-process box are settings.
+const uiWire = createUiWire({
+  config, save: () => saveConfig(), ui, refresh: () => panel(), copy: (text) => copyText(text, shellCall),
+  stop: (via) => { onMenu('stop', via).catch((e) => console.error('stop', e)); }, log: (ev, d) => logLine(ev, d),
+});
+
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
-  else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'stop') { const cancelled = busy; if (busy) stoppedBy = 'stop'; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : via === 'button' ? 'button' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'thoughts') await uiWire.handle({ type: 'set_thoughts', on: config.showThoughts !== true });
   else if (id === 'new') {
     endIntro();
     freshSession('new'); menu();
@@ -3010,7 +3059,8 @@ async function onMenu(id, via) {
   }
   else if (id === 'notch_off' || id === 'notch_drop' || (id === 'notch_spread' && notchScreen)) { config.notch = id.slice(6); saveConfig(); notchUi(); voiceConfig(); menu(); }
   else if (id === 'actions') {
-    config.allowActions = !config.allowActions; agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
+    // Off also switches "Skip Allow prompts" off (toggles.mjs): it used to stay on, hidden, and come back by itself.
+    setActions(config, !config.allowActions); agents.setAllow(config.allowActions); saveConfig(); menu(); // live section picks this up
     say(config.allowActions ? 'File edits and commands are on. I promise to be careful.' : 'File edits and commands are off. Hands to myself!', config.allowActions ? 'determined' : 'happy');
   } else if (id === 'skipallow') {
     config.skipAllow = !config.skipAllow; saveConfig(); menu();
@@ -3100,17 +3150,74 @@ async function onHighlight(area) {
   } finally { snapping = false; fs.unlink(file).catch(() => {}); }
 }
 // Words said while the talk or highlight keys were held, maybe with an area circled with the highlight keys.
+// Voice is the conversation lane: something said never interrupts. With nothing running it is the next request;
+// while a job runs it goes to the side lane (sidelane.mjs: answered alongside, noted, or asked about first).
+function heardByVoice(text, extra = {}) {
+  if (busy && currentJob) return sideLane.heard(text, extra).catch((e) => { console.error('side lane', e); enqueue(text, { ...extra, interrupt: false, byVoice: true }); });
+  return enqueue(text, { ...extra, interrupt: false, byVoice: true });
+}
 async function onSpoken(text, area) {
-  if (!area?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+  if (!area?.file) return heardByVoice(text, { image: takeSnap() });
   try {
     await fitImage(area.file);
     const image = await imageBlock(area.file, 'image/png');
     takeSnap(); // the drawing replaces an older ⌃⌥A snap
-    enqueue(text, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice: true });
+    heardByVoice(text, { image, note: describeMarks(area.strokes, area.rect) });
   } catch {
     fs.unlink(area.file).catch(() => {});
-    enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+    heardByVoice(text, { image: takeSnap() });
   }
+}
+// An aside: what was said while a job runs, and the answer, shown beside the job (the overlay keeps it with the
+// pinned outputs until it is dismissed) and spoken when replies are.
+function aside(heard, text) {
+  ui({ kind: 'aside', heard: String(heard ?? ''), text: String(text ?? '') });
+  if (config.replies === 'voice' && speech.on) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
+}
+// Something said would interrupt the running job: only the operator can let it. No answer in half a minute, or
+// anything but a real press on "Interrupt now", and it waits its turn.
+async function chooseInterrupt(question) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30_000);
+  try {
+    const r = await ask({ placeholder: question, choices: ['Queue it', 'Interrupt now', 'Never mind'], choiceValues: ['queue', 'interrupt', 'drop'], trustedOnly: true }, ctl.signal);
+    return r?.trusted === true && ['queue', 'interrupt', 'drop'].includes(r.text) ? r.text : 'queue';
+  } catch { return 'queue'; } finally { clearTimeout(timer); }
+}
+const sideLane = createSideLane({
+  userName, ask: async (o) => oneShot({ ...(await sideRoute()), ...o }),
+  job: () => (currentJob ? { request: currentJob.request, ms: Date.now() - currentJob.at, doing: activity.doing(), recent: activity.recent.filter((r) => r.at >= currentJob.at && r.kind !== 'ask').map((r) => r.text), agents: agents.liveText() } : null),
+  tell: ({ heard, text }) => aside(heard, text),
+  // Handed to the running job now when its model can take a message mid-run; otherwise it waits for the job to end.
+  note: (t) => {
+    if (!busy || !agent?.running || typeof agent.steer !== 'function') return false;
+    agent.steer({ role: 'user', content: `(Said out loud by ${userName} while you work, about this job: ${t})` });
+    return true;
+  },
+  choose: ({ question }) => chooseInterrupt(question), enqueue, log: (ev, d) => logLine(ev, d),
+});
+// Whatever was cut off (requests on record in inflight.mjs, agents that were running when Jarvis stopped): the
+// operator is asked, and only they can answer. It is a trusted question (a real press), so Skip Allow prompts never
+// answers it and the model can't; "Not now" keeps everything on record for the next launch.
+let resumeAsking = false, windowsWatched = false;
+async function offerResume(why) {
+  if (resumeAsking || onboarding) return;
+  await agents.loaded;
+  const turns = inflight.pending(), cut = agents.interrupted();
+  if (!turns.length && !cut.length) return;
+  resumeAsking = true;
+  try {
+    logLine('resume_ask', { why, turns: turns.length, agents: cut.length });
+    // One question per job, so each is decided on its own (one may be worth resuming and another long stale).
+    for (const item of [...turns.map((t) => ({ t })), ...cut.map((a) => ({ a }))]) {
+      const r = await ask({ placeholder: resumeQuestion(item.t ? [item.t] : [], item.a ? [item.a] : []), choices: ['Resume', 'Not now', 'Discard'], choiceValues: ['resume', 'later', 'discard'], trustedOnly: true });
+      const pick = r?.trusted === true && ['resume', 'later', 'discard'].includes(r.text) ? r.text : 'later';
+      logLine('resume_answer', { why, pick });
+      if (pick === 'later') continue;
+      if (item.t) { inflight.resolve(item.t.id); if (pick === 'resume') enqueue(item.t.text, { note: resumeNote(item.t) }); }
+      else if (pick === 'resume') await agents.resume(item.a.id).catch((e) => say(`I couldn't resume ${item.a.title}: ${e.message}`, 'concerned'));
+      else agents.forget(item.a.id);
+    }
+  } finally { resumeAsking = false; }
 }
 // A pending snap goes with the next spoken question, if it comes within two minutes.
 function takeSnap() {
@@ -3282,7 +3389,7 @@ async function onGuide(m) {
   else if (m.type === 'ob_login_cancel') cancelLogin(typeof m.id === 'string' ? m.id : undefined);
   else if (m.type === 'ob_apikey') apiKeyLogin(m.provider, String(m.key ?? '')).catch((e) => { const p = problem('key', e, { store: KEY_STORE }); ob({ kind: 'login', provider: m.provider, phase: 'error', error: p.text, ...linked(p) }); });
   else if (m.type === 'ob_files') ob({ kind: 'files', status: await filesStatus(!!m.request) });
-  else if (m.type === 'set_actions') { config.allowActions = !!m.on; agents.setAllow(config.allowActions); saveConfig(); menu(); obState(); }
+  else if (m.type === 'set_actions') { setActions(config, !!m.on); agents.setAllow(config.allowActions); saveConfig(); menu(); obState(); }
   else if (m.type === 'set_login') setLogin(!!m.on);
   else if (m.type === 'ob_brain') obBrain(m);
   else if (m.type === 'ob_lite') { config.lite = !!m.on; saveConfig(); agentStale = true; menu(); obState(); }
@@ -3341,7 +3448,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     ui({ kind: 'size', size: sizeNow() });
     ui({ kind: 'look', look: config.look ?? DEFAULT_LOOK });
     if (config.onboarded) ui({ kind: 'greet' });
+    uiWire.hello();
     agents.sync();
+    offerResume('launch').catch((e) => console.error('resume', e));
+    if (!windowsWatched) { windowsWatched = true; watchWindows(); }
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
   else if (m.type?.startsWith('voice')) onVoice(m);
   else if (m.type === 'snap') areaSnap();
@@ -3403,6 +3513,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'cli') onCli(String(m.action ?? '')).catch((e) => console.error('cli', e));
   else if (m.type === 'login_item_status') onLoginStatus(m);
   else if (m.type === 'notch_screen') { notchScreen = !!m.on; notchUi(); voiceConfig(); menu(); }
+  // Game mode as it is right now (the overlay says when its sidebar goes on or off), for the General page.
+  else if (m.type === 'sidebar_state') { sidebarOn = m.on === true; if (panelOpen) panel(); }
+  // An output box's Cancel and Copy, and the opacity and thought-process settings (uiwire.mjs).
+  else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
   else if (m.type === 'agent_stop') agents.stop(String(m.id));
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true);

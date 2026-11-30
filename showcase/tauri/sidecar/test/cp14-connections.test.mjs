@@ -1,7 +1,7 @@
 // CP-14 Connections, end to end with fakes only (no network beyond 127.0.0.1, no real keys, browser, voice helper or
 // screen): an MCP server connected through gg's real client and used from the chat's tools, command servers refused
 // with actions off, a link opened in the browser, the voice settings sent to the voice helper, and computer control
-// wired from the menu's "Allow File Edits & Commands" to the hands helper. Run: npm test
+// wired from the menu's "Allow file edits and commands" to the hands helper. Run: npm test
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -92,7 +92,7 @@ const T = toolsOf(mcp);
   // A command server with actions off: refused before any ask or start.
   const off = toolsOf(mcp, { allowActions: () => false });
   asked = [];
-  await assert.rejects(off.add_connection.execute({ name: 'local1', command: 'npx', args: ['-y', '@acme/notes-mcp'] }), /commands are switched off[^]*Allow File Edits & Commands/, 'CP-14 command refused with actions off');
+  await assert.rejects(off.add_connection.execute({ name: 'local1', command: 'npx', args: ['-y', '@acme/notes-mcp'] }), /commands are switched off[^]*Allow file edits and commands/, 'CP-14 command refused with actions off');
   assert.equal(asked.length, 0, 'CP-14 never asked');
   assert.equal(mcp.has('local1'), false);
   // A remote one is still fine with actions off.
@@ -181,7 +181,7 @@ function startSidekick(home) {
   sk.send({ type: 'voice_ready' });
   assert.equal((await sk.next((m) => m.type === 'voice_config')).live, true, 'CP-14 unknown mode ignored');
 
-  // Computer control: "Allow File Edits & Commands" from the menu is saved, and the hands helper runs only with it on.
+  // Computer control: "Allow file edits and commands" from the menu is saved, and the hands helper runs only with it on.
   sk.send({ type: 'set_actions', on: true });
   const cfgPath = path.join(home, 'data', 'Jarvis', 'Data', 'settings.json');
   for (let i = 0; i < 100 && !(fs.existsSync(cfgPath) && JSON.parse(fs.readFileSync(cfgPath, 'utf8')).allowActions === true); i++) await new Promise((r) => setTimeout(r, 50));
@@ -202,7 +202,7 @@ if (['darwin', 'win32'].includes(process.platform)) {
   assert.deepEqual(JSON.parse(call[1]).steps.map((s) => s.do), ['key', 'type'], 'CP-14 steps reached the hands helper');
   // Key failure path: with it off, refused with the turn-it-on message and the helper never acts.
   allow = false; fs.writeFileSync(handsLog, '');
-  await assert.rejects(act.execute({ target: 'TextEdit', steps: [{ do: 'key', key: 'return' }] }, { toolCallId: 'h2' }), /Allow File Edits & Commands/, 'CP-14 refused with actions off');
+  await assert.rejects(act.execute({ target: 'TextEdit', steps: [{ do: 'key', key: 'return' }] }, { toolCallId: 'h2' }), /Allow file edits and commands/, 'CP-14 refused with actions off');
   assert.ok(!fs.readFileSync(handsLog, 'utf8').includes('"act"'), 'CP-14 helper never acted');
   console.log('CP-14 computer control ok');
 } else console.log('CP-14 computer control: skipped (macOS and Windows only)');

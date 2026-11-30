@@ -145,12 +145,12 @@ cc = CC;
   mgr.stop(r3.id);
   await new Promise((res) => setTimeout(res, 50));
 }
-// The Allow File Edits & Commands switch, turned off after the question: the yes doesn't start it.
+// The Allow file edits and commands switch, turned off after the question: the yes doesn't start it.
 {
   const r = await mgr.start({ type: 'claude_code', title: 'Switch off', brief: 'Switch.', folder: project });
   const before = children.length;
   actionsOn = false;
-  assert.match((await mgr.answer(r.id, true)).error ?? '', /Allow File Edits & Commands/);
+  assert.match((await mgr.answer(r.id, true)).error ?? '', /Allow file edits and commands/);
   assert.equal(r.state, 'waiting');
   assert.equal(children.length, before);
   actionsOn = true;

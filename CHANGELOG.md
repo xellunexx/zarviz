@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+### UI/UX round 2 (after b964699, on top of the round-1 work: persistence, draggable shell, opacity)
+Not yet run in the real app: no build or restart was done in this session. "Measured" below means the sidecar's tests
+(each file run on its own: 133 of 136 pass, the 3 that fail also fail on the clean commit on this Windows machine) and
+an offline copy of the overlay page driven in a browser, before and after.
+
+#### Fixed
+- **Every control on an output box now does what it says.** Round 1's Cancel, Copy and thought-process buttons sent
+  messages the sidecar had no handler for, so Cancel did nothing, Copy showed "Copied" without copying (the overlay
+  is never the focused window, so the page's own clipboard call is refused), and the toggle reset on every launch.
+  The sidecar now answers all of them (`uiwire.mjs`): Cancel goes through the one Stop path, Copy is written by the
+  sidecar and the button says Copied only when it reached the clipboard ("Copy failed" otherwise), and the
+  thought-process switch and the see-through level are saved settings sent to the overlay when it loads. Measured:
+  old sidecar sent 0 settings messages and saved nothing; new one sends them, saves both, and they survive a restart.
+- **Overlay controls no longer go dead after an agent is killed mid-action.** "Jarvis is acting in another app" let
+  every click through the overlay and was only switched off by the action's own "done"; an operator agent killed by
+  its time limit, Stop or a crash never sent it, so Open folder, Stop, Allow and the capsule stayed dead. It is a
+  lease now (it runs out a little after the longest an action may take), and the agents manager says "done" for an
+  agent that dies while acting. Measured: both reproduced as failing tests first (`hostlease`, `agentgates`).
+- **"Open folder" on a finished job always answers.** An agent the manager didn't know (yet), or an open that failed,
+  ended in silence with nothing logged. Every press now shows "Opening…", then "Opened" or why not, and is logged
+  (`agent_open`). A press right after a restart waits for the saved agents instead of finding none.
+- **Stop works on a Claude Code run that is still waiting for its Start** (it did nothing and the row stuck on
+  "Stopping…").
+- **Pressing the talk keys no longer aborts the running request.** In the logs it did, 23 times a day. Voice is a side
+  lane now (`sidelane.mjs`): while a job runs, a question is answered alongside by a call with no tools, an
+  instruction is noted for the job, and anything that would interrupt asks first ("Queue it" when nobody chooses).
+  Typed text may interrupt, and what it interrupts is kept. Measured: the lane's logic and the sidecar's wiring by
+  test; **not measured against a live model or a real microphone**. A Gemini Live call still stops a running Classic
+  request when it opens (unchanged: two brains acting at once needs its own decision).
+- **Switches that didn't tell the truth.** "Skip Allow prompts" stayed on, hidden, when "Allow file edits and commands"
+  was switched off, and came back by itself; it now goes off with it. A background Claude Code run kept editing after
+  the switch was turned off; it is stopped. The switch was named three ways and the model was told to look for it in
+  a tray menu that has no such item; it has one name and the right place everywhere (`toggles.mjs`).
+- **Round-1 defects found on the way:** hidden buttons still showed (Cancel with nothing running) and an empty bar
+  sat in every output box; closing the ask bar with × threw away what was typed; the settings panel ignored the
+  see-through setting (its opening animation overrode it) and its new Minimize and Hide buttons had no code behind
+  them; the capsule had two competing agent lists, one never fed; two tests round 1 broke (`askbar`, `notch`).
+
+#### Added
+- **One policy for every box Jarvis shows** (`showcase/jarvis/surface.js`). A surface registers how it can be closed,
+  moved and copied from and how it obeys the see-through setting, and is refused if one is missing; an audit names
+  any box on the page that never registered, and a test fails when a script adds one without registering. The agents'
+  corner gained drag, Copy and see-through; drawn cards a text Copy button and see-through; the hologram see-through
+  and Copy. Measured on the page: audit empty, every visible box at the set opacity.
+- **Pinned outputs** (`showcase/jarvis/pins.js`). An output about to be replaced (the next reply, the talk keys, a new
+  conversation) goes to a stack instead of vanishing, and stays there, through restarts, until its × or Clear all.
+  Nothing is dropped to make room. Before: the talk keys wiped the box (measured on the old page).
+- **Agents in the main capsule**: each background agent's live step with its own Cancel; the capsule's Cancel stops
+  only the running answer.
+- **Resume after a stop, close or crash** (`inflight.mjs`). Each request is on disk while it runs, and agents that
+  were running are marked as cut off. At the next launch each cut-off job gets its own question (Resume, Not now,
+  Discard); only a real press answers it (Skip Allow prompts never does, an untrusted answer counts as "Not now",
+  which keeps the job on record). An agent an earlier version stopped with "Jarvis closed" in the last day is offered
+  too, so the restart that brings this in doesn't lose what it stopped. Measured against the real sidecar
+  (`resume-sidecar`).
+- **A live window registry** (`windows.mjs`): the open windows, refreshed every 6 s and given to the model with their
+  ids, so a window behind others can be read and worked on by id without bringing it forward (`read_window` now takes
+  a window id; it used to wrap it as an app name). Limits of today's helper, unchanged: minimized windows and browser
+  tabs aren't listed, and typing, keys, scrolling and web fields still raise the window. Measured: registry logic by
+  test; **not measured on a real desktop**.
+- **Settings**: "Show thought process" and a see-through level on the General page; what each switch covers and what
+  overrides it is said under it; Game mode says what it is doing right now. A trace of what the overlay did by itself
+  (a box folded, moved, dropped) goes to the log (`ui_trace`), for the "Open folder re-expands the output" report,
+  whose cause was not reproduced.
+
 ### Changed (after 6064d56)
 - **Approval answers visibly land in the capsule instead of the prompt simply mutating into whatever state came next.**
   The close path now carries the chosen visible answer through, and the capsule holds it briefly before the turn's

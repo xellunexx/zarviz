@@ -40,31 +40,56 @@
     const quotes = lines.filter((l) => /^\s*>\s?/.test(l)).map((l) => l.replace(/^\s*>\s?/, ''));
     if (quotes.length) return quotes.join('\n').trim();
     const withoutSources = s.replace(/\n+Sources:\s+[^\n]+$/i, '').trim();
-    // If there is a short conversational opener paragraph followed by a structured artifact/list, copy the artifact body.
+    // A short lead-in that ends with a colon ("Here is your prompt:") introduces what was made and isn't part of it.
+    // Nothing else is guessed away: with no marked artifact, the whole reply is the thing.
     const paras = withoutSources.split(/\n{2,}/);
-    if (paras.length >= 2 && paras[0].length < 110 && !/^[-*•\d]/.test(paras[0].trim()) && (/^[-*•\d]|[:={[\n]/.test(paras.slice(1).join('\n\n').trim()))) {
-      return paras.slice(1).join('\n\n').trim();
-    }
+    if (paras.length >= 2 && paras[0].length < 110 && !paras[0].includes('\n') && /:\s*$/.test(paras[0])) return paras.slice(1).join('\n\n').trim();
     return withoutSources;
   };
-  R.copyArtifact = (raw, btn = null) => {
-    const text = R.extractArtifact(raw);
-    if (!text) return '';
-    R.sfx?.play('pip');
-    try { navigator.clipboard?.writeText?.(text)?.catch?.(() => {}); } catch {}
-    R.send?.({ type: 'copy_artifact', text });
-    if (btn) {
-      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
-      btn.textContent = 'Copied';
-      btn.dataset.copied = 'true';
-      clearTimeout(btn._copyT);
-      btn._copyT = setTimeout(() => {
-        btn.textContent = btn.dataset.origLabel || 'Copy';
-        delete btn.dataset.copied;
-      }, 1400);
+  // Copy is written by the sidecar (host.js: Jarvis.send): the overlay is never the focused window, so the page's own
+  // clipboard call is refused there. A button says Copied only when the answer comes back (Jarvis.copied) saying it
+  // reached the clipboard; a copy that failed, or that nobody answered, says so.
+  const copyWaits = new Map();
+  let copySeq = 0;
+  const copyMark = (btn, ok) => {
+    if (!btn) return;
+    if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    if (ok) btn.dataset.copied = 'true'; else delete btn.dataset.copied;
+    clearTimeout(btn._copyT);
+    btn._copyT = setTimeout(() => { btn.textContent = btn.dataset.origLabel || 'Copy'; delete btn.dataset.copied; }, ok ? 1400 : 2400);
+  };
+  /** Copies text as it is. btn: its label shows how it went. done(ok): called once with the outcome. → the text. */
+  R.copyText = (raw, btn = null, done = null) => {
+    const text = String(raw ?? '');
+    const finish = (ok) => { if (ok) R.sfx?.play('pip'); copyMark(btn, ok); done?.(ok); };
+    if (!text.trim()) { finish(false); return ''; }
+    if (!R.send) {
+      // Outside the app (a page opened in a browser): the page's own clipboard, which works there.
+      let p; try { p = navigator.clipboard.writeText(text); } catch { p = Promise.reject(new Error('no clipboard')); }
+      Promise.resolve(p).then(() => finish(true), () => finish(false));
+      return text;
     }
+    const id = `c${++copySeq}`;
+    const timer = setTimeout(() => { if (copyWaits.delete(id)) finish(false); }, 6000);
+    copyWaits.set(id, (ok) => { clearTimeout(timer); finish(ok); });
+    R.send({ type: 'copy_artifact', id, text });
     return text;
   };
+  /** Copies what a reply made (extractArtifact), not the chat around it. */
+  R.copyArtifact = (raw, btn = null, done = null) => R.copyText(R.extractArtifact(raw), btn, done);
+  // A trace of what the overlay did by itself and why (a box folded, opened, moved, was dropped), sent to the sidecar's
+  // log: the record for "it did that on its own" reports. Causes and numbers only, never what a box says; at most 30 a
+  // minute, so a loop shows up as a run of lines instead of flooding the log.
+  let traceN = 0, traceFrom = 0;
+  R.trace = (ev, data = {}) => {
+    const t = Date.now();
+    if (t - traceFrom > 60000) { traceFrom = t; traceN = 0; }
+    if (++traceN > 30 || !R.send) return;
+    R.send({ type: 'ui_trace', ev, data });
+  };
+  /** The sidecar's answer to a copy: { id, ok }. */
+  R.copied = (m) => { const f = copyWaits.get(m?.id); if (!f) return; copyWaits.delete(m.id); f(m.ok === true); };
 
   // Damped 1D spring, used for squash/pop.
   class Spring {
@@ -629,11 +654,11 @@
         if (!pointer.active || nowMs - pointer.last > 250) setPointer(x, y);
         pointer.active = true; pointer.last = nowMs;
       } else if (x !== pointer.x || y !== pointer.y) setPointer(x, y);
-      return !!down || list.some((o) => o.c.mover.dragging || o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y) || !!R.holoHit?.(x, y);
+      return !!down || list.some((o) => o.c.mover.dragging || o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y) || !!R.holoHit?.(x, y) || !!R.pinsHit?.(x, y);
     };
     // Linux hosts shape the window's click area from these instead of following the cursor (host.js): ptr's answer
     // for a point without moving the pointer, and the patch of screen the canvas covers now (null: nothing drawn).
-    R.hitTest = (x, y) => list.some((o) => o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y, false) || !!R.holoHit?.(x, y);
+    R.hitTest = (x, y) => list.some((o) => o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y, false) || !!R.holoHit?.(x, y) || !!R.pinsHit?.(x, y);
     R.hitBox = () => (cw && ch ? [vx, vy, cw, ch] : null);
     // On the window, not the canvas: the canvas is only as big as what's drawn, and hit areas can reach past it.
     // Clicks on other page elements (the research card) are theirs.

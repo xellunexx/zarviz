@@ -17,7 +17,7 @@
   box-shadow: 0 0 28px rgba(120, 255, 226, 0.14), 0 18px 46px rgba(0, 0, 0, 0.45);
   border-radius: 4px; overflow: hidden; pointer-events: auto; user-select: none;
   opacity: 0; transform: scale(0.95); transition: opacity .22s ease, transform .24s cubic-bezier(.2,.8,.2,1), background .2s ease, border-color .2s ease; }
-.hs.on { opacity: 1; transform: none; }
+.hs.on { opacity: var(--jarvis-opacity, 1); transform: none; }
 .hs.drag, .hs.sizing { transition: none; }
 /* Floating frameless hologram: melts chrome away so the 3D object floats naked over the desktop */
 .hs.floating { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; }
@@ -303,6 +303,11 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 
     el.append(bar, view, dock, grip);
     document.body.appendChild(el);
+    // The one policy every box follows (surface.js). What a hologram says in words is its title and its caption.
+    R.surface?.add({
+      id: 'holo', title: 'Hologram', el, move: true, opacity: 'css', close: () => closeStage('user'),
+      copy: () => [title.textContent, caption.textContent].map((t) => String(t ?? '').trim()).filter((t) => t && t !== 'HOLOSTAGE').join('\n'),
+    });
 
     // Drag header to reposition
     bar.addEventListener('pointerdown', (e) => {

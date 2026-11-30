@@ -11,6 +11,7 @@ import { askedLine, exactWords, userWordsBlock, withWords } from './quote.mjs';
 import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
+import { ACTIONS_WHERE } from './toggles.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
 export const agentsRoot = jarvisRoot;
@@ -270,6 +271,7 @@ export function claudeCodeNote({ userName = 'the user', project, access = 'edit'
   return `You are working for ${userName} in the background: their assistant Jarvis handed you this task, and ${userName} said yes to this run. Nobody reads your messages while you work, so don't ask questions; do what the brief says. Work in ${project}.${access === 'edit' ? ' Commands are off for this run (Edit files only): if the task needs them, say so in finish.' : ''} When you're done (or can't go on), call the finish tool once: outcome is one plain sentence under 90 characters; report is what you did or found, plain text under 1,200 characters, the answer first; place is the folder or file you worked on. Then stop.`;
 }
 
+const RECENT_MS = 24 * 3600_000; // "recent" for an ended agent, as in the live state above
 const LIMITS = { running: 3, local: 1, workMs: 30 * 60_000, turns: 80, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000 };
 // A Claude Code run: its own turns (no cap of ours), a build or test reports only when it ends, and coding takes longer.
 const CLAUDE_CODE_LIMITS = { ...LIMITS, workMs: 2 * 3600_000, turns: Infinity, stuckMs: 15 * 60_000 };
@@ -322,13 +324,19 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       const a = await fs.promises.readFile(path.join(dirOf, name, '.agent.json'), 'utf8').then(JSON.parse, () => null);
       if (!a?.id || agents.has(a.id) || !AGENT_TYPES.includes(a.type)) continue;
       Object.assign(a, { dir: path.join(dirOf, name), folder: name, ask: null, workFrom: null });
-      if (a.state === 'working' || a.state === 'waiting') { a.state = 'stopped'; a.reason = 'Jarvis closed'; a.ended = a.ended ?? now(); a.seen = true; a.told = true; await record(a); }
+      // Cut off by Jarvis stopping (a crash, or a close that had no time to say so): on record as interrupted, so the
+      // operator is asked at launch whether to resume it (interrupted / resume / forget below).
+      if (a.state === 'working' || a.state === 'waiting') { a.state = 'stopped'; a.reason = 'Jarvis closed'; a.ended = a.ended ?? now(); a.seen = true; a.told = true; a.interrupted = true; await record(a); }
+      // Stopped by a close that never said whether the operator decided about it (a version from before this record
+      // existed wrote "Jarvis closed" and nothing more): still cut off while it is recent (the same day the live
+      // state keeps an ended agent in view), so the restart that brings this in doesn't lose what it stopped.
+      else if (a.state === 'stopped' && a.reason === 'Jarvis closed' && a.interrupted === undefined && now() - (a.ended ?? 0) < RECENT_MS) a.interrupted = true;
       if (now() - (a.ended ?? a.started ?? 0) < 30 * 24 * 3600_000) agents.set(a.id, a);
     }
   })().catch((e) => log('agents_load', { error: String(e.message) }));
 
   const newId = () => { for (;;) { const id = `a${Math.random().toString(36).slice(2, 5)}`; if (!agents.has(id)) return id; } };
-  const actionsOff = 'File edits and commands are switched off, and agents need them. Tell the user to turn on "Allow File Edits & Commands" if they want one.';
+  const actionsOff = `File edits and commands are switched off, and agents need them. Tell the user to turn on ${ACTIONS_WHERE} if they want one.`;
 
   async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false, folder, access } = {}) {
     await loaded;
@@ -519,7 +527,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     p.beat = now();
     if (m.t === 'tick') p.event = now();
     else if (m.t === 'tool') { p.event = now(); a.tool = GLYPH[m.name] ?? null; update(a); }
-    else if (m.t === 'ui' && m.m?.kind === 'hands') ui(m.m); // an operator acting: clicks go through the overlay
+    else if (m.t === 'ui' && m.m?.kind === 'hands') {
+      // An operator acting: clicks go through the overlay. Whether it is mid-action is kept, so its "done acting" can
+      // be said for it if it dies first (finish).
+      if (typeof m.m.on === 'boolean') p.acting = m.m.on;
+      ui(m.m);
+    }
     else if (m.t === 'turn') {
       p.event = now(); a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
       if (a.turns > limitsOf(a).turns) stop(a.id, { state: 'failed', reason: `Used all its ${limitsOf(a).turns} turns` });
@@ -549,9 +562,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (procs.get(a.id) !== p) return;
     procs.delete(a.id);
     clearTimeout(p.kill);
+    // Killed while acting in another app (Stop, a timeout, a crash): its own "done acting" never comes, and until it
+    // does the overlay lets every click through, so each of its controls is dead. Said for it here.
+    if (p.acting) { p.acting = false; ui({ kind: 'hands', on: false }); }
     if (a.state === 'working' && a.workFrom) a.workMs += now() - a.workFrom;
     a.workFrom = null; a.ask = null; a.ended = now(); a.tool = null;
-    if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state !== 'done') a.result = null; }
+    if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state !== 'done') a.result = null; if (p.stopping.reason === 'Jarvis closed') a.interrupted = true; }
     else if (p.end?.ok && a.result) a.state = 'done';
     else { a.state = 'failed'; a.result = null; a.reason = p.end?.error ? one(p.end.error, 120) : `It crashed (${code ?? signal})`; }
     // A Claude Code run's cost (from its own end report) goes in its report, so the chat can say it.
@@ -579,6 +595,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function stop(id, { state = 'stopped', reason = 'Stopped by you' } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
+    // Waiting for its Start (a Claude Code run): nothing is running yet, so stopping it is ending the question. It
+    // used to fall through to "no process, nothing to do", and its row sat on "Stopping…" for good.
+    if (a && !p && a.state === 'waiting' && a.ask?.start && !a.ask.claimed) {
+      a.ask.claimed = true;
+      Object.assign(a, { state, reason, ask: null, ended: now(), told: true });
+      record(a).then(() => { tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason }); });
+      return true;
+    }
     if (!a || !p) return false;
     if (p.stopping) return true;
     p.stopping = { state, reason };
@@ -616,33 +640,65 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   };
   // A file it made, opened from its tile: only inside its folder (or a delivered copy), and a script is shown in
   // its folder instead of run.
+  // Every press on a box's open button or a file tile is answered and logged: the box shows how it went
+  // (agent-home.js). Before, an agent the manager didn't know, or an open that failed, ended in silence: nothing on
+  // screen and nothing in the log, so a dead button could not be told from a slow one.
+  const NOT_LISTED = 'This job is no longer in my list, so its folder can\'t be found from here.';
+  const answerOpen = (id, a, what, ok, reason = null) => {
+    ui({ kind: 'agents', e: { type: 'opened', agent: a ? pub(a) : { id: String(id) }, what, ok, reason } });
+    log('agent_open', { id: String(id), what, ok, reason });
+    return ok;
+  };
+  // What config.open / reveal / openUrl answered: { ok: false, error } is a failure, anything else went through.
+  const went = (r) => (r && r.ok === false ? { ok: false, reason: one(r.error || 'It would not open.', 160) } : { ok: true, reason: null });
   async function openFile(id, rel) {
+    await loaded; // a press right after a restart waits for the saved agents instead of finding none
     const a = agents.get(String(id));
-    if (!a) return false;
-    const r = String(rel ?? '');
-    const real = inside(a, path.isAbsolute(r) ? r : path.join(a.dir, r));
-    if (!real) return false;
-    const v = safety.checkOpen(real, home, { executable: await fs.promises.stat(real).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false) });
-    if (v.level === 'safe') await config.open(real); else await config.reveal(real);
-    return true;
+    if (!a) return answerOpen(id, null, 'file', false, NOT_LISTED);
+    try {
+      const r = String(rel ?? '');
+      const real = inside(a, path.isAbsolute(r) ? r : path.join(a.dir, r));
+      if (!real) return answerOpen(id, a, 'file', false, 'That file is not in this job\'s folder.');
+      const v = safety.checkOpen(real, home, { executable: await fs.promises.stat(real).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false) });
+      const w = went(v.level === 'safe' ? await config.open(real) : await config.reveal(real));
+      return answerOpen(id, a, 'file', w.ok, w.reason);
+    } catch (e) { return answerOpen(id, a, 'file', false, one(e?.message ?? e, 160)); }
   }
   // Its open button: where it worked when it said (a page, a folder, a file), else what it made.
   async function openFolder(id, { files: own = false } = {}) {
+    await loaded;
     const a = agents.get(String(id));
-    if (!a) return false;
-    const pl = own ? null : a.result?.place;
-    if (pl?.url) {
-      const v = (safety.checkLink ?? ((u) => safety.checkOpen(u, home)))(pl.url);
-      if (v.level === 'safe') { await (config.openUrl ?? config.open)(pl.url); return true; }
-    } else if (pl?.path && fs.existsSync(pl.path)) {
-      const v = safety.checkOpen(pl.path, home, { executable: await fs.promises.stat(pl.path).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false) });
-      if (v.level === 'safe') await config.open(pl.path); else await config.reveal(pl.path);
-      return true;
-    }
-    const files = path.join(a.dir, 'files');
-    await config.open((await listFiles(a.dir)).some((f) => f.startsWith('files/')) ? files : a.dir);
-    return true;
+    if (!a) return answerOpen(id, null, 'folder', false, NOT_LISTED);
+    try {
+      const pl = own ? null : a.result?.place;
+      if (pl?.url) {
+        const v = (safety.checkLink ?? ((u) => safety.checkOpen(u, home)))(pl.url);
+        if (v.level === 'safe') { const w = went(await (config.openUrl ?? config.open)(pl.url)); return answerOpen(id, a, 'page', w.ok, w.reason); }
+      } else if (pl?.path && fs.existsSync(pl.path)) {
+        const v = safety.checkOpen(pl.path, home, { executable: await fs.promises.stat(pl.path).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false) });
+        const w = went(v.level === 'safe' ? await config.open(pl.path) : await config.reveal(pl.path));
+        return answerOpen(id, a, pl.kind === 'file' ? 'file' : 'folder', w.ok, w.reason);
+      }
+      const files = path.join(a.dir, 'files');
+      const target = (await listFiles(a.dir)).some((f) => f.startsWith('files/')) ? files : a.dir;
+      if (!fs.existsSync(target)) return answerOpen(id, a, 'folder', false, 'Its folder is gone from the disk.');
+      const w = went(await config.open(target));
+      return answerOpen(id, a, 'folder', w.ok, w.reason);
+    } catch (e) { return answerOpen(id, a, 'folder', false, one(e?.message ?? e, 160)); }
   }
+  // Agents that were running when Jarvis stopped, and haven't been decided yet. resume: the same agent carries on in
+  // its own folder with its own brief. forget: the operator said no; it stays stopped.
+  const interrupted = () => [...agents.values()].filter((a) => a.interrupted === true && a.state === 'stopped').map((a) => ({ id: a.id, title: a.title, type: a.type }));
+  // (Not "resume": that name is the function above that puts a waiting agent back to work after its yes.)
+  async function resumeCut(id) {
+    await loaded;
+    const a = agents.get(String(id));
+    if (!a?.interrupted) throw new Error(`${id} wasn't cut off.`);
+    const b = await start({ type: a.type, title: a.title, brief: `${a.brief}\n\n(You were cut off when Jarvis stopped. Look at what is already in your folder and carry on from there.)`, continue: a.id });
+    a.interrupted = false;
+    return b;
+  }
+  function forget(id) { const a = agents.get(String(id)); if (!a?.interrupted) return false; a.interrupted = false; saveState(a); return true; }
   function dismiss(id) { const a = agents.get(String(id)); if (!a) return; a.seen = true; if (!procs.has(a.id)) saveState(a); }
 
   async function steer(id, message) {
@@ -721,7 +777,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   ];
 
   return {
-    tools, loaded, check, stop, answer, openFile, openFolder, dismiss, steer, report,
+    tools, loaded, check, stop, answer, openFile, openFolder, dismiss, steer, report, interrupted, resume: resumeCut, forget,
     start, get: (id) => agents.get(String(id)), list: () => [...agents.values()],
     running: () => running().length,
     news: () => agentNews([...agents.values()], { launchAt }),
@@ -729,7 +785,15 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     liveText: () => liveAgentsText([...agents.values()], { now: now(), userName }),
     // The overlay (re)loaded: it gets every agent still working, and failures not yet dismissed.
     sync: () => { for (const a of agents.values()) if (a.state === 'working' || a.state === 'waiting' || (a.state === 'failed' && !a.seen)) tell('update', a); },
-    setAllow: (on) => { for (const p of procs.values()) if (p.child.connected) p.child.send({ t: 'allow', on: !!on }); },
+    // The file-edits switch changed. Agents on Jarvis's own tools are told and refuse their next edit or command
+    // themselves. A Claude Code run works with Claude Code's own tools, which never ask the switch, so it kept
+    // editing after "off": it is stopped instead.
+    setAllow: (on) => {
+      for (const [id, p] of procs) {
+        if (p.child.connected) p.child.send({ t: 'allow', on: !!on });
+        if (!on && agents.get(id)?.type === 'claude_code') stop(id, { state: 'stopped', reason: 'File edits and commands were switched off' });
+      }
+    },
     stopAll: () => { clearInterval(watch); for (const id of procs.keys()) stop(id, { state: 'stopped', reason: 'Jarvis closed' }); },
   };
 }

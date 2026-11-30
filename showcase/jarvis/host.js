@@ -28,8 +28,20 @@
     hide: () => invoke('buddy', { msg: { on: false } }).catch(() => {}),
   };
   window.__jarvisBuddy = (m) => { Jarvis.wake?.(); Jarvis.buddy.onEvent?.(m); };
-  // handsBusy: Jarvis is acting in another app (it may take the real cursor), so clicks always go through.
-  let hot = null, cursor = null, handsBusy = false;
+  // handsBusy(): Jarvis is acting in another app (it may take the real cursor), so clicks always go through.
+  // It is a lease, not a switch. Only the matching "done" used to turn it off, so when the helper, an operator agent
+  // or the sidecar itself was killed mid-action (a timeout, a crash) the "done" never came and every control on the
+  // overlay stayed dead: Open folder, Stop, Allow, the capsule. Each sign of life (on, a step, taking the cursor)
+  // starts it again; with none, it runs out a little after the longest one action may take (120 s, tools.mjs hands).
+  const HANDS_LEASE_MS = 125_000;
+  let hot = null, cursor = null, handsUntil = 0;
+  const handsBusy = () => {
+    if (!handsUntil) return false;
+    if (performance.now() < handsUntil) return true;
+    handsUntil = 0;
+    getAgent()?.hand?.end(); // the Sidekick takes its own cursor form back, as on a normal "done"
+    return false;
+  };
   // Linux ("x11" or "wayland", set by the shell): clicks are let through by region instead (below).
   const LINUX = !!window.JARVIS_LINUX;
   const setHot = (h) => { if (!LINUX && h !== hot) { hot = h; invoke('set_hot', { hot: h }).catch(() => { hot = null; }); } };
@@ -40,12 +52,12 @@
     Jarvis.askBar?.ptr(x, y);
     Jarvis.holoStage?.ptr(x, y);
     const h = Jarvis.ptr(x, y, t);
-    setHot(h && !handsBusy && !Jarvis.game);
+    setHot(h && !handsBusy() && !Jarvis.game);
   };
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
   // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if (cursor && window.Jarvis?.ptr) setHot(Jarvis.ptr(cursor[0], cursor[1]) && !handsBusy && !Jarvis.game); }, 120);
+  if (!LINUX) setInterval(() => { if (cursor && window.Jarvis?.ptr) setHot(Jarvis.ptr(cursor[0], cursor[1]) && !handsBusy() && !Jarvis.game); }, 120);
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__jarvisGame = (on) => { if (!window.Jarvis) return; Jarvis.game = !!on; if (on) setHot(false); };
@@ -66,6 +78,8 @@
       if (bar) grown(bar);
       for (const r of Jarvis.homeRects?.() ?? []) grown(r);
       for (const r of Jarvis.holoRects?.() ?? []) grown(r);
+      const pins = Jarvis.pinsRect?.();
+      if (pins) grown(pins);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
@@ -81,6 +95,8 @@
 
   let agent = null;
   const getAgent = () => (agent ??= Jarvis.tiles?.find((t) => t.creature?.agent)?.creature.agent ?? null);
+  // Background agents still working or waiting for a yes, by id, as the sidecar last described each one.
+  const liveAgents = new Map();
 
   // ---------- typing: an input bubble, or the field beside the cursor ----------
   // The bubble (API keys, Allow/Decline, the area follow-up): a real (invisible) input collects keys, so paste, IME
@@ -471,7 +487,9 @@
       hearing = true;
       dropAutoListen();
       // Voice is a parallel conversation layer: never tear down copyable output cards (panel()), ask-bar, or an active turn.
-      if (ask && !ask.bar && !ask.trustedOnly) finishAsk(null);
+      // An Allow question open with no job running goes away as a no (it was that answer's own question). While a job
+      // runs it belongs to the job: talking must not answer it, or the job's step would be refused by a key press.
+      if (ask && !ask.bar && !ask.trustedOnly && !responding) finishAsk(null);
       if (!responding) endTalk();
       heard = null;
       listenTake++;
@@ -575,23 +593,38 @@
       if (Jarvis.notch) { Jarvis.notch.name = NAMES[m.look] ?? NAMES.jarvis; Jarvis.notch.look = m.look; }
       return;
     }
-    if (!getAgent()) return;
+    // The sidecar's answer to Copy on an output box (core.js copyText): the button that asked says how it went.
+    if (m.kind === 'copied') { Jarvis.copied?.(m); return; }
+    // Something said while a job runs, and its answer (the sidecar's side lane): shown with the pinned outputs, beside
+    // the job, so the job's own box and state are not touched.
+    if (m.kind === 'aside') { Jarvis.pins?.aside?.(m.heard, m.text); return; }
+    // Background agents, whether or not a sidekick creature is on screen (their corner and the capsule need none).
     if (m.kind === 'agents') {
       // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins.
       const a = getAgent();
-      Jarvis.agentHome?.event(m.e, { from: a.visible ? [a.pos.x, a.pos.y] : cursor });
+      Jarvis.agentHome?.event(m.e, { from: a?.visible ? [a.pos.x, a.pos.y] : cursor });
+      // The same agents in the main capsule (notch.js): what each one is doing now, with its own Cancel.
+      const ag = m.e?.agent;
+      if (ag?.id) {
+        if (ag.state === 'working' || ag.state === 'waiting') liveAgents.set(ag.id, ag); else liveAgents.delete(ag.id);
+        Jarvis.notch?.setAgents?.([...liveAgents.values()]);
+      }
       return;
     }
+    if (!getAgent()) return;
     if (m.kind === 'hands') {
       // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
       // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor.
       const hand = getAgent().hand;
+      // A step or taking the cursor is a sign of life: the lease (handsBusy above) starts again.
+      if ((m.step || m.borrow) && handsUntil) handsUntil = performance.now() + HANDS_LEASE_MS;
       if (m.step) {
         const [x, y, w, h] = m.step.bounds, o = Jarvis.origin ?? { x: 0, y: 0 }, px = x + w / 2 - o.x, py = y + h / 2 - o.y;
         // A spot on another display isn't this overlay's to show.
         if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) { hand?.begin(); hand?.at(px, py); }
       } else if (m.borrow) hand?.begin();
-      else { handsBusy = !!m.on; if (handsBusy) setHot(false); else hand?.end(); }
+      else if (m.on) { handsUntil = performance.now() + HANDS_LEASE_MS; setHot(false); }
+      else { handsUntil = 0; hand?.end(); }
       return;
     }
     if (m.kind === 'greet') { getAgent().act('wave'); return; }

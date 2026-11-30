@@ -254,6 +254,22 @@
     quitB.setAttribute('aria-pressed', 'true'); quitB.setAttribute('aria-label', 'Confirm: quit Jarvis');
     quitTimer = setTimeout(unarmQuit, 4000);
   });
+  // Minimize folds the panel down to its header bar and back; Hide puts it away until the tray icon is pressed. The
+  // panel no longer closes by itself when something else is clicked, so both are always in reach. The header moves the
+  // window (its buttons stay buttons).
+  const frameEl = document.querySelector('.frame'), minB = $('head-min');
+  const setMinimized = (on) => {
+    frameEl.classList.toggle('minimized', on);
+    minB.setAttribute('aria-pressed', String(on));
+    minB.textContent = on ? 'Restore' : 'Minimize';
+    minB.setAttribute('aria-label', on ? 'Restore panel' : 'Minimize panel');
+    invoke('panel_compact', { compact: on }).catch(() => {});
+  };
+  minB.addEventListener('click', () => setMinimized(!frameEl.classList.contains('minimized')));
+  $('head-close').addEventListener('click', () => { if (frameEl.classList.contains('minimized')) setMinimized(false); hide(); });
+  document.querySelector('.head').addEventListener('mousedown', (e) => {
+    if (e.button === 0 && e.detail === 1 && !e.target.closest('button, a, input, select')) invoke('drag_window').catch(() => {});
+  });
   function mark(page, why) {
     const b = $(`nav-${page}`);
     b.classList.toggle('flag', !!why);
@@ -1020,6 +1036,11 @@
       foot: foot(btn('Connect an app', () => act('askconnect', true), { k: 'askconnect' }), nav),
     };
   }
+  // The see-through steps offered (the sidecar keeps any value from 0.25 to 1: uiwire.mjs), and the one a saved value is nearest to.
+  const OPACITY_STEPS = [[1, 'Solid'], [0.85, '85%'], [0.7, '70%'], [0.55, '55%'], [0.4, '40%']];
+  const nearestOpacity = (v) => { const n = Number(v) > 0 ? Number(v) : 1; return OPACITY_STEPS.reduce((best, [s]) => (Math.abs(s - n) < Math.abs(best - n) ? s : best), 1); };
+  // Game mode as it is right now (the sidecar's toggles.mjs gameModeNow), said under its switch.
+  const GAME_NOW = { off: 'Now: off.', waiting: 'Now: on, waiting for a fullscreen window.', active: 'Now: active.' };
   // What I may do, and when I start.
   function generalPage() {
     return [
@@ -1028,9 +1049,14 @@
         state.notch != null ? group('Where I appear', 'Beside your cursor, or from the top of the screen.', null,
           picks('Where I appear', [['off', 'Beside the cursor'], ['drop', 'Capsule'], ...(state.notchReal ? [['spread', 'Notch']] : [])], state.notch, (x) => act(`notch_${x}`), 'notch',
             { off: 'Everything beside your cursor, as usual.', spread: 'Everything in the notch, widening sideways.', drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.' })) : null,
-        state.gameMode != null ? toggle('Game mode', 'In a fullscreen game, I move to a panel at the edge of the screen.', state.gameMode, () => act('gamemode'), 'gamemode') : null,
-        toggle('Allow file edits and commands', 'Change files and run commands', state.actions, () => act('actions'), 'actions'),
-        state.actions ? toggle('Skip Allow prompts', 'Go ahead without asking first. Blocked steps stay blocked.', state.skipAllow, () => act('skipallow'), 'skipallow') : null,
+        // Both apply to every box Jarvis shows (the capsule, bubbles, cards, the thought box and this panel), and are saved.
+        toggle('Show thought process', 'A live box with my reasoning and each step while I work. The Thoughts button on the capsule flips the same switch.', !!state.thoughts, () => act('thoughts'), 'thoughts'),
+        group('See-through', 'How solid everything I show is.', null,
+          picks('How solid everything I show is', OPACITY_STEPS, nearestOpacity(state.opacity), (v) => send({ type: 'set_opacity', value: v }), 'opacity')),
+        state.gameMode != null ? toggle('Game mode', `When a fullscreen window is in front (a game, a video), I move to a panel at the edge of the screen. ${GAME_NOW[state.gameModeNow] ?? ''}`.trim(), state.gameMode, () => act('gamemode'), 'gamemode') : null,
+        // What each switch covers and what overrides it, in the words of the sidecar's toggles.mjs (a test keeps them in step).
+        toggle('Allow file edits and commands', 'I may change files, run commands, type and click in other apps, and send background agents. Not covered by this switch: opening links and apps, connected apps, reminders and schedules. Read-only checks of Jarvis itself always work.', state.actions, () => act('actions'), 'actions'),
+        state.actions ? toggle('Skip Allow prompts', "Go ahead without asking first. Blocked steps stay blocked. Still asked every time: edits to Jarvis itself, a Claude Code run's start, coding-tool changes, installing a skill, adding a connection, connected-app actions that send, pay or delete. Switching file edits off switches this off too.", state.skipAllow, () => act('skipallow'), 'skipallow') : null,
         toggle('Allow Jarvis in-house edits', 'Ask-first approval for edits to Jarvis source, config, data, or skills. Read-only diagnostics stay on.', state.selfEdit, () => act('selfedit'), 'selfedit'),
         state.selfEdit && state.selfEditSession ? el('div', { className: 'setting' },
           el('span', {}, 'In-house edit session active', el('small', { className: 'wrap', textContent: `${state.selfEditSession.scopeRoot} · ${Math.max(1, Math.ceil((state.selfEditSession.remainingMs ?? 0) / 60000))}m left (safety policy always asks once)` })),
@@ -1362,6 +1388,8 @@
   window.__panel = (m) => {
     if (m.kind === 'state') {
       const first = !state; state = m.state;
+      // The panel obeys the same see-through setting as everything else Jarvis shows (panel.css .frame).
+      document.documentElement.style.setProperty('--jarvis-opacity', String(state.opacity ?? 1));
       if (ui.arm && !document.querySelector(`[data-k="${CSS.escape(ui.arm)}"]`)) ui.arm = null;
       render(null, first);
       if (m.state.tab) show(m.state.tab, true); // opened for a reason (asked with nothing signed in: the Model page)
@@ -1417,7 +1445,7 @@
       facts: [{ id: 'f1', text: 'Prefers short answers in the morning' }, { id: 'f2', text: 'Working on the Jarvis 1.0 launch, due end of month' }, { id: 'f3', text: 'Has a cat called Miso' }],
       commitments: [{ id: 'c1', text: 'Send the launch email', when: 'Fri 7 Nov, 10:00', overdue: false }, { id: 'c2', text: 'Book the dentist', when: 'Mon 3 Nov, 09:00', overdue: true }],
       jobs: [{ id: 'j1a2b3c', title: 'Tech news', paused: false, next: 'Thu 6 Nov, 08:00', repeat: 'weekdays', last: 'Last: Summed up 6 stories on AI chips and a Mac update', bad: false },
-        { id: 'j4d5e6f', title: 'Tidy Downloads', paused: true, next: 'Paused', repeat: 'Fri', last: "Didn't run: Allow File Edits & Commands is off", bad: true }],
+        { id: 'j4d5e6f', title: 'Tidy Downloads', paused: true, next: 'Paused', repeat: 'Fri', last: "Didn't run: Allow file edits and commands is off", bad: true }],
       skills: [{ slug: 'export-figma-frames', name: 'Export Figma frames', description: 'When they want frames out of Figma as PNGs at 2x.' },
         { slug: 'weekly-invoice', name: 'Weekly invoice', description: 'When making the Friday invoice in Numbers from the hours sheet.' }], learnSkills: true,
       connections: [{ name: 'linear', remote: true, where: 'https://mcp.linear.app/mcp', enabled: true, state: 'connected', toolCount: 23, error: null },
@@ -1496,6 +1524,9 @@
       // A look change comes back as new state, as from the sidecar, so Jarvis's reaction can be seen.
       if (args.msg?.type === 'copy_problem') setTimeout(() => window.__panel({ kind: 'copied', which: 'problem', ok: q.get('copy') !== 'fail' }), 150);
       const id = args.msg?.id ?? '';
+      // The two settings every box obeys, answered as the sidecar does (uiwire.mjs).
+      if (id === 'thoughts') { s.thoughts = !s.thoughts; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (args.msg?.type === 'set_opacity') { s.opacity = Number(args.msg.value) || 1; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

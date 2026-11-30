@@ -188,6 +188,8 @@
     el.addEventListener('pointerenter', () => { hovered = true; });
     el.addEventListener('pointerleave', () => { hovered = false; });
     document.body.append(el);
+    // The one policy every box follows (surface.js).
+    R.surface?.add({ id: 'card', title: 'Answer card', el, move: true, opacity: 'css', close: () => api.close(), copy: () => text, cancel: () => R.send?.({ type: 'cancel_turn' }) });
   };
   const paint = () => {
     raf = 0;
@@ -239,6 +241,9 @@
       clearTimeout(closeTimer);
       if (!el) build();
       const wasOpen = api.isOpen;
+      // A new answer takes the open card: the one it was showing goes to the pinned outputs (pins.js) instead of
+      // being overwritten. A card the operator closed themself kept nothing.
+      if (wasOpen && text.trim()) R.pins?.add(text, { from: 'card' });
       text = ''; streaming = true; follow = true;
       el.classList.add('busy');
       el.classList.remove('min');

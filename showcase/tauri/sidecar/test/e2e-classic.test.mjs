@@ -269,7 +269,7 @@ if (HANDS_OK) await cp('CP-11c permissions: with Allow File Edits off the brain 
   assert.deepEqual(off.map((x) => x.ok), [true, true, true, true, true, false], JSON.stringify(off.map((x) => text(x.result).slice(0, 80))));
   assert.match(off[1].result, /Owner: Eric Tech/, 'the brain is read with actions off');
   assert.match(off[2].result, /youtube\.md:2:Owner: Eric Tech/, 'and searched');
-  assert.match(off[5].result, /turn on "Allow File Edits & Commands"/, 'typing is what the switch stops, and the model is told which switch');
+  assert.match(off[5].result, /turn on "Allow file edits and commands"/, 'typing is what the switch stops, and the model is told which switch');
   assert.equal(actsNow().length, 0, 'nothing reached the hands helper');
   const on = await freshTools({ actions: true })([fill]);
   assert.ok(on[0].ok, text(on[0].result));
@@ -475,7 +475,7 @@ await cp('CP-5/CP-6 allowActions off: act_in_app and write refused with the Allo
   if (HANDS_OK) {
     const ot = (n) => off.tools.find((t) => t.name === n);
     fs.writeFileSync(handsLog, '');
-    await assert.rejects(ot('act_in_app').execute({ target: 'front', steps: [{ do: 'click', id: 1 }] }, { toolCallId: 'o2' }), /turn on "Allow File Edits & Commands"/);
+    await assert.rejects(ot('act_in_app').execute({ target: 'front', steps: [{ do: 'click', id: 1 }] }, { toolCallId: 'o2' }), /turn on "Allow file edits and commands"/);
     assert.ok(!handsCalls().some((c) => c[0] === 'act'), 'nothing reached the hands helper');
     assert.match(await ot('read_window').execute({ target: 'front' }, { toolCallId: 'o3' }), /Video \+/, 'read_window works with actions off');
     const shot = await ot('take_screenshot').execute({ target: 'front' }, { toolCallId: 'o4' });

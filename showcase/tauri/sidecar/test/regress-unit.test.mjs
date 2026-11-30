@@ -74,7 +74,7 @@ const textOf = (r) => (typeof r === 'string' ? r : (r?.content ?? []).filter((c)
   assert.ok(inReadOnly(path.join(brain, '_raw', 'sub', 'x.md'), os.homedir(), [path.join(brain, '_raw')]), 'CP-2 inReadOnly covers nested raw paths');
   // CP-2 with actions off, writing is refused with the Allow message; reading still works.
   actions = false;
-  await assert.rejects(tool('write_file').execute({ path: 'notes/off.md', content: 'x' }, ctx), /Allow File Edits & Commands/);
+  await assert.rejects(tool('write_file').execute({ path: 'notes/off.md', content: 'x' }, ctx), /Allow file edits and commands/);
   assert.match(await tool('read_file').execute({ path: 'notes/pricing.md' }, ctx), /Coaching/);
   actions = true;
   // CP-2 secrets stay off limits even inside a readable tree.
@@ -137,7 +137,7 @@ else {
 
   // CP-6 with actions off, act_in_app is refused with the Allow message and the helper never acts.
   fs.writeFileSync(log, '');
-  await assert.rejects(tool('act_in_app').execute({ target: 'Chrome', steps: [{ do: 'click_text', text: 'Video +' }] }, ctx), /turn on "Allow File Edits & Commands"/, 'CP-6 refused when actions are off');
+  await assert.rejects(tool('act_in_app').execute({ target: 'Chrome', steps: [{ do: 'click_text', text: 'Video +' }] }, ctx), /turn on "Allow file edits and commands"/, 'CP-6 refused when actions are off');
   assert.ok(!calls().some((c) => c[0] === 'act'), 'CP-6 no act reached the helper');
   // CP-6 an act_in_app made only of reading steps still reads (no refusal).
   assert.match(textOf(await tool('act_in_app').execute({ target: 'front', steps: [{ do: 'read_window' }] }, ctx)), /Video \+/);
@@ -221,7 +221,7 @@ else {
 
   // CP-8 with actions off, send_agent is refused with the Allow message.
   allow = false;
-  await assert.rejects(send.execute({ type: 'maker', title: 'Page', brief: 'Make a page.' }), /Allow File Edits & Commands/, 'CP-8 refused when actions are off');
+  await assert.rejects(send.execute({ type: 'maker', title: 'Page', brief: 'Make a page.' }), /Allow file edits and commands/, 'CP-8 refused when actions are off');
   allow = true;
 }
 

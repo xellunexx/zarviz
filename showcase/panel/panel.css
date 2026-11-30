@@ -14,6 +14,9 @@
 /* The window is transparent and so is the page; the frame is its own box (a body background would be
    painted across the whole window), so the panel can switch on and off as its own shape. */
 html, body { height: 100%; background: transparent; }
+/* The see-through setting, on the page itself: on .frame it was overridden by the frame's own opening animation
+   (which ends, and stays, at full opacity), so the panel ignored the setting. */
+body { opacity: var(--jarvis-opacity, 1); }
 .frame {
   height: 100%; display: flex; flex-direction: column; overflow: hidden;
   background:
@@ -22,7 +25,6 @@ html, body { height: 100%; background: transparent; }
   color: var(--ink);
   border: 1px solid var(--line-hi);
   transform-origin: 50% 0;
-  opacity: var(--jarvis-opacity, 1);
 }
 .frame.minimized {
   height: 86px;

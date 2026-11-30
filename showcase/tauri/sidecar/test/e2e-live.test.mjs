@@ -269,11 +269,11 @@ if (HANDS) {
     assert.equal(a[0].steps[0].text, 'Video +');
     assert.equal(a[1].steps[1].text, 'https://example.com');
     assert.equal(a[2].steps[0].direction, 'down');
-    // Allow File Edits & Commands off: the same call is refused and never reaches the helper.
+    // Allow file edits and commands off: the same call is refused and never reaches the helper.
     actionsOn = false;
     const off = await call('act_in_app', { target: 'front', steps: [{ do: 'click_text', text: 'Video +' }] });
     actionsOn = true;
-    assert.match(off.error ?? '', /Allow File Edits & Commands/);
+    assert.match(off.error ?? '', /Allow file edits and commands/);
     assert.equal(acts().length, 3, 'nothing ran while actions were off');
   });
 
@@ -374,7 +374,7 @@ if (HANDS) {
       assert.match(found.output, /youtube\.md:2:Owner: Eric Tech/, 'and searched');
       assert.match(rw.output, /What is my name\?/);
       const off = await call('act_in_app', fill);
-      assert.match(off.error ?? '', /turn on "Allow File Edits & Commands"/, 'typing is what the switch stops, and the model is told which switch');
+      assert.match(off.error ?? '', /turn on "Allow file edits and commands"/, 'typing is what the switch stops, and the model is told which switch');
       assert.equal(acts().length, 0, 'nothing reached the hands helper');
     } finally { actionsOn = true; }
     const on = await call('act_in_app', fill);

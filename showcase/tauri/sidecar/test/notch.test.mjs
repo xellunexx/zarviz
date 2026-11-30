@@ -27,7 +27,8 @@ function node(tag) {
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 500, bottom: 60, width: 500, height: 60 }),
     querySelector: (q) => (found[q] ??= node('div')), querySelectorAll: () => [], appendChild: (c) => kids.push(c), append: (...c) => kids.push(...c),
     replaceChildren(...c) { kids.length = 0; kids.push(...c); }, get children() { return kids; },
-    on: {}, addEventListener(t, f) { (this.on[t] ??= []).push(f); }, fire(t) { (this.on[t] ?? []).forEach((f) => f({})); }, animate: () => ({ cancel: noop }), getAnimations: () => [], getContext: () => new Proxy({}, { get: () => noop }),
+    on: {}, addEventListener(t, f) { (this.on[t] ??= []).push(f); }, fire(t, ev = {}) { (this.on[t] ?? []).forEach((f) => f({ stopPropagation: noop, preventDefault: noop, target: base, currentTarget: base, ...ev })); }, animate: () => ({ cancel: noop }), getAnimations: () => [], getContext: () => new Proxy({}, { get: () => noop }),
+    closest: () => null, setPointerCapture: noop, remove: noop,
     scrollHeight: 0, offsetHeight: 0, offsetWidth: 0, scrollTop: 0, clientHeight: 0,
   };
   els.push(base);
@@ -53,8 +54,11 @@ assert.equal(capsule.attrs['aria-live'], undefined, 'the capsule itself is not a
 
 R.notch.enabled = true;
 R.notch.think();
-assert.equal(R.notchHit(100, 20), false, 'thinking: clicks go to the app below');
-assert.equal(R.notchHit(100, 20, false), false);
+// While it works, the pill carries Cancel and can be dragged, so it takes clicks; everywhere else they still go to the
+// app below. (Before: a thinking capsule took no clicks at all, so there was no way to cancel or move it.)
+assert.equal(R.notchHit(100, 20), true, 'thinking: the pill takes clicks (Cancel, drag)');
+assert.equal(R.notchHit(100, 20, false), true);
+assert.equal(R.notchHit(900, 400), false, 'thinking: away from the pill, clicks go to the app below');
 R.notch.text('Hello ');
 R.notch.text('there.');
 flush();
@@ -122,3 +126,99 @@ R.notch.close(); flush(); frames();
   assert.equal(t.scrollTop, 1000, 'a new reply starts at its newest line');
 }
 console.log('notch tests: passed');
+
+// ---------- the capsule's own controls ----------
+{
+  const sent = [], rawCopies = [], artifactCopies = [];
+  // Messages are made inside the page's own context: a JSON copy compares as a plain object here.
+  R.send = (m) => sent.push(JSON.parse(JSON.stringify(m)));
+  R.copyText = (t) => { rawCopies.push(t); };
+  R.copyArtifact = (t) => { artifactCopies.push(t); };
+  const q = (s) => capsule.querySelector(s);
+  R.notch.close(); flush(); frames();
+
+  // Background agents show in the capsule by themselves: what each is doing, and a Cancel of its own.
+  R.notch.setAgents([{ id: 'a1', title: 'Landing page', state: 'working', step: 'Writing the page' }, { id: 'a2', title: 'Research', state: 'waiting', ask: { question: 'Delete the old notes?' } }]);
+  frames();
+  assert.equal(R.notch.active, true, 'agents bring the capsule out without a turn running');
+  const strip = q('.nc-agents');
+  assert.equal(strip.hidden, false);
+  assert.equal(strip.children.length, 2, 'one row each');
+  const [row1, row2] = strip.children;
+  const texts = (row) => row.children[1].children.map((c) => c.textContent).join('');
+  assert.equal(texts(row1), 'Landing page · Writing the page');
+  assert.equal(texts(row2), 'Research · Waiting for your OK');
+  assert.equal(q('.nc-label').textContent, '2 agents working', 'the pill says so');
+
+  // Its status moves on: the same row and the same Cancel button, updated in place (they used to be rebuilt on every
+  // re-fit, which swapped the button out from under a press).
+  const cancel1 = row1.children[2];
+  R.notch.setAgents([{ id: 'a1', title: 'Landing page', state: 'working', step: 'Checking the links' }, { id: 'a2', title: 'Research', state: 'waiting' }]);
+  frames(5);
+  assert.equal(strip.children[0], row1, 'the row is kept');
+  assert.equal(strip.children[0].children[2], cancel1, 'and so is its Cancel button');
+  assert.equal(texts(row1), 'Landing page · Checking the links');
+
+  // Cancel on a row stops that agent, and only that agent.
+  cancel1.fire('click');
+  assert.deepEqual(sent, [{ type: 'agent_stop', id: 'a1' }]);
+  assert.equal(cancel1.textContent, 'Stopping…');
+  assert.equal(cancel1.disabled, true);
+
+  // Cancel on the capsule stops the running answer through the sidecar's Stop, and leaves the agents alone.
+  sent.length = 0;
+  q('.nc-btn-stop').fire('click');
+  assert.deepEqual(sent, [{ type: 'cancel_turn' }], 'one message: the answer, not every agent');
+  sent.length = 0;
+  q('.nc-rbtn-stop').fire('click');
+  assert.deepEqual(sent, [{ type: 'cancel_turn' }], 'the pill\'s Cancel does the same');
+
+  // One ends: its row goes, the other stays.
+  R.notch.setAgents([{ id: 'a2', title: 'Research', state: 'working', step: 'Reading' }]);
+  frames();
+  assert.equal(strip.children.length, 1);
+  assert.equal(strip.children[0], row2);
+  assert.equal(q('.nc-label').textContent, '1 agent working');
+  // The last one ends: the strip is gone.
+  R.notch.setAgents([]);
+  frames();
+  assert.equal(strip.hidden, true);
+  assert.equal(strip.children.length, 0);
+
+  // Copy on the output copies what was made (the artifact picker); Copy on the thought log copies the log as it is.
+  sent.length = 0;
+  R.notch.text('Here it is:\n\n```\nnpm test\n```'); frames();
+  q('.nc-btn-copy').fire('click');
+  assert.deepEqual(artifactCopies, ['Here it is:\n\n```\nnpm test\n```'], 'the reply goes to the artifact picker');
+  R.notch.setThoughts(true);
+  R.notch.recordTool('searching the web');
+  R.notch.recordThought('First idea:\n\nsecond idea');
+  frames();
+  q('.nc-btn-copy-thoughts').fire('click');
+  assert.equal(rawCopies.length, 1, 'the thought log is copied as it is');
+  assert.match(rawCopies[0], /searching the web/);
+  assert.match(rawCopies[0], /First idea:\n\nsecond idea/, 'nothing picked out of it');
+
+  // The thought-process toggle tells the sidecar, which saves it (uiwire.mjs).
+  sent.length = 0;
+  q('.nc-btn-thoughts').fire('click');
+  assert.deepEqual(sent, [{ type: 'set_thoughts', on: false }]);
+  assert.equal(R.notch.thoughtsShown, false);
+
+  // Talking while a job runs: the pill listens, and the reply being written is not cleared or split.
+  R.notch._busy = () => true;
+  R.notch.text(' and it keeps going'); frames();
+  const beforeListen = q('.nc-text').children.map((c) => c.textContent).join('\n');
+  R.notch.listen(); frames();
+  assert.equal(capsule.dataset.mode, 'listen', 'the pill says it is listening');
+  assert.equal(q('.nc-text').children.map((c) => c.textContent).join('\n'), beforeListen, 'the reply in the box is untouched');
+  R.notch.text(', word after word'); frames();
+  assert.ok(q('.nc-text').children.map((c) => c.textContent).join('\n').startsWith(beforeListen), 'and goes on from where it was');
+  R.notch._busy = () => false;
+
+  // Close on the output box takes the output away for good, whatever else is going on.
+  R.notch.text(' more'); frames();
+  q('.nc-btn-close').fire('click'); flush(); frames();
+  assert.equal(q('.nc-text').textContent, '', 'closed: the text is gone');
+  console.log('notch controls tests: passed');
+}
