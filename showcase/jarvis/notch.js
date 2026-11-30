@@ -860,11 +860,16 @@
       render(); show();
       return {
         select: (i) => [...choicesEl.querySelectorAll('button')].forEach((b, j) => b.classList.toggle('sel', j === i)),
-        close: () => {
+        close: (outcome) => {
           if (st.prompt !== me) return; // already answered, or the capsule went away
           st.prompt = null; choicesEl.hidden = true;
           st.text = st.reply ?? ''; st.reply = null; render();
-          if (R.notch._busy?.()) R.notch.think(); else if (!st.text) close(); else { setMode('done', ''); linger(); }
+          // An answered prompt says so: the chosen word stays on the status line until the turn's next beat
+          // takes over, so the operator sees the decision land instead of the box just mutating.
+          if (outcome) { setMode('done', String(outcome)); if (!R.notch._busy?.()) linger(); }
+          else if (R.notch._busy?.()) R.notch.think();
+          else if (!st.text) close();
+          else { setMode('done', ''); linger(); }
         },
         set() {}, focus() {},
       };

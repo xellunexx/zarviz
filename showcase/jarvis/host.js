@@ -109,7 +109,9 @@
     if (label != null) field.setAttribute('aria-label', label);
     field.blur(); field.value = '';
     typing(false);
-    h.close();
+    // Which choice was picked, in its visible words: the capsule flashes it so the answer visibly lands.
+    const ci = ask0.choices ? (ask0.choiceValues ? ask0.choiceValues.indexOf(text) : (text === 'yes' ? 0 : -1)) : -1;
+    h.close(ci >= 0 ? ask0.choices[ci] : null);
     if (id) send({ type: 'answer', id, text, ...(trusted ? { trusted: true } : {}) });
     // A typed request: the capsule comes out now, not when the brain gets round to starting the turn.
     if (id && text && ask0?.bar && notchOn()) N().begin();

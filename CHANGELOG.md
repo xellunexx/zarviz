@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed (after 6064d56)
+- **Approval answers visibly land in the capsule instead of the prompt simply mutating into whatever state came next.**
+  The close path now carries the chosen visible answer through, and the capsule holds it briefly before the turn's
+  normal status takes over. Measured: `host.js` and `notch.js` pass `node --check`; the visual result is not measured
+  because the release UI was not rebuilt and restarted in this session.
+
 ### Added (after 109bbe4)
 - **Jarvis can now inspect its own program read-only, and in-house edits need the operator's yes.** Until now the
   safety layer treated even read-only access to Jarvis's own code, logs, crash dumps, PDBs and build artifacts as
