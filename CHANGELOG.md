@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added (after 109bbe4)
+- **Jarvis can now inspect its own program read-only, and in-house edits need the operator's yes.** Until now the
+  safety layer treated even read-only access to Jarvis's own code, logs, crash dumps, PDBs and build artifacts as
+  self-modification, so crash diagnosis and self-maintenance were slow or impossible, and the agent rediscovered
+  local tools on every prompt.
+  - **Effect-based operation classes** in `safety.mjs`: `self_read`, `self_execute_readonly`, `self_write`,
+    `external_write`. Reads of source, logs, crash dumps, PDBs, build artifacts and git state pass through the
+    audited path; every mutation of Jarvis's own files still requires approval. Measured: read-only crash-dump and
+    PDB inspection went from blocked to allowed (13.27 ms).
+  - **Operator approval gate for in-house edits** (`selfedit.mjs`): ask-first by default, once or session scope,
+    expiry, policy-epoch invalidation, audit log. Trusted operator input only — the agent cannot click or type its
+    own approval, and Skip Allow never counts. A setting on the General page ("Allow Jarvis in-house edits") turns
+    it on. If the safety policy itself changes, existing grants die with it.
+  - **Machine-local capability registry** (`capabilities.mjs`): scan once, cache, validate on use, negative-cache
+    missing tools, manual refresh. Measured warm lookup 0.20 ms against 331.83 ms cold discovery for
+    Python/Node/Git. Machine-local, never committed, secrets stripped.
+  - **Project knowledge cache** (`projectmap.mjs`): roots, safety architecture files with hashes, build/test
+    commands, helper binaries, logs and crash artifacts, incremental invalidation. Measured: locating `safety.mjs`
+    11.45–31.79 ms down to 0.82 ms; latest-log tail 252.19 ms down to 5.61 ms.
+  - Wired through `tools.mjs`, `sidekick.mjs`, `mcp.mjs`, `codetools.mjs`, the UI trust path, hands-win `logic.rs`
+    and macOS `hands/main.swift` (the macOS side is not measured on Windows). Tests: `safety` (+134 lines),
+    `selfedit`, `capabilities`, `projectmap`.
+  - **Known remaining gap, measured on the first evening:** read-only operations that name the running executable
+    path or the Data folder are still refused by a conservative guard — the classifier does not yet reach every
+    read-only surface, and a read can be misread as an intent to change. Fix in progress.
+
 ### Added (after 8f1e12c)
 - **Jarvis can hand work to your own Claude Code and to Antigravity, after your yes for each run.** Until now it used
   Claude Code only as its brain ("Sign in with Claude"), with Jarvis's tools; your Claude Code's own tools, skills,
