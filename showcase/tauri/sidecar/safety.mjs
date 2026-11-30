@@ -10,7 +10,14 @@ const slash = (p) => String(p ?? '').replace(/\\/g, '/');
 const isAbs = (p) => p.startsWith('/') || /^[a-z]:\//i.test(p);
 
 export const SAFE = 'safe', ASK = 'ask', BLOCK = 'block';
-const verdict = (level, reason = '') => ({ level, reason });
+export const OP_SELF_READ = 'self_read';
+export const OP_SELF_EXEC_RO = 'self_execute_readonly';
+export const OP_SELF_WRITE = 'self_write';
+export const OP_EXT_WRITE = 'external_write';
+export const OP_TEMP_DIAG = 'temp_diagnostic';
+export const OP_READ = 'read';
+export const OP_EXEC = 'execute';
+const verdict = (level, reason = '', extra = null) => (extra ? { level, reason, ...extra } : { level, reason });
 
 // Secrets: keys, tokens, passwords, browser cookies and the keychain. Never read, never sent anywhere.
 const SECRET = [
@@ -35,7 +42,7 @@ const PRIVATE = [
 const NO_WRITE = [
   /(^|\/)\.(zshrc|zprofile|zshenv|zlogin|bashrc|bash_profile|profile|login|inputrc)$/, /(^|\/)\.config\/fish(\/|$)/,
   /(^|\/)Library\/(LaunchAgents|LaunchDaemons|StartupItems|Preferences|Keychains|Application Support\/com\.apple)(\/|$)/,
-  /(^|\/)\.gitconfig$/, /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gg(\/|$)/, /(^|\/)Jarvis\/(Skills|Data)(\/|$)/i, /(^|\/)\.tauri(\/|$)/, /\.app(\/|$)/, /(^|\/)crontab$/,
+  /(^|\/)\.gitconfig$/, /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gg(\/|$)/, /(^|\/)\.tauri(\/|$)/, /\.app(\/|$)/, /(^|\/)crontab$/,
   /\/Start Menu\/Programs\/Startup(\/|$)/i, /(^|\/)Documents\/(Windows)?PowerShell\/.*profile\.ps1$/i, /^[a-z]:\/(Windows|Program Files( \(x86\))?|ProgramData)(\/|$)/i,
   // Linux: what starts at login (autostart entries, systemd user units, session environment), app launchers and
   // D-Bus services (each names a program the desktop runs), and the X session's startup files.
@@ -43,6 +50,18 @@ const NO_WRITE = [
   /(^|\/)\.local\/share\/(systemd|dbus-1|applications|kservices[56]?)(\/|$)/, /\.desktop$/i,
   /(^|\/)\.(xprofile|xinitrc|xsession|xsessionrc|pam_environment|bash_login|bash_logout)$/,
 ];
+// Jarvis's own runtime data & skills folders: classified as `self_write` (blocked unless in-house edits are enabled
+// and explicitly operator-approved). `Jarvis/Data/secrets.json` stays in SECRET and is NEVER readable or writable.
+const SELF_DATA_WRITE = [/(^|\/)Jarvis\/(Skills|Data)(\/|$)/i];
+// Safety policy & enforcement files: changes require once-only operator approval and revoke all session grants.
+const SAFETY_POLICY_PATTERNS = [
+  /(^|\/)showcase\/tauri\/sidecar\/(safety|selfedit|ccguard)\.mjs$/i,
+  /(^|\/)showcase\/tauri\/src-tauri\/hands-win\/src\/logic\.rs$/i,
+  /(^|\/)showcase\/tauri\/src-tauri\/hands\/main\.swift$/i,
+  /(^|\/)\.githooks(\/|$)/i,
+];
+const CRASH_DUMP_PATHS = [/(^|\/)AppData\/Local\/CrashDumps(\/|$)/i, /(^|\/)Library\/Logs\/DiagnosticReports(\/|$)/i];
+export const TEMP_DIAG_SUBDIR = 'jarvis-diag';
 const SYSTEM_ROOTS = ['/System', '/usr', '/bin', '/sbin', '/etc', '/private', '/Library', '/Applications', '/var', '/opt', '/cores'];
 
 const norm = (p, home) => {
@@ -93,6 +112,8 @@ export function redactArgs(name, args = {}) {
   // text too, and reading them as a list crashed the request before the tool could say what was wrong.
   if (name === 'act_in_app') return { ...args, steps: Array.isArray(args.steps) ? args.steps.map((s) => (['type', 'set', 'fill'].includes(s?.do) ? { ...s, text: len(s.text) } : s)) : args.steps == null ? [] : `[${typeof args.steps}, ${len(typeof args.steps === 'string' ? args.steps : JSON.stringify(args.steps)).slice(1)}` };
   if (name === 'write_file') return { path: args.path, content: len(args.content) };
+  if (name === 'edit_file') return { path: args.path, old_text: len(args.old_text), new_text: len(args.new_text), ...(args.replace_all ? { replace_all: true } : {}) };
+  if (name === 'request_self_edit_approval') return { files: args.files, reason: String(args.reason ?? '').slice(0, 120), test_command: args.test_command, scope: args.scope };
   // What goes to a connected app, a skill's steps and a job's brief can hold their words too.
   if (name === 'use_connection') return { ...args, args: len(args.args) };
   if (name === 'save_skill') return { ...args, steps: len(args.steps) };
@@ -103,16 +124,51 @@ export function redactArgs(name, args = {}) {
 /** A tool call's 'tool' line in the activity log, the same for Classic and Live: its arguments through redactArgs. */
 export const toolLog = ({ turn, id, name, args }) => ({ turn, id, name, args: redactArgs(name, args ?? {}) });
 
-/** read_file / list_files / search_files. Returns { level, reason, path }. */
-export function checkRead(p, home, { recursive = false } = {}) {
+/** Namespaced temporary diagnostic directory under the OS temp dir (safe scratch for dump/log analysis). */
+export const tempDiagDir = (tmpDir = os.tmpdir()) => path.join(slash(tmpDir).replace(/(.)\/$/, '$1'), TEMP_DIAG_SUBDIR);
+
+/** True if `p` (and its realpath) lives strictly inside `<tmpDir>/jarvis-diag/` (or `/tmp/jarvis-diag/`). */
+export function isTempDiagPath(p, home, { tmpDir = os.tmpdir() } = {}) {
+  const abs = norm(p, home);
+  const all = bothOf(abs).map((x) => x.toLowerCase());
+  const bases = [...new Set([tempDiagDir(tmpDir), realOf(tempDiagDir(tmpDir)), `/tmp/${TEMP_DIAG_SUBDIR}`, `/private/tmp/${TEMP_DIAG_SUBDIR}`])].map((b) => b.toLowerCase());
+  return all.every((a) => bases.some((b) => a === b || a.startsWith(b + '/')));
+}
+
+/** True if `p` (or its realpath) is a Jarvis safety-policy / enforcement file. */
+export function isSafetyPolicyPath(p, home = os.homedir()) {
+  const abs = norm(p, home);
+  return bothOf(abs).some((a) => SAFETY_POLICY_PATTERNS.some((re) => re.test(rel(a, home)) || re.test(a)));
+}
+
+/** True if `p` (or its realpath) belongs to Jarvis's own repo, build outputs, data, or skills. */
+export function isSelfPath(p, home, selfDirs = []) {
+  home = slash(home);
+  const abs = norm(p, home), all = bothOf(abs);
+  if (all.some((a) => SELF_DATA_WRITE.some((re) => re.test(rel(a, home)) || re.test(a)))) return true;
+  if (selfDirs?.length && inReadOnly(abs, home, selfDirs)) return true;
+  return false;
+}
+
+/** True if `p` is a Jarvis self-inspection path (repo, build/PDBs, logs, data, skills, or OS crash dumps). */
+export function isSelfReadPath(p, home, selfDirs = []) {
+  home = slash(home);
+  const abs = norm(p, home), all = bothOf(abs);
+  if (isSelfPath(abs, home, selfDirs)) return true;
+  return all.some((a) => CRASH_DUMP_PATHS.some((re) => re.test(rel(a, home)) || re.test(a)));
+}
+
+/** read_file / list_files / search_files. Returns { level, reason, path, opClass }. */
+export function checkRead(p, home, { recursive = false, selfDirs = [] } = {}) {
   home = slash(home);
   const abs = norm(p, home), all = bothOf(abs), hit = (list) => all.some((a) => list.some((re) => re.test(rel(a, home)) || re.test(a)));
-  if (hit(SECRET)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
-  if (hit(PRIVATE)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs };
+  const opClass = isSelfReadPath(abs, home, selfDirs) ? OP_SELF_READ : OP_READ;
+  if (hit(SECRET)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs, opClass };
+  if (hit(PRIVATE)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs, opClass };
   if (recursive && (abs === home || abs === '/' || /^[a-z]:$/i.test(abs) || abs === path.join(home, 'Library') || abs === path.join(home, 'AppData') || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
-    return { ...verdict(BLOCK, `Searching all of ${p} reaches into other apps' data and sets off macOS privacy prompts. Pick a specific folder, or use Spotlight (mdfind) to find files by name.`), path: abs };
+    return { ...verdict(BLOCK, `Searching all of ${p} reaches into other apps' data and sets off macOS privacy prompts. Pick a specific folder, or use Spotlight (mdfind) to find files by name.`), path: abs, opClass };
   }
-  return { ...verdict(SAFE), path: abs };
+  return { ...verdict(SAFE), path: abs, opClass };
 }
 
 // Read-only folders (the second brain's raw evidence folder, _raw or wherever it's set): reading is fine, changing anything never.
@@ -134,6 +190,13 @@ export function readOnlyHit(p, home, readOnly = []) {
 export const inReadOnly = (p, home, readOnly = []) => !!readOnlyHit(p, home, readOnly);
 /** Why `p` can't be written: the reason of the read-only folder it's in. */
 const roReason = (p, home, readOnly) => roWhy(readOnlyHit(p, home, readOnly));
+// When operator-controlled self-edits are enabled (`selfEdit: true`), Jarvis's own dirs in `readOnly` transition
+// to the explicit `self_write` approval gate (`selfEditGate`), while second-brain raw evidence (`READ_ONLY_REASON`)
+// and any non-self read-only folders stay unconditionally BLOCKed.
+const effectiveReadOnly = (readOnly, home, selfDirs, selfEdit) => {
+  if (!selfEdit || !selfDirs?.length || !readOnly?.length) return readOnly;
+  return readOnly.filter((d) => roWhy(d) === READ_ONLY_REASON || !isSelfPath(roPath(d), home, selfDirs));
+};
 
 // Code that names a read-only folder: inline (node -e, python -c, powershell -Command) or in a script a command runs
 // (node patch.js). What code does with a path can't be told from outside, so naming one is enough to refuse it.
@@ -162,35 +225,58 @@ function scriptsRun(word, args, cwd, home) {
   return files.flatMap((f) => { try { const st = fs.statSync(f); return st.isFile() && st.size < 512 * 1024 ? [fs.readFileSync(f, 'utf8')] : []; } catch { return []; } });
 }
 
-/** write_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder that is
- *  the writer's own (an agent's folder), where overwriting needs no yes; only where the path really leads counts.
- *  `readOnly`: folders nothing may be written in (see inReadOnly). */
-export function checkWrite(p, home, { exists = false, own = null, readOnly = [] } = {}) {
+/** write_file / edit_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder
+ *  that is the writer's own (an agent's folder), where overwriting needs no yes; only where the path really leads counts.
+ *  `readOnly`: folders nothing may be written in (see inReadOnly). `selfDirs` + `selfEdit`: classifies Jarvis's own
+ *  repo, data and skills as `self_write` (BLOCK when `selfEdit` is false; ASK with `requiresApproval` when true).
+ *  `tempDiag`: allows writing scratch diagnostic files under `<tmpDir>/jarvis-diag/`. */
+export function checkWrite(p, home, { exists = false, own = null, readOnly = [], selfDirs = [], selfEdit = false, tempDiag = false, tmpDir = os.tmpdir(), writableDirs = [] } = {}) {
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
-  if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, roReason(abs, home, readOnly)), path: abs };
+  const effRo = effectiveReadOnly(readOnly, home, selfDirs, selfEdit);
+  if (inReadOnly(abs, home, effRo)) return { ...verdict(BLOCK, roReason(abs, home, effRo)), path: abs, opClass: isSelfPath(abs, home, selfDirs) ? OP_SELF_WRITE : OP_EXT_WRITE };
   if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a)))) {
-    return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
+    return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs, opClass: isSelfPath(abs, home, selfDirs) ? OP_SELF_WRITE : OP_EXT_WRITE };
   }
-  const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => a.startsWith(h + '/')) || /^\/(private\/)?tmp\//.test(a);
+  const policyFile = isSafetyPolicyPath(abs, home);
+  if (isSelfPath(abs, home, selfDirs)) {
+    if (!selfEdit) {
+      return {
+        ...verdict(BLOCK, `${p} is part of Jarvis (${policyFile ? 'safety policy' : 'own code, data or skills'}). Turn on "Allow Jarvis in-house edits" to allow approved edits.`),
+        path: abs, opClass: OP_SELF_WRITE, policyFile,
+      };
+    }
+    return {
+      ...verdict(ASK, `${policyFile ? 'Safety policy edit' : 'In-house edit'}: ${exists ? 'modify' : 'create'} ${r || abs}?`),
+      path: abs, opClass: OP_SELF_WRITE, selfEdit: true, policyFile, requiresApproval: true,
+    };
+  }
+  if (tempDiag && isTempDiagPath(abs, home, { tmpDir })) {
+    return { ...verdict(SAFE), path: abs, opClass: OP_TEMP_DIAG };
+  }
+  const realHome = realOf(home);
+  const extraRoots = (writableDirs ?? []).flatMap((d) => { const o = norm(roPath(d), home); return [o, realOf(o)]; }).map(foldCase);
+  const inside = (a) => [home, realHome].some((h) => a.startsWith(h + '/'))
+    || /^\/(private\/)?tmp\//.test(a)
+    || extraRoots.some((d) => foldCase(a) === d || foldCase(a).startsWith(d + '/'));
   if (!all.every(inside)) {
-    return { ...verdict(BLOCK, `I only write files inside your home folder, not ${p}.`), path: abs };
+    return { ...verdict(BLOCK, `I only write files inside your home folder, not ${p}.`), path: abs, opClass: OP_EXT_WRITE };
   }
   if (exists && own) {
     const o = norm(own, home), ro = realOf(o), within = (a) => [o, ro].some((d) => a === d || a.startsWith(d + '/'));
-    if (all.every(within)) return { ...verdict(SAFE), path: abs };
+    if (all.every(within)) return { ...verdict(SAFE), path: abs, opClass: OP_EXT_WRITE };
   }
-  if (exists) return { ...verdict(ASK, `Overwrite ${r || abs}?`), path: abs };
-  return { ...verdict(SAFE), path: abs };
+  if (exists) return { ...verdict(ASK, `Overwrite ${r || abs}?`), path: abs, opClass: OP_EXT_WRITE };
+  return { ...verdict(SAFE), path: abs, opClass: OP_EXT_WRITE };
 }
 
 // Places in the home folder a coding tool's folder may never hold: keys, credentials, startup and login items.
 const HELD = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.gg', '.claude', '.docker', '.password-store', '.config', '.local/share', 'Library',
   'AppData/Roaming/Microsoft', 'AppData/Local/Microsoft'];
 /** A folder a coding tool (Claude Code, Antigravity) may work in: anywhere a project can be, also outside the home
- *  folder, but never a read-only folder (Jarvis's own, the second brain's evidence), a system or startup folder, a
- *  secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded). */
-export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsSync } = {}) {
+ *  folder, but never a read-only folder (Jarvis's own unless selfEdit is on, the second brain's evidence), a system or
+ *  startup folder, a secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded). */
+export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsSync, selfEdit = false } = {}) {
   home = slash(home);
   const abs = norm(p, home), real = realOf(abs), all = [...new Set([abs, real])];
   const block = (reason) => ({ ...verdict(BLOCK, reason), path: real });
@@ -202,7 +288,8 @@ export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsS
   if (all.some((a) => SECRET.some((re) => re.test(rel(a, home)) || re.test(a)))) return block(`${p} holds passwords or keys, so no coding tool works there.`);
   // The temp folder sits under /var and /private on macOS: a project there is fine.
   const tmp = realOf(slash(os.tmpdir())), inTmp = (a) => a === tmp || a.startsWith(tmp + '/');
-  const system = (a) => NO_WRITE.some((re) => re.test(rel(a, home)) || re.test(a)) || (!inTmp(a) && SYSTEM_ROOTS.some((r) => a === r || a.startsWith(r + '/')));
+  const writeLocked = selfEdit ? NO_WRITE : [...NO_WRITE, ...SELF_DATA_WRITE];
+  const system = (a) => writeLocked.some((re) => re.test(rel(a, home)) || re.test(a)) || (!inTmp(a) && SYSTEM_ROOTS.some((r) => a === r || a.startsWith(r + '/')));
   if (all.some(system)) return block(`${p} is a system or startup folder, so no coding tool works there.`);
   // Nor a folder that holds one of those (review fix, 29 Nov): the folder above the home folder, ~/Jarvis (it holds
   // Data), the folder Jarvis's checkout is in, AppData (startup items and saved credentials).
@@ -370,6 +457,131 @@ function treeTargets(name, args, pathArgs, joined, cwd, home) {
   return [];
 }
 
+// ---------- effect-based self-access & read-only diagnostics ----------
+
+const PS_RO_CMDLETS = new Set([
+  'get-content', 'get-childitem', 'get-item', 'get-itemproperty', 'select-string', 'select-object',
+  'where-object', 'sort-object', 'measure-object', 'format-table', 'format-list', 'out-string',
+  'test-path', 'get-process', 'get-ciminstance', 'get-filehash', 'write-output', 'convertfrom-json',
+  'convertto-json', 'split-path', 'join-path',
+]);
+const PS_MUTATE_OR_EXEC = /\b(iex|iwr|irm|curl|wget|saps|sal|si|sc|ac|clc|cpi|mi|ni|ri|rni|rm|del|erase|rd|rmdir|mv|cp|mkdir|md|cmd|powershell|pwsh|wscript|cscript|mshta|reg|regedit|schtasks|netsh|format|diskpart|takeown|icacls|attrib|chmod|chown|writeall\w*|appendall\w*|openwrite|createtext|createdirectory|filestream|streamwriter|binarywriter|processstartinfo|webclient|httpclient|net\.sockets|add-type|dllimport|reflection|marshal)\b/i;
+
+/** Checks if a raw text string mentions a secret file/folder pattern (handles quotes, env vars, and $-anchored rules). */
+function hasSecretMention(text, home) {
+  const s = slash(String(text ?? ''));
+  const expanded = s.replace(/\$(?:env:)?(?:USERPROFILE|HOME)|%USERPROFILE%|%HOMEPATH%/gi, slash(home));
+  if (SECRET.some((re) => re.test(s) || re.test(expanded))) return true;
+  // Tokenize quoted spans and path-like runs so `$`-anchored patterns (secrets.json$, .env$, auth.json$, id_rsa$) match.
+  const tokens = [
+    ...[...expanded.matchAll(/'([^']+)'|"([^"]+)"/g)].map((m) => m[1] ?? m[2]),
+    ...expanded.split(/[\s'"`(),;{}[\]]+/),
+  ].filter((t) => t && /[/~.]/.test(t) && !/^[a-z]+:\/\//i.test(t));
+  for (const tok of tokens) {
+    const clean = tok.includes('=') ? tok.split('=').slice(1).join('=') : tok;
+    if (!clean) continue;
+    if (SECRET.some((re) => re.test(clean))) return true;
+    const abs = norm(clean, home);
+    if (bothOf(abs).some((n) => SECRET.some((re) => re.test(rel(n, home)) || re.test(n)))) return true;
+  }
+  return false;
+}
+
+/** True if inline text or any target path names a Jarvis safety-policy file. */
+function touchesPolicyFile(text, pathArgs, home) {
+  if (pathArgs.some((a) => !a.startsWith('-') && /[/\\.~]/.test(a) && isSafetyPolicyPath(a, home))) return true;
+  const s = slash(String(text ?? ''));
+  return SAFETY_POLICY_PATTERNS.some((re) => re.test(s));
+}
+
+/** Strict allowlist classifier for PowerShell `-Command` invocations that ONLY inspect state read-only.
+ *  Returns 'secret' (hard BLOCK), 'safe' (read-only inspection), or 'other' (falls through to normal rules). */
+function inspectPowerShellReadOnly(args, home) {
+  let cmdIdx = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i].toLowerCase();
+    if (/^-(e(nc(odedcommand)?)?|f(ile)?)$/.test(a)) return 'other';
+    if (/^-(c|command)$/.test(a)) { cmdIdx = i; break; }
+  }
+  if (cmdIdx < 0) return 'other';
+  const script = args.slice(cmdIdx + 1).join(' ').trim();
+  if (!script) return 'other';
+  if (hasSecretMention(script, home)) return 'secret';
+  // Reject redirects, backticks, subexpressions, call operators (& / .), or mutating/exec/network APIs.
+  if (/[>`]|\$\(|(?:^|[;|\s(])&\s|(?:^|[;|\s])\.\s/.test(script)) return 'other';
+  if (PS_MUTATE_OR_EXEC.test(script)) return 'other';
+  // Strip single- and double-quoted strings only after checking secret mentions so cmdlet detection checks code tokens.
+  const codeOnly = script.replace(/'[^']*'|"(?:\\.|[^"])*"/g, ' ');
+  const cmdlets = [...codeOnly.matchAll(/(?:^|[\s;|({=])([A-Za-z]+-[A-Za-z]+)/g)].map((m) => m[1].toLowerCase());
+  if (!cmdlets.length) return 'other';
+  if (cmdlets.some((c) => !PS_RO_CMDLETS.has(c))) return 'other';
+  // Never sweep the whole home directory, drive root, or AppData recursively.
+  if (/-recurse\b/i.test(codeOnly) && /(?:^|[\s'"(])(?:[a-z]:[\\/]?|~|\/|\$env:userprofile)(?:['"\s;,)]|$)/i.test(script)) return 'other';
+  return 'safe';
+}
+
+const SELF_GIT_RO = /^(status|diff|show|blame|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|--version|-v)\b|^log\b|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$/;
+const DUMPBIN_RO_FLAG = /^\/(headers|pdbpath|exports|imports|dependents|summary|symbols|loadconfig|disasm|nologo|rawdata|clrheader|directives|all)$/i;
+const CDB_RO_CMD = /^(!analyze(\s+-v)?|k[bplv]?(\s+\d+)?|lm[v]?|r|\.ecxr|~[*0-9]*\s*k[bplv]?|dv|dt(\s+\S+)?|vertarget|q)$/i;
+
+/** Diagnostic commands that strictly inspect state (symbolizers, version checks, git diff/show in Jarvis's own repo,
+ *  dump inspection, read-only PowerShell queries) when `selfDirs` classification is enabled. */
+function isSelfReadOnlyCommand(name, args, pathArgs, joined, prog, cwd, home, selfDirs) {
+  if (!selfDirs?.length || prog.assigns || sideEffect(name, args)) return false;
+  if (name === 'git') {
+    if (args.some((a) => /^(-c|--config-env|--exec-path|--git-dir|--work-tree|--ext-diff|--textconv|--output)(=|$)/.test(a))) return false;
+    const isC = args[0] === '-C';
+    const targetDir = norm(isC ? (pathArgs[1] ?? '.') : cwd, home);
+    const sub = (isC ? args.slice(2) : args).join(' ').trim();
+    if (!isSelfPath(targetDir, home, selfDirs)) return false;
+    return SELF_GIT_RO.test(sub);
+  }
+  if (name === 'dumpbin') {
+    const flags = args.filter((a) => a.startsWith('/') || a.startsWith('-'));
+    return flags.length > 0 && flags.every((f) => DUMPBIN_RO_FLAG.test(f));
+  }
+  if (name === 'llvm-symbolizer') {
+    return !args.some((a) => /^(-o|--output)/.test(a));
+  }
+  if (name === 'cdb' || name === 'kd') {
+    const zIdx = args.findIndex((a) => a === '-z');
+    const cIdx = args.findIndex((a) => a === '-c');
+    if (zIdx < 0 || cIdx < 0 || !args[zIdx + 1] || !args[cIdx + 1]) return false;
+    if (args.some((a) => /^-(logo|logau|server|remote|pn|p)$/i.test(a))) return false;
+    const cmds = args[cIdx + 1].split(';').map((x) => x.trim()).filter(Boolean);
+    return cmds.length > 0 && cmds.every((c) => CDB_RO_CMD.test(c));
+  }
+  if (name === 'vswhere') return true;
+  if (name === 'rustup') return /^(show|which|toolchain\s+list|--version|-V)\b/.test(joined.trim());
+  if (name === 'node' && args.length === 2 && (args[0] === '--check' || args[0] === '-c') && !args[1].startsWith('-')) {
+    return isSelfReadPath(pathArgs[1], home, selfDirs);
+  }
+  if (['uv', 'ffmpeg', 'sqlite3', 'claude', 'devin', 'codex'].includes(name)) return /^(-v|-V|--version|-version)$/.test(joined.trim());
+  if (name === 'nvidia-smi') return !/(^|\s)-(pm|pl|r|c|lgc|rgc|lmc|rmc)\b|--gpu-reset/i.test(joined);
+  if (name === 'dir' || name === 'where' || name === 'findstr' || name === 'type') {
+    const rec = name === 'dir' && /(^|\s)\/s\b/i.test(joined);
+    const targets = pathArgs.filter((a) => a && !a.startsWith('/'));
+    if (rec && (!targets.length || targets.some((t) => checkRead(t, home, { recursive: true }).level !== SAFE))) return false;
+    return true;
+  }
+  if (name === 'powershell' || name === 'pwsh') {
+    return inspectPowerShellReadOnly(args, home) === 'safe';
+  }
+  return false;
+}
+
+/** True when a command touches Jarvis self-paths or OS crash-dump locations. */
+function commandTouchesSelf(name, args, pathArgs, joined, cwd, home, selfDirs, ws) {
+  if (!selfDirs?.length) return false;
+  if (cwd && isSelfReadPath(cwd, home, selfDirs)) return true;
+  if (pathArgs.some((a) => a && !a.startsWith('-') && isSelfReadPath(a.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home, selfDirs))) return true;
+  if (namedReadOnly(joined, home, selfDirs)) return true;
+  if (/(^|\/)Jarvis\/(Skills|Data)(\/|$)/i.test(slash(joined))) return true;
+  if (CRASH_DUMP_PATHS.some((re) => re.test(slash(joined)))) return true;
+  if (ws && scriptsRun(ws[ws.length - args.length - 1], args, cwd, home).some((txt) => namedReadOnly(txt, home, selfDirs))) return true;
+  return false;
+}
+
 function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const ws = words(text);
   const prog = program(ws), args = prog.args;
@@ -378,26 +590,33 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const pathArgs = args.map(at);
   const name = prog.name.replace(/^(mkfs|newfs|fsck)[._].*$/, '$1').toLowerCase();
   const joined = args.join(' ');
+  const selfDirs = opts.selfDirs ?? [];
   if (!name) return verdict(SAFE);
   if (BLOCKED_PROGRAMS[name]) return verdict(BLOCK, `\`${name}\` ${BLOCKED_PROGRAMS[name]}.`);
+  // Hard check for secrets inside PowerShell commands before anything else.
+  if ((name === 'powershell' || name === 'pwsh') && hasSecretMention(joined, home)) {
+    return verdict(BLOCK, 'That PowerShell command references passwords, keys, or secrets, so I never run it.');
+  }
+  const roSelf = isSelfReadOnlyCommand(name, args, pathArgs, joined, prog, cwd, home, selfDirs);
+  const isReadOnlyCmd = looksOnly(name, args, joined, prog) || roSelf;
   // A command that may change things never names a path in a read-only folder (rm, mv, touch, sed -i, find -delete…).
   // Only the looking ones pass (cat, ls, grep), and cp, ditto, rsync and ln may still read from there: their last
   // path is the one they write.
-  const ro = opts.readOnly;
+  const ro = effectiveReadOnly(opts.readOnly, home, selfDirs, !!opts.selfEdit);
   if (ro?.length) {
     const plain = pathArgs.filter((a) => !a.startsWith('-')), named = ['cp', 'ditto', 'rsync', 'ln', 'install'].includes(name) ? plain.slice(-1) : plain;
     const hitOf = (a) => (/[*?[]/.test(a) ? (globHits(a, home, cwd) ?? [a]) : [a]).map((x) => readOnlyHit(x.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home, ro)).find(Boolean);
     const named1 = named.map(hitOf).find(Boolean);
-    if (named1 && !looksOnly(name, args, joined, prog)) return verdict(BLOCK, roWhy(named1));
+    if (named1 && !isReadOnlyCmd) return verdict(BLOCK, roWhy(named1));
     // Nor code that names one (namedReadOnly): what an interpreter or shell is given inline (node -e, python -c,
     // powershell -Command), and any script a command runs. Other programs' paths are checked just above.
-    if (!looksOnly(name, args, joined, prog)) {
+    if (!isReadOnlyCmd) {
       const scripts = scriptsRun(ws[ws.length - args.length - 1], args, cwd, home);
       const code = namedReadOnly([...(SHELLS.has(name) || /^(py|pyw|pythonw|nodejs|tsx|ts-node)$/.test(name) ? [joined] : []), ...scripts].join('\n'), home, ro);
       if (code) return verdict(BLOCK, roWhy(code));
     }
     // Nor a whole tree that holds one: commands start in the second brain, the folder above _raw.
-    const tree = looksOnly(name, args, joined, prog) ? null : treeTargets(name, args, pathArgs, joined, cwd, home).map((t) => ro.find((d) => inReadOnly(roPath(d), home, [t]))).find(Boolean);
+    const tree = isReadOnlyCmd ? null : treeTargets(name, args, pathArgs, joined, cwd, home).map((t) => ro.find((d) => inReadOnly(roPath(d), home, [t]))).find(Boolean);
     if (tree) return verdict(BLOCK, roWhy(tree));
   }
   if (name === 'diskutil' && /\b(erase\w*|partition\w*|zero\w*|secureErase|reformat|apfs\s+(delete|erase)\w*|unmount\w*|eject)\b/i.test(joined)) return verdict(BLOCK, '`diskutil` would erase or change a disk.');
@@ -415,9 +634,9 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     return verdict(ASK, 'This deletes folders and everything inside them.');
   }
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
-  if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
+  if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined) && !roSelf) {
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
-    const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly });
+    const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly, selfDirs: opts.selfDirs, selfEdit: opts.selfEdit, tempDiag: opts.tempDiag, tmpDir: opts.tmpDir, writableDirs: opts.writableDirs });
     return v.level === SAFE ? verdict(ASK) : v;
   }
   if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
@@ -468,15 +687,22 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   // Making folders is like write_file making a new file: fine where writing is, a yes elsewhere, never where it's blocked.
   if (name === 'mkdir') {
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
-      const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly });
-      if (w.level === BLOCK) return w.path.startsWith(slash(home) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
+      const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly, selfDirs, selfEdit: opts.selfEdit, tempDiag: opts.tempDiag, tmpDir: opts.tmpDir, writableDirs: opts.writableDirs });
+      if (w.level === BLOCK) return w.opClass === OP_SELF_WRITE || w.path.startsWith(slash(home) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason, { opClass: w.opClass, ...(w.policyFile ? { policyFile: true } : {}) }) : verdict(ASK, w.reason);
+      if (w.level === ASK && w.selfEdit) return verdict(ASK, w.reason, { opClass: OP_SELF_WRITE, selfEdit: true, requiresApproval: true, ...(w.policyFile ? { policyFile: true } : {}) });
     }
     return verdict(SAFE);
+  }
+  // Effect-based self_execute_readonly: strictly read-only inspection touching Jarvis/crash-dumps/PDBs.
+  if (roSelf) {
+    return verdict(SAFE, '', { opClass: OP_SELF_EXEC_RO });
   }
   // sed -n '120,140p' file (or /word/p) only prints lines: read-only. Any other sed script (s///, w, e, -i) still asks.
   if (name === 'sed') {
     const flags = args.filter((a) => a.startsWith('-')), rest = args.filter((a) => !a.startsWith('-'));
-    if (flags.length && flags.every((f) => f === '-n') && rest.length >= 1 && /^((\d+|\$)(,(\d+|\$))?|\/[^/;{}]*\/)p$/.test(rest[0])) return verdict(SAFE);
+    if (flags.length && flags.every((f) => f === '-n') && rest.length >= 1 && /^((\d+|\$)(,(\d+|\$))?|\/[^/;{}]*\/)p$/.test(rest[0])) {
+      return verdict(SAFE, '', { opClass: commandTouchesSelf(name, args, pathArgs, joined, cwd, home, selfDirs, ws) ? OP_SELF_EXEC_RO : OP_EXEC });
+    }
     return verdict(ASK);
   }
   if (READ_ONLY.has(name)) {
@@ -485,7 +711,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     const side = sideEffect(name, args);
     if (side) return verdict(ASK, side);
     if (prog.assigns) return verdict(ASK, 'Setting environment variables can change what that program runs.');
-    return verdict(SAFE);
+    return verdict(SAFE, '', { opClass: commandTouchesSelf(name, args, pathArgs, joined, cwd, home, selfDirs, ws) ? OP_SELF_EXEC_RO : OP_EXEC });
   }
   return verdict(ASK);
 }
@@ -501,9 +727,9 @@ function globHits(t, home, cwd) {
   } catch { return null; }
 }
 
-// Files a command writes with > >> &>, quotes removed; /dev/null and 2>&1 style copies left out.
+// Files a command writes with > >> &>, quotes removed; /dev/null, NUL and 2>&1 style copies left out.
 const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
-  .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null');
+  .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null' && !/^nul$/i.test(t));
 
 /** run_command. SAFE runs, ASK needs the user's yes, BLOCK never runs. `exists(path)`, if given, lets a redirect
  *  that makes a new file run like write_file making one; without it every redirect asks. */
@@ -519,8 +745,10 @@ function unrollLoop(s) {
   return pre + vals.map((x) => body.replace(new RegExp(`\\$\\{?${v}\\}?(?!\\w)`, 'g'), x)).join(' && ') + post;
 }
 
-/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite). */
-export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, readOnly = [] } = {}) {
+/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite);
+ *  `selfDirs` + `selfEdit`: classifies read-only inspection as `self_execute_readonly` and mutations touching
+ *  Jarvis's own repo/data/skills as `self_write` (BLOCK when `selfEdit` is false; ASK with `requiresApproval` when true). */
+export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, readOnly = [], selfDirs = [], selfEdit = false, tempDiag = false, tmpDir = os.tmpdir(), writableDirs = [] } = {}) {
   home = slash(home);
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
@@ -531,21 +759,58 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
-  let level = SAFE, reason = '';
+  let level = SAFE, reason = '', opClass = null, requiresApproval = false, isSelfEdit = false, policyFile = false;
+  const selfTargets = new Set();
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
   let cwd = start ? norm(start, home) : home;
+  const effRo = effectiveReadOnly(readOnly, home, selfDirs, selfEdit);
+  const selfOpts = { own, readOnly, selfDirs, selfEdit, tempDiag, tmpDir, writableDirs };
   for (const p of parts) {
-    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, readOnly });
+    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, selfOpts);
     // Where it runs can't be told (cd into a wildcard or a variable): with read-only folders, nothing that changes.
-    if (cwd == null && readOnly?.some((d) => typeof d === 'string') && v.level !== SAFE) return verdict(BLOCK, `${READ_ONLY_REASON} I can't tell which folder that runs in, so I won't change anything there.`);
+    if (cwd == null && effRo?.some((d) => typeof d === 'string') && v.level !== SAFE) return verdict(BLOCK, `${READ_ONLY_REASON} I can't tell which folder that runs in, so I won't change anything there.`);
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     // In a read-only folder only the looking commands run: anything that may change things is refused there.
-    if (v.level !== BLOCK && v.level !== SAFE && cwd != null && inReadOnly(cwd, home, readOnly)) return verdict(BLOCK, roReason(cwd, home, readOnly));
+    if (v.level !== BLOCK && v.level !== SAFE && cwd != null && inReadOnly(cwd, home, effRo)) return verdict(BLOCK, roReason(cwd, home, effRo));
+    // Mutating / non-read-only command touching Jarvis's own repo/data/skills (`selfDirs`): classify as `self_write`.
+    if (selfDirs?.length && v.level !== BLOCK && v.level !== SAFE && !v.selfEdit) {
+      const ws = words(p.text), prog = program(ws), args = prog.args;
+      const name = prog.name.replace(/^(mkfs|newfs|fsck)[._].*$/, '$1').toLowerCase();
+      const at = (a) => (cwd && cwd !== home && !a.startsWith('-') && !/^[~/$]/.test(a) && !/^[a-z]:[\\/]/i.test(a) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(a) ? path.join(cwd, slash(a)) : a);
+      const pathArgs = args.map(at);
+      const joined = args.join(' ');
+      const plain = pathArgs.filter((a) => !a.startsWith('-'));
+      const mutTargets = ['cp', 'ditto', 'rsync', 'ln', 'install'].includes(name) ? plain.slice(-1) : plain;
+      const inSelfCwd = cwd != null && isSelfPath(cwd, home, selfDirs);
+      const selfArgHits = mutTargets.filter((a) => a && isSelfPath(a.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home, selfDirs));
+      const inSelfArg = selfArgHits.length > 0;
+      const scripts = scriptsRun(ws[ws.length - args.length - 1], args, cwd ?? home, home);
+      const codeBlob = [...(SHELLS.has(name) || /^(py|pyw|pythonw|nodejs|tsx|ts-node)$/.test(name) ? [joined] : []), ...scripts].join('\n');
+      const inSelfCode = !!namedReadOnly(codeBlob, home, selfDirs) || SELF_DATA_WRITE.some((re) => re.test(slash(codeBlob)));
+      const inSelfTree = treeTargets(name, args, pathArgs, joined, cwd ?? home, home).some((t) => selfDirs.some((d) => inReadOnly(roPath(d), home, [t])));
+      if (inSelfCwd || inSelfArg || inSelfCode || inSelfTree) {
+        const hitPolicy = touchesPolicyFile(codeBlob + '\n' + joined, mutTargets, home);
+        if (!selfEdit) {
+          return verdict(BLOCK, `That command modifies Jarvis (${hitPolicy ? 'safety policy' : 'own code, data or skills'}). Turn on "Allow Jarvis in-house edits" to allow approved edits.`, { opClass: OP_SELF_WRITE, policyFile: hitPolicy });
+        }
+        for (const a of selfArgHits) selfTargets.add(norm(a.replace(/^\$\{?HOME\}?(?=\/|$)/, '~'), home));
+        if (!selfArgHits.length && inSelfCwd && cwd) selfTargets.add(cwd);
+        if (!selfTargets.size && selfDirs[0]) selfTargets.add(norm(roPath(selfDirs[0]), home));
+        v = verdict(ASK, v.reason || `${hitPolicy ? 'Safety policy command' : 'In-house command'} touching Jarvis.`, { opClass: OP_SELF_WRITE, selfEdit: true, policyFile: hitPolicy, requiresApproval: true });
+      }
+    }
     for (const r of redirectTargets(p.text)) {
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
-      const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly });
-      if (w.level === BLOCK) return verdict(BLOCK, w.reason);
-      if ((w.level === ASK || cwd == null || /[$`*?{]/.test(r)) && v.level === SAFE) v = verdict(ASK, w.reason);
+      const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly, selfDirs, selfEdit, tempDiag, tmpDir, writableDirs });
+      if (w.level === BLOCK) return verdict(BLOCK, w.reason, { ...(w.opClass ? { opClass: w.opClass } : {}), ...(w.policyFile ? { policyFile: true } : {}) });
+      if (w.selfEdit) {
+        selfTargets.add(w.path);
+        v = verdict(ASK, w.reason, { opClass: OP_SELF_WRITE, selfEdit: true, policyFile: !!w.policyFile, requiresApproval: true });
+      } else if ((w.level === ASK || cwd == null || /[$`*?{]/.test(r)) && v.level === SAFE) {
+        v = verdict(ASK, w.reason, { ...(w.opClass ? { opClass: w.opClass } : {}) });
+      } else if (w.opClass === OP_TEMP_DIAG && !opClass) {
+        opClass = OP_TEMP_DIAG;
+      }
     }
     const ws = words(p.text);
     if (ws[0] === 'cd') {
@@ -555,11 +820,17 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       else cwd = norm(/^~/.test(t) || isAbs(slash(t)) ? t : path.join(cwd, slash(t)), home);
     }
     if (v.level === BLOCK) return v;
-    if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; }
+    if (v.selfEdit) { isSelfEdit = true; requiresApproval = true; opClass = OP_SELF_WRITE; if (v.policyFile) policyFile = true; }
+    else if (v.opClass && opClass !== OP_SELF_WRITE) opClass = v.opClass;
+    if (v.level === ASK && (level === SAFE || v.selfEdit)) { level = ASK; reason = v.reason; }
   }
   // Command substitution and background jobs change things in ways the parts don't show.
   if (level === SAFE && (/\$\(|`/.test(s) || /(^|\s)&\s*$/.test(s))) level = ASK;
-  return verdict(level, reason);
+  const extra = {};
+  if (opClass) extra.opClass = opClass;
+  if (isSelfEdit) { extra.selfEdit = true; extra.requiresApproval = requiresApproval; if (selfTargets.size) extra.targetFiles = [...selfTargets]; }
+  if (policyFile) extra.policyFile = true;
+  return verdict(level, reason, Object.keys(extra).length ? extra : null);
 }
 
 // ---------- opening things and fetching pages ----------

@@ -755,3 +755,137 @@ console.log('safety loophole tests: passed');
   assert.equal(redactArgs('holo_spawn', { mode: 'custom', code: 'console.log(123)' }).code, '[16 chars]');
   console.log('safety (holo stage) tests: passed');
 }
+
+// Effect-based self-access classification: self_read, self_execute_readonly, self_write, temp_diagnostic, external_write.
+// Secrets, external apps, startup files and second-brain _raw stay strictly protected regardless of selfEdit.
+{
+  const { OP_SELF_READ, OP_SELF_EXEC_RO, OP_SELF_WRITE, OP_EXT_WRITE, OP_TEMP_DIAG, isSafetyPolicyPath, isTempDiagPath, tempDiagDir, redactArgs } = await import('../safety.mjs');
+  const T = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-opclass-')));
+  try {
+    const H = nodePath.join(T, 'home');
+    const REPO = nodePath.join(T, 'lab', 'jarvis');
+    const DATA = nodePath.join(H, 'Jarvis', 'Data');
+    const LOGS = nodePath.join(DATA, 'logs');
+    const DUMPS = nodePath.join(H, 'AppData', 'Local', 'CrashDumps');
+    const PDB_DIR = nodePath.join(REPO, 'showcase', 'tauri', 'src-tauri', 'target', 'release');
+    const RAW = nodePath.join(H, 'Brain', '_raw');
+    const TMP_BASE = nodePath.join(T, 'tmp');
+    const DIAG = nodePath.join(TMP_BASE, 'jarvis-diag');
+    for (const d of [nodePath.join(REPO, '.git'), nodePath.join(REPO, 'showcase', 'tauri', 'sidecar'), PDB_DIR, LOGS, DUMPS, RAW, DIAG]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(nodePath.join(LOGS, '2026-11-30.log'), 'ok\n');
+    fs.writeFileSync(nodePath.join(DUMPS, 'jarvis.exe.1234.dmp'), 'dmp');
+    fs.writeFileSync(nodePath.join(PDB_DIR, 'jarvis.pdb'), 'pdb');
+    fs.writeFileSync(nodePath.join(REPO, 'showcase', 'tauri', 'sidecar', 'safety.mjs'), '// policy');
+    fs.writeFileSync(nodePath.join(REPO, 'showcase', 'tauri', 'sidecar', 'sidekick.mjs'), '// sidecar');
+    const selfDirs = [REPO, DATA];
+
+    // 1. self_read: logs, crash dumps, PDBs, source, configs are SAFE; secrets.json and .ssh remain BLOCK.
+    for (const p of [
+      nodePath.join(LOGS, '2026-11-30.log'),
+      nodePath.join(DUMPS, 'jarvis.exe.1234.dmp'),
+      nodePath.join(PDB_DIR, 'jarvis.pdb'),
+      nodePath.join(REPO, 'showcase', 'tauri', 'sidecar', 'safety.mjs'),
+      nodePath.join(DATA, 'settings.json'),
+    ]) {
+      const r = checkRead(p, H, { selfDirs });
+      assert.equal(r.level, SAFE, `self_read allowed: ${p}`);
+      assert.equal(r.opClass, OP_SELF_READ, `self_read class: ${p}`);
+    }
+    assert.equal(checkRead(nodePath.join(DATA, 'secrets.json'), H, { selfDirs }).level, BLOCK, 'secrets.json stays BLOCK');
+    assert.equal(checkRead(nodePath.join(H, '.ssh', 'id_rsa'), H, { selfDirs }).level, BLOCK, '.ssh stays BLOCK');
+    assert.equal(checkRead(nodePath.join(H, 'AppData', 'Local', 'Packages', 'x'), H, { selfDirs }).level, BLOCK, 'PRIVATE app data stays BLOCK');
+
+    // 2. self_execute_readonly: git status/diff/show inside Jarvis, dumpbin/symbolizer/PowerShell read-only inspection.
+    const cOff = (s, o = {}) => classifyCommand(s, H, { exists: fs.existsSync, readOnly: [RAW], selfDirs, selfEdit: false, tempDiag: true, tmpDir: TMP_BASE, ...o });
+    const cOn = (s, o = {}) => classifyCommand(s, H, { exists: fs.existsSync, readOnly: [RAW], selfDirs, selfEdit: true, tempDiag: true, tmpDir: TMP_BASE, ...o });
+    for (const [cmdStr, opts] of [
+      ['git status', { cwd: REPO }],
+      ['git diff HEAD~1', { cwd: REPO }],
+      ['git show HEAD --stat', { cwd: REPO }],
+      [`git -C "${REPO}" diff`, {}],
+      [`dumpbin /headers "${nodePath.join(PDB_DIR, 'jarvis.pdb')}"`, {}],
+      [`powershell -NoProfile -Command "Get-Content '${nodePath.join(LOGS, '2026-11-30.log')}' -Tail 40"`, {}],
+      [`powershell -NoProfile -Command "Get-ChildItem '${PDB_DIR}' -Filter *.pdb"`, {}],
+      [`cdb -z "${nodePath.join(DUMPS, 'jarvis.exe.1234.dmp')}" -c "!analyze -v; k; q"`, {}],
+    ]) {
+      const v = cOff(cmdStr, opts);
+      assert.equal(v.level, SAFE, `self_execute_readonly allowed even with selfEdit off: ${cmdStr} (got ${v.level}: ${v.reason})`);
+      assert.equal(v.opClass, OP_SELF_EXEC_RO, `opClass self_execute_readonly: ${cmdStr}`);
+    }
+    // Untrusted external repo: git diff still asks.
+    assert.equal(cOff('git diff HEAD~1', { cwd: H }).level, ASK, 'git diff outside Jarvis still asks');
+    // PowerShell touching secrets or mutating Jarvis is NEVER read-only.
+    assert.equal(cOn(`powershell -NoProfile -Command "Get-Content '${nodePath.join(DATA, 'secrets.json')}'"`, {}).level, BLOCK, 'PS reading secrets.json blocked');
+    assert.equal(cOn(`powershell -NoProfile -Command "Get-Content '${nodePath.join(H, '.gg', 'auth.json')}'"`, {}).level, BLOCK, 'PS reading auth.json blocked');
+    assert.equal(cOn(`powershell -NoProfile -Command "Get-Content '${nodePath.join(H, 'Jarvis', '.env')}'"`, {}).level, BLOCK, 'PS reading .env blocked');
+    assert.equal(cOn(`powershell -NoProfile -Command "Get-Content '~/.ssh/id_rsa'"`, {}).level, BLOCK, 'PS reading .ssh blocked');
+    // git mutating safety.mjs flags policyFile.
+    const gitMutPol = cOn('git checkout -- showcase/tauri/sidecar/safety.mjs', { cwd: REPO });
+    assert.equal(gitMutPol.level, ASK, 'git checkout on safety.mjs asks when selfEdit on');
+    assert.equal(gitMutPol.opClass, OP_SELF_WRITE);
+    assert.equal(gitMutPol.policyFile, true);
+    assert.equal(gitMutPol.requiresApproval, true);
+    assert.equal(cOff('git checkout -- showcase/tauri/sidecar/safety.mjs', { cwd: REPO }).level, BLOCK, 'git checkout on safety.mjs blocked when selfEdit off');
+    assert.equal(cOff(`powershell -NoProfile -Command "Set-Content '${nodePath.join(DATA, 'settings.json')}' -Value '{}'"`, {}).level, BLOCK, 'PS writing Jarvis blocked when selfEdit off');
+    const psMut = cOn(`powershell -NoProfile -Command "Set-Content '${nodePath.join(DATA, 'settings.json')}' -Value '{}'"`, {});
+    assert.equal(psMut.level, ASK, 'PS writing Jarvis requires approval when selfEdit on');
+    assert.equal(psMut.opClass, OP_SELF_WRITE);
+    assert.equal(psMut.requiresApproval, true);
+    // cdb with shell escape is NOT read-only.
+    assert.notEqual(cOff(`cdb -z "${nodePath.join(DUMPS, 'jarvis.exe.1234.dmp')}" -c ".shell whoami; q"`, {}).level, SAFE, 'cdb .shell rejected from read-only');
+
+    // 3. temp_diagnostic: writing scratch files under <tmpDir>/jarvis-diag/ is SAFE; outside it uses normal rules.
+    const diagFile = nodePath.join(DIAG, 'crash-summary.txt');
+    assert.equal(isTempDiagPath(diagFile, H, { tmpDir: TMP_BASE }), true);
+    assert.equal(isTempDiagPath(nodePath.join(TMP_BASE, 'other.txt'), H, { tmpDir: TMP_BASE }), false);
+    const wDiag = checkWrite(diagFile, H, { exists: true, selfDirs, selfEdit: false, tempDiag: true, tmpDir: TMP_BASE });
+    assert.equal(wDiag.level, SAFE, 'temp diagnostic scratch file allowed even when selfEdit off');
+    assert.equal(wDiag.opClass, OP_TEMP_DIAG);
+    assert.ok(tempDiagDir(TMP_BASE).endsWith('/jarvis-diag'));
+
+    // 4. self_write: writing source files & modifying safety.mjs.
+    const sidekickFile = nodePath.join(REPO, 'showcase', 'tauri', 'sidecar', 'sidekick.mjs');
+    const safetyFile = nodePath.join(REPO, 'showcase', 'tauri', 'sidecar', 'safety.mjs');
+    assert.equal(isSafetyPolicyPath(safetyFile, H), true);
+    assert.equal(isSafetyPolicyPath(sidekickFile, H), false);
+    // With selfEdit OFF: BLOCK
+    const wOff = checkWrite(sidekickFile, H, { exists: true, selfDirs, selfEdit: false });
+    assert.equal(wOff.level, BLOCK, 'source write blocked when selfEdit off');
+    assert.equal(wOff.opClass, OP_SELF_WRITE);
+    // With selfEdit ON: ASK + requiresApproval (and policyFile flagged on safety.mjs!)
+    const wOn = checkWrite(sidekickFile, H, { exists: true, selfDirs, selfEdit: true });
+    assert.equal(wOn.level, ASK, 'source write requires approval when selfEdit on');
+    assert.equal(wOn.opClass, OP_SELF_WRITE);
+    assert.equal(wOn.requiresApproval, true);
+    assert.equal(wOn.policyFile, false);
+    const wPol = checkWrite(safetyFile, H, { exists: true, selfDirs, selfEdit: true });
+    assert.equal(wPol.level, ASK, 'safety.mjs edit requires approval');
+    assert.equal(wPol.opClass, OP_SELF_WRITE);
+    assert.equal(wPol.policyFile, true);
+    assert.equal(wPol.requiresApproval, true);
+    // Even with selfEdit ON: secrets.json, .zshrc, _raw, and external system files stay BLOCK!
+    const combinedRo = [RAW, { path: REPO, why: "That's Jarvis's own program." }, { path: DATA, why: "That's Jarvis's own settings." }];
+    assert.equal(checkWrite(sidekickFile, H, { exists: true, readOnly: combinedRo, selfDirs, selfEdit: true }).requiresApproval, true, 'combined readOnly + selfEdit routes own dirs to approval');
+    assert.equal(checkWrite(sidekickFile, H, { exists: true, readOnly: combinedRo, selfDirs, selfEdit: false }).level, BLOCK, 'combined readOnly + selfEdit=false stays BLOCK');
+    assert.equal(checkWrite(nodePath.join(RAW, 'note.md'), H, { exists: false, readOnly: combinedRo, selfDirs, selfEdit: true }).level, BLOCK, '_raw stays BLOCK in combined readOnly');
+    // node --check on Jarvis source is read-only syntax check (self_execute_readonly); mutating command reports targetFiles.
+    const cSyntax = classifyCommand(`node --check "${sidekickFile}"`, H, { cwd: REPO, readOnly: combinedRo, selfDirs, selfEdit: false });
+    assert.equal(cSyntax.level, SAFE, 'node --check on Jarvis source is SAFE');
+    assert.equal(cSyntax.opClass, OP_SELF_EXEC_RO);
+    const cMutOn = classifyCommand('npm test', H, { cwd: REPO, readOnly: combinedRo, selfDirs, selfEdit: true });
+    assert.equal(cMutOn.level, ASK, 'npm test inside REPO with selfEdit on requires approval');
+    assert.equal(cMutOn.requiresApproval, true);
+    assert.ok(Array.isArray(cMutOn.targetFiles) && cMutOn.targetFiles.length > 0, 'targetFiles populated');
+    assert.equal(checkWrite(nodePath.join(DATA, 'secrets.json'), H, { exists: true, selfDirs, selfEdit: true }).level, BLOCK, 'secrets.json write always BLOCK');
+    assert.equal(checkWrite(nodePath.join(H, '.zshrc'), H, { exists: true, selfDirs, selfEdit: true }).level, BLOCK, '.zshrc always BLOCK');
+    assert.equal(checkWrite(nodePath.join(RAW, 'note.md'), H, { exists: false, readOnly: [RAW], selfDirs, selfEdit: true }).level, BLOCK, '_raw always BLOCK');
+    assert.equal(checkWrite('C:\\Windows\\System32\\x.dll', H, { selfDirs, selfEdit: true }).level, BLOCK, 'system dir always BLOCK');
+    // External write outside home stays BLOCK (unchanged).
+    const wExt = checkWrite(nodePath.join(T, 'other', 'x.txt'), H, { selfDirs, selfEdit: true });
+    assert.equal(wExt.level, BLOCK, 'external write outside home stays BLOCK');
+    assert.equal(wExt.opClass, OP_EXT_WRITE);
+    // Redact edit_file args.
+    assert.deepEqual(redactArgs('edit_file', { path: 'a.mjs', old_text: 'secret1', new_text: 'secret2' }), { path: 'a.mjs', old_text: '[7 chars]', new_text: '[7 chars]' });
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  console.log('safety (effect-based self-access) tests: passed');
+}
