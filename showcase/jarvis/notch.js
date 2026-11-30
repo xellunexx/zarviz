@@ -850,11 +850,11 @@
       choices.forEach((c, i) => {
         const b = document.createElement('button');
         b.type = 'button'; b.textContent = c;
-        b.addEventListener('click', (e) => { e.stopPropagation(); onChoose(i); });
+        b.addEventListener('click', (e) => { e.stopPropagation(); onChoose(i, e.isTrusted === true); });
         choicesEl.appendChild(b);
       });
       const keys = document.createElement('span');
-      keys.className = 'nc-keys'; keys.textContent = 'Y or N';
+      keys.className = 'nc-keys'; keys.textContent = choices.length >= 3 ? 'Y once · S session · N deny' : 'Y or N';
       choicesEl.appendChild(keys);
       choicesEl.hidden = false;
       render(); show();

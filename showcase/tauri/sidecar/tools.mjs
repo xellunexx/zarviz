@@ -8,7 +8,8 @@ import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { approvalChoices, formatApprovalPrompt } from './selfedit.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
@@ -261,7 +262,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -350,6 +351,98 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
     if (skipAllow()) return true;
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
+  }
+  // Anti-self-approval: while a self-edit approval prompt is open, refuse all UI automation (click/type)
+  // so the agent can never drive its own approval UI.
+  function ensureNoPendingApproval() {
+    if (selfEditGate?.hasPending()) {
+      throw new Error('Blocked for safety: an operator approval prompt is waiting for human input. Never click or type to approve your own edit.');
+    }
+  }
+  // Operator-controlled approval for Jarvis self_write mutations (`selfedit.mjs`).
+  // Never bypassed by `skipAllow`; always requires explicit trusted operator UI input (`trusted: true`).
+  async function ensureSelfEditApproval({ files, intendedChange, reason, testCommand, rollbackExpectation }, ctx) {
+    if (!allowSelfEdit()) {
+      throw new Error('Blocked for safety: in-house edits are switched off. Tell the user to turn on "Allow Jarvis in-house edits" on the General page if they want this.');
+    }
+    if (!selfEditGate) throw new Error('Blocked for safety: self-edit approval gate is not configured.');
+    const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+    const existing = selfEditGate.authorize(list);
+    if (existing.ok) return existing.grant;
+    const prep = selfEditGate.prepareRequest({ files: list, intendedChange, reason, testCommand, rollbackExpectation });
+    if (!prep.ok) throw new Error(`Blocked for safety: ${prep.error}`);
+    const req = prep.request;
+    const { choices, choiceValues } = approvalChoices(req);
+    let ans = null;
+    try {
+      ans = await ask({ placeholder: formatApprovalPrompt(req), choices, choiceValues, trustedOnly: true }, ctx?.signal);
+    } catch (e) {
+      selfEditGate.cancelRequest(req.id, 'error');
+      throw e;
+    }
+    if (ans == null) {
+      selfEditGate.cancelRequest(req.id, 'cancelled');
+      throw new Error(`${userName} did not approve this in-house edit.`);
+    }
+    const decision = typeof ans === 'object' ? ans.text : String(ans);
+    const trusted = typeof ans === 'object' && ans.trusted === true;
+    const res = selfEditGate.resolveDecision({ id: req.id, decision, trusted });
+    if (!res.ok) throw new Error(`Blocked for safety: ${res.error}`);
+    if (!res.approved) throw new Error(`${userName} denied this in-house edit.`);
+    return res.grant;
+  }
+  // Fast tail reader for large logs: reads only the last chunk instead of loading multi-MB files into memory.
+  async function readTailLines(filePath, n) {
+    const st = await fs.stat(filePath);
+    const maxBytes = 256 * 1024;
+    let text;
+    if (st.size <= maxBytes) {
+      text = await fs.readFile(filePath, 'utf8');
+    } else {
+      const fh = await fs.open(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(maxBytes);
+        const { bytesRead } = await fh.read(buf, 0, maxBytes, st.size - maxBytes);
+        text = buf.toString('utf8', 0, bytesRead);
+      } finally { await fh.close(); }
+    }
+    const lines = text.split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    return lines.slice(-Math.max(1, Math.min(2000, n))).join('\n');
+  }
+  // Fast native file finder (skips heavy build/vendor folders and any secret/blocked paths).
+  const FIND_SKIP = new Set(['.git', 'node_modules', 'target', 'dist', '.venv', '__pycache__', '.next', '.cache', '.turbo']);
+  function globToRegex(pat) {
+    const s = String(pat ?? '').trim();
+    if (!/[*?]/.test(s)) return new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const re = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp(`^${re}$`, 'i');
+  }
+  async function fastFindFiles(rootDir, pattern, maxResults = 100) {
+    const cap = Math.max(1, Math.min(500, maxResults || 100));
+    const re = globToRegex(pattern);
+    const hits = [];
+    const queue = [rootDir];
+    let visited = 0;
+    const sd = selfDirs();
+    while (queue.length && hits.length < cap && visited < 15_000) {
+      const cur = queue.shift();
+      let ents;
+      try { ents = await fs.readdir(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of ents) {
+        visited++;
+        const full = path.join(cur, e.name);
+        if (e.isDirectory()) {
+          if (FIND_SKIP.has(e.name)) continue;
+          if (checkRead(full, HOME, { selfDirs: sd }).level === BLOCK) continue;
+          queue.push(full);
+        } else if (re.test(e.name) || re.test(path.relative(rootDir, full).replace(/\\/g, '/'))) {
+          if (checkRead(full, HOME, { selfDirs: sd }).level !== BLOCK) hits.push(full);
+          if (hits.length >= cap) break;
+        }
+      }
+    }
+    return hits;
   }
 
   // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
@@ -672,6 +765,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
       else if (m.kind === 'open') { await tools.find((x) => x.name === 'open').execute({ target: m.url }); }
       else if (m.kind === 'handoff') onHandoff(m.task || m.text || m.label || 'a task');
       else if (m.kind === 'type') {
+        ensureNoPendingApproval();
         if (!HANDS) throw new Error('Typing into apps needs the Jarvis app.');
         const src = m.at.src, app = t === 'front' || t === 'screen' ? {} : { app: t };
         const steps = src.text != null ? [{ do: 'fill', field: src.text, text: m.text }]
@@ -871,6 +965,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
           if (!allowActions()) throw new Error(actionsOff);
+          ensureNoPendingApproval();
           if (!DRAG_OK && steps.some((s) => s.do === 'drag')) throw new Error("A drag isn't available on this computer yet (only the Windows helper can hold the mouse button down and move). Nothing ran.");
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
           // "Type a web address into the browser's bar and press Return" is just opening a link: do that directly
@@ -1021,62 +1116,216 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     },
     {
-      name: 'read_file', description: 'Read a text file. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) are off limits.',
-      parameters: z.object({ path: z.string() }),
-      execute: async ({ path: p }) => clip(await fs.readFile(allowed(checkRead(at(p), HOME)), 'utf8'), 60_000),
+      name: 'read_file', description: 'Read a text file. Supports optional start_line/end_line 1-based slice or tail_lines for fast log tailing. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) are off limits.',
+      parameters: z.object({
+        path: z.string(),
+        start_line: z.number().int().optional(),
+        end_line: z.number().int().optional(),
+        tail_lines: z.number().int().optional(),
+      }),
+      execute: async ({ path: p, start_line, end_line, tail_lines }) => {
+        const f = allowed(checkRead(at(p), HOME, { selfDirs: selfDirs() }));
+        if (tail_lines != null && tail_lines > 0) return clip(await readTailLines(f, tail_lines), 60_000);
+        const text = await fs.readFile(f, 'utf8');
+        if (start_line != null || end_line != null) {
+          const lines = text.split(/\r?\n/);
+          const a = Math.max(1, start_line ?? 1);
+          const b = Math.min(lines.length, end_line ?? lines.length);
+          return clip(lines.slice(a - 1, b).map((l, i) => `${a + i}: ${l}`).join('\n'), 60_000);
+        }
+        return clip(text, 60_000);
+      },
     },
     {
       name: 'list_files', description: 'List the files and folders in a directory.',
       parameters: z.object({ dir: z.string() }),
       execute: async ({ dir }) => {
-        const ents = await fs.readdir(allowed(checkRead(at(dir), HOME)), { withFileTypes: true });
+        const ents = await fs.readdir(allowed(checkRead(at(dir), HOME, { selfDirs: selfDirs() })), { withFileTypes: true });
         return ents.slice(0, 300).map((e) => (e.isDirectory() ? e.name + '/' : e.name)).join('\n') + (ents.length > 300 ? `\n…and ${ents.length - 300} more` : '');
       },
     },
     {
-      name: 'search_files', description: `Search file contents under a specific folder for a text pattern (regex). Not your whole home folder: that trips macOS privacy prompts. To find files by name anywhere, use run_command with ${process.platform === 'darwin' ? 'mdfind' : LINUX ? 'find or locate' : 'dir /s'}.`,
-      parameters: z.object({ pattern: z.string(), dir: z.string() }),
-      execute: async ({ pattern, dir }) => {
-        const d = allowed(checkRead(at(dir), HOME, { recursive: true }));
+      name: 'find_files', description: 'Fast native file finder by filename or glob pattern (skips .git, node_modules, target, dist). Use this instead of shell dir /s or find.',
+      parameters: z.object({ pattern: z.string(), dir: z.string(), max_results: z.number().int().optional() }),
+      execute: async ({ pattern, dir, max_results }) => {
+        const d = allowed(checkRead(at(dir), HOME, { recursive: true, selfDirs: selfDirs() }));
+        const hits = await fastFindFiles(d, pattern, max_results);
+        return hits.length ? clip(hits.join('\n'), 12_000) : 'No matching files.';
+      },
+    },
+    {
+      name: 'search_files', description: `Search file contents under a specific folder for a text pattern (regex, optional glob filter; skips .git, node_modules, target). Not your whole home folder: that trips macOS privacy prompts. To find files by name, use find_files.`,
+      parameters: z.object({ pattern: z.string(), dir: z.string(), glob: z.string().optional() }),
+      execute: async ({ pattern, dir, glob }) => {
+        const d = allowed(checkRead(at(dir), HOME, { recursive: true, selfDirs: selfDirs() }));
+        const rgBin = resolveToolBin?.('rg') || 'rg';
+        const rgArgs = ['-n', '--max-count', '5', '--max-columns', '200', '--glob', '!node_modules/**', '--glob', '!.git/**', '--glob', '!target/**', ...(glob ? ['--glob', glob] : []), '-e', pattern, '--', d];
         // -e and -- keep a pattern like "--pre=cmd" from being read as an option (rg --pre runs programs).
-        let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
+        let r = await run(rgBin, rgArgs);
         if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
         return clip(r.stdout || 'No matches.', 12_000);
       },
     },
     {
-      name: 'write_file', description: 'Create or overwrite a text file with the given content (missing folders are made). Use this, not run_command, to create or change files: a new file needs no yes from the user; overwriting asks them. Several new files: one write_file call each, all in the same turn (a shell loop that makes files has to ask).',
-      parameters: z.object({ path: z.string(), content: z.string() }), executionMode: 'sequential',
-      execute: async ({ path: p, content }, ctx) => {
+      name: 'edit_file', description: 'Apply an exact search-and-replace edit to an existing text file without rewriting the whole file. For Jarvis in-house files, requires explicit operator approval (provide reason, test_command and rollback).',
+      parameters: z.object({
+        path: z.string(),
+        old_text: z.string().min(1),
+        new_text: z.string(),
+        replace_all: z.boolean().optional(),
+        reason: z.string().max(300).optional(),
+        test_command: z.string().max(200).optional(),
+        rollback: z.string().max(240).optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async ({ path: p, old_text, new_text, replace_all = false, reason, test_command, rollback }, ctx) => {
+        if (!allowActions()) throw new Error(actionsOff);
+        p = at(p);
+        const v = checkWrite(p, HOME, { exists: true, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
+        const f = allowed(v);
+        const cur = await fs.readFile(f, 'utf8');
+        const first = cur.indexOf(old_text);
+        if (first < 0) throw new Error(`old_text was not found in ${f}. Read the file first and match the exact text.`);
+        if (!replace_all && cur.indexOf(old_text, first + 1) >= 0) {
+          throw new Error(`old_text appears more than once in ${f}. Provide more surrounding context or set replace_all: true.`);
+        }
+        let grant = null;
+        if (v.requiresApproval) {
+          grant = await ensureSelfEditApproval({
+            files: [f],
+            intendedChange: `Edit ${path.basename(f)} (${old_text.length} -> ${new_text.length} chars${replace_all ? ', replace_all' : ''})`,
+            reason: reason || `Patch ${path.basename(f)}`,
+            testCommand: test_command,
+            rollbackExpectation: rollback,
+          }, ctx);
+        } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
+          throw new Error(`${userName} said no, so I didn't edit ${p}.`);
+        }
+        const next = replace_all ? cur.split(old_text).join(new_text) : cur.slice(0, first) + new_text + cur.slice(first + old_text.length);
+        await fs.writeFile(f, next);
+        if (grant) selfEditGate.consume(grant.id, [f]);
+        return `Edited ${f} (${cur.length} -> ${next.length} chars).`;
+      },
+    },
+    {
+      name: 'write_file', description: 'Create or overwrite a text file with the given content (missing folders are made). Use edit_file for surgical edits and write_file for new files. For Jarvis in-house files, requires explicit operator approval (pass reason, test_command and rollback).',
+      parameters: z.object({
+        path: z.string(),
+        content: z.string(),
+        reason: z.string().max(300).optional(),
+        test_command: z.string().max(200).optional(),
+        rollback: z.string().max(240).optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async ({ path: p, content, reason, test_command, rollback }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
         p = at(p);
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
-        const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly() });
+        const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
         const f = allowed(v);
-        if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        let grant = null;
+        if (v.requiresApproval) {
+          grant = await ensureSelfEditApproval({
+            files: [f],
+            intendedChange: `${exists ? 'Overwrite' : 'Create'} ${path.basename(f)} (${content.length} chars)`,
+            reason: reason || `${exists ? 'Update' : 'Create'} ${path.basename(f)}`,
+            testCommand: test_command,
+            rollbackExpectation: rollback,
+          }, ctx);
+        } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
+          throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        }
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
+        if (grant) selfEditGate.consume(grant.id, [f]);
         return `Wrote ${content.length} characters to ${f}.`;
       },
     },
     {
-      name: 'run_command', description: `Run a shell command in ${where} (in the user's second brain instead, when one is set) and return its output. Use it for what the other tools can't do (counting, sorting, wc, mdfind, git, moving or copying); to open a file, folder, app or link use the open tool, which needs no yes. Prefer write_file for creating or editing files (several files: one write_file call each, in the same turn); never edit with sed -i or tee, and never make files in a shell loop (for/while), which always needs a yes. A > redirect into a new file is fine; overwriting an existing file, and commands that change things, make the user confirm first, which is slow.`,
-      parameters: z.object({ command: z.string() }), executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
-      execute: async ({ command }, ctx) => {
-        if (!allowActions()) throw new Error(actionsOff);
-        const cwd = fileDir() || workdir;
-        const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly() });
+      name: 'run_command', description: `Run a shell command in ${where} (in the user's second brain instead, when one is set, or pass cwd). Read-only diagnostics on Jarvis (logs, git status/diff/show, symbolizers, version checks) run directly; mutating commands on Jarvis require explicit operator approval. Prefer edit_file/write_file for editing files and find_files/search_files/read_file for inspection.`,
+      parameters: z.object({
+        command: z.string(),
+        cwd: z.string().optional(),
+        reason: z.string().max(300).optional(),
+        test_command: z.string().max(200).optional(),
+        rollback: z.string().max(240).optional(),
+      }),
+      executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
+      execute: async ({ command, cwd: givenCwd, reason, test_command, rollback }, ctx) => {
+        const cwd = givenCwd ? allowed(checkRead(at(givenCwd), HOME, { selfDirs: selfDirs() })) : (fileDir() || workdir);
+        const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
+        // Read-only self-diagnostics (`self_execute_readonly`) stay available even if write actions are off;
+        // every other command still requires "Allow File Edits & Commands".
+        if (!allowActions() && v.opClass !== OP_SELF_EXEC_RO) throw new Error(actionsOff);
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-        if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
+        let grant = null;
+        if (v.requiresApproval) {
+          const targets = v.targetFiles?.length ? v.targetFiles : [cwd];
+          grant = await ensureSelfEditApproval({
+            files: targets,
+            intendedChange: `Run command: ${command.length > 140 ? `${command.slice(0, 137)}…` : command}`,
+            reason: reason || v.reason || 'Run in-house Jarvis command',
+            testCommand: test_command,
+            rollbackExpectation: rollback,
+          }, ctx);
+        } else if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
           throw new Error(`${userName} said no, so the command didn't run.`);
         }
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...process.env, ...GIT_SAFE } });
+        if (grant) selfEditGate.consume(grant.id, v.targetFiles?.length ? v.targetFiles : [cwd]);
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
         if (r.err && r.err.code !== 0) throw new Error(`Exit ${r.err.code ?? r.err.signal}\n${out}`);
         return out;
       },
     },
+    ...(selfEditGate ? [{
+      name: 'request_self_edit_approval',
+      description: 'Prepare a structured in-house edit plan and request explicit human operator approval (once-only or session-scoped) before modifying Jarvis source, config, data, or skills. Never self-approves; waits for trusted operator input.',
+      parameters: z.object({
+        files: z.array(z.string()).min(1).max(20),
+        intended_change: z.string().min(3).max(400),
+        reason: z.string().min(3).max(300),
+        test_command: z.string().min(2).max(200),
+        rollback: z.string().min(3).max(240),
+      }),
+      executionMode: 'sequential',
+      execute: async ({ files, intended_change, reason, test_command, rollback }, ctx) => {
+        const resolved = files.map((f) => expand(at(f)));
+        const grant = await ensureSelfEditApproval({
+          files: resolved,
+          intendedChange: intended_change,
+          reason,
+          testCommand: test_command,
+          rollbackExpectation: rollback,
+        }, ctx);
+        const exp = new Date(grant.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return grant.scope === 'session'
+          ? `Approved for session under ${grant.scopeRoot} until ${exp} (grant ${grant.id}; excludes safety-policy files).`
+          : `Approved once-only for ${grant.files.join(', ')} until ${exp} (grant ${grant.id}${grant.policyEdit ? '; policy edit — all grants revoke immediately after applying' : ''}).`;
+      },
+    }] : []),
+    ...(capabilityRegistry || projectMap ? [{
+      name: 'local_lookup',
+      description: 'Instant lookup of cached machine-local developer tools (Python, Node, Git, Rust, MSVC, symbolizers, ffmpeg, WebView2, C:\\ai LLM launchers/models, MCP server commands) and the Jarvis project knowledge map (roots, safety files, logs, crash dumps, PDBs, build/test commands, boundaries). Set refresh: true to rescan.',
+      parameters: z.object({
+        query: z.string().max(120).optional(),
+        section: z.enum(['all', 'tools', 'project', 'logs', 'dumps', 'llm', 'mcp', 'commands', 'boundaries']).optional(),
+        refresh: z.boolean().optional(),
+      }),
+      execute: async ({ query = '', section = 'all', refresh = false }) => {
+        const parts = [];
+        if (capabilityRegistry && ['all', 'tools', 'llm', 'mcp', 'commands'].includes(section)) {
+          const out = refresh ? await capabilityRegistry.refresh() : capabilityRegistry.lookup({ query, section });
+          parts.push(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
+        }
+        if (projectMap && ['all', 'project', 'logs', 'dumps', 'commands', 'boundaries'].includes(section)) {
+          const out = refresh ? projectMap.refresh() : projectMap.lookup({ query, section });
+          parts.push(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
+        }
+        return clip(parts.filter(Boolean).join('\n\n') || 'No local registry data available.', 16_000);
+      },
+    }] : []),
     // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.
     createWebSearchTool(undefined, async (req) => {
       const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));

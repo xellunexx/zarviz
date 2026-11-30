@@ -37,13 +37,24 @@ export function parseAuthStatus(text) {
 }
 
 /** The user's own Claude Code: on PATH, else its standard install path. null when it isn't installed. */
-export async function findClaudeCode({ which: find = which, run = runCapture, home = os.homedir() } = {}) {
+let claudeCache = null; // { value, at } for default (non-test) lookups, 60 s TTL
+export async function findClaudeCode(opts = {}) {
+  const { which: find = which, run = runCapture, home = os.homedir(), refresh = false } = opts;
+  const useCache = !refresh && opts.which === undefined && opts.run === undefined && opts.home === undefined;
+  if (useCache && claudeCache && Date.now() - claudeCache.at < 60_000) return claudeCache.value;
   const local = path.join(home, '.local', 'bin', WIN ? 'claude.exe' : 'claude');
   const executable = find('claude') ?? (fs.existsSync(local) ? local : null);
-  if (!executable) return null;
-  const status = await run(executable, ['auth', 'status']).catch(() => null);
-  const version = await run(executable, ['--version']).then((r) => String(r.stdout).trim().split(/\s/)[0] || null, () => null);
-  return { executable, loggedIn: !!status && status.code === 0 && parseAuthStatus(status.stdout).loggedIn, version };
+  if (!executable) {
+    if (useCache) claudeCache = { value: null, at: Date.now() };
+    return null;
+  }
+  const [status, version] = await Promise.all([
+    run(executable, ['auth', 'status']).catch(() => null),
+    run(executable, ['--version']).then((r) => String(r.stdout).trim().split(/\s/)[0] || null, () => null),
+  ]);
+  const res = { executable, loggedIn: !!status && status.code === 0 && parseAuthStatus(status.stdout).loggedIn, version };
+  if (useCache) claudeCache = { value: res, at: Date.now() };
+  return res;
 }
 
 /** Antigravity's command line as its bin/antigravity-ide.cmd runs it: the IDE program running cli.js as Node. */

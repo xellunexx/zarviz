@@ -603,7 +603,7 @@
     addEventListener('pointerdown', (e) => {
       if (!ours(e)) return;
       const b = list.find((q) => q.c.hit?.(e.clientX, e.clientY));
-      if (b) { b.c.press?.(e.clientX, e.clientY); return; }
+      if (b) { b.c.press?.(e.clientX, e.clientY, e.isTrusted === true); return; }
       const o = hitAt(e.clientX, e.clientY);
       if (!o) return;
       const m = o.c.mover;
@@ -755,7 +755,7 @@
       canvas.addEventListener('pointerdown', (e) => {
         const p = local(e), c = T.creature, m = c.mover;
         env.mouse.x = p.x; env.mouse.y = p.y;
-        if (c.hit?.(p.x, p.y)) { c.press?.(p.x, p.y); return; }
+        if (c.hit?.(p.x, p.y)) { c.press?.(p.x, p.y, e.isTrusted === true); return; }
         const hit = !c.hidden && Math.hypot(p.x - m.x, p.y - m.y) < m.radius * 1.15;
         T.down = { x: p.x, y: p.y, t: performance.now(), hit };
         if (hit) {

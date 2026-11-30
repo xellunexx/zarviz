@@ -101,7 +101,7 @@
     if (e.key === 'Enter' && !e.isComposing && !(lines && e.shiftKey)) { e.preventDefault(); finishAsk(text); }
     else if (e.key === 'Escape') { e.preventDefault(); finishAsk(null); }
   };
-  const finishAsk = (text) => {
+  const finishAsk = (text, trusted = false) => {
     if (!ask) return;
     const { id, h, label } = ask;
     const ask0 = ask;
@@ -110,7 +110,7 @@
     field.blur(); field.value = '';
     typing(false);
     h.close();
-    if (id) send({ type: 'answer', id, text });
+    if (id) send({ type: 'answer', id, text, ...(trusted ? { trusted: true } : {}) });
     // A typed request: the capsule comes out now, not when the brain gets round to starting the turn.
     if (id && text && ask0?.bar && notchOn()) N().begin();
   };
@@ -120,7 +120,7 @@
     if (ask) finishAsk(null);
     if (m.bar && bar && !m.mask && !m.choices) {
       // What it's saying stays up while you type: only what's sent interrupts it.
-      ask = { id: m.id, bar: true, h: { close: () => bar.close(), focus() {} }, choices: null, sel: -1, label: null };
+      ask = { id: m.id, bar: true, h: { close: () => bar.close(), focus() {} }, choices: null, choiceValues: null, trustedOnly: false, sel: -1, label: null };
       bar.open({
         placeholder: m.prompt || m.placeholder || '', value: m.value || '', label: field.getAttribute('aria-label'), cursor,
         onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onLeft: () => finishAsk(null),
@@ -133,13 +133,26 @@
     field.type = m.mask ? 'password' : 'text';
     // The question goes in the placeholder, so the bubble reads "Paste your API key…" until you type.
     const question = m.prompt || m.placeholder || '';
-    // A yes/no: Allow answers yes, any other button no. The field only takes keys then (Y, N, Tab, arrows, Enter).
+    // A yes/no (or structured choice list for trusted self-edit approvals).
     const choices = Array.isArray(m.choices) && m.choices.length ? m.choices.map(String) : null;
+    const choiceValues = Array.isArray(m.choiceValues) && choices && m.choiceValues.length === choices.length ? m.choiceValues : null;
+    const trustedOnly = !!m.trustedOnly;
+    const pickChoice = (i, trusted = false) => {
+      if (trustedOnly && !trusted) return;
+      const val = choiceValues ? (choiceValues[i] ?? null) : (i === 0 ? 'yes' : null);
+      finishAsk(val, trusted);
+    };
     const h = capR() && choices && !m.mask
-      ? N().prompt(question, choices, (i) => finishAsk(i === 0 ? 'yes' : null))
-      : a.prompt({ placeholder: question, mask: m.mask, onPress: focusField, choices, onChoose: (i) => finishAsk(i === 0 ? 'yes' : null) });
-    ask = { id: m.id, h, choices, sel: -1, label: null };
-    if (choices) { ask.label = field.getAttribute('aria-label'); field.setAttribute('aria-label', `${question} Press Y to allow or N to decline.`); }
+      ? N().prompt(question, choices, pickChoice)
+      : a.prompt({ placeholder: question, mask: m.mask, onPress: focusField, choices, onChoose: pickChoice });
+    ask = { id: m.id, h, choices, choiceValues, trustedOnly, sel: -1, label: null };
+    if (choices) {
+      ask.label = field.getAttribute('aria-label');
+      const keyHint = choiceValues?.includes('session')
+        ? 'Press Y to approve once, S for session approval, or N to decline.'
+        : 'Press Y to allow or N to decline.';
+      field.setAttribute('aria-label', `${question} ${keyHint}`);
+    }
     focusField();
   };
   // The bubble draws the caret where the field has it, so moving back to fix a word shows where typing goes.
@@ -152,14 +165,20 @@
     if (ask.choices) {
       if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
       e.preventDefault();
+      const trusted = e.isTrusted === true;
+      if (ask.trustedOnly && !trusted) return;
       const n = ask.choices.length, key = e.key.toLowerCase();
-      if (key === 'y') finishAsk('yes');
-      else if (key === 'n' || key === 'escape') finishAsk(null);
+      const vals = ask.choiceValues;
+      if (key === 'y') finishAsk(vals ? (vals.includes('once') ? 'once' : vals[0]) : 'yes', trusted);
+      else if (key === 's' && vals?.includes('session')) finishAsk('session', trusted);
+      else if (key === 'n' || key === 'escape') finishAsk(vals?.includes('deny') ? 'deny' : null, trusted);
       else if (key === 'tab' || key === 'arrowright' || key === 'arrowleft') {
         const back = key === 'arrowleft' || (key === 'tab' && e.shiftKey);
         ask.sel = ask.sel < 0 ? (back ? n - 1 : 0) : (ask.sel + (back ? n - 1 : 1)) % n;
         ask.h.select(ask.sel);
-      } else if ((key === 'enter' || key === ' ') && ask.sel >= 0) finishAsk(ask.sel === 0 ? 'yes' : null);
+      } else if ((key === 'enter' || key === ' ') && ask.sel >= 0) {
+        finishAsk(vals ? (vals[ask.sel] ?? null) : (ask.sel === 0 ? 'yes' : null), trusted);
+      }
       return;
     }
     setTimeout(syncField, 0); // arrows, Home and End move the caret without an input event

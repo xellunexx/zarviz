@@ -584,7 +584,7 @@
         // Fully gone (not even leaving): nothing of it is drawn.
         get gone() { return pres.state === 'hidden'; },
         hit: (x, y) => !!plug?.hit?.(x, y),
-        press: (x, y) => plug?.press?.(x, y),
+        press: (x, y, trusted) => plug?.press?.(x, y, trusted),
         wheel: (dy) => plug?.wheel?.(dy),
         get form() { return form; },
         // The user's size. While a drawing holds it as its cursor, it changes back to this one when it's let go.

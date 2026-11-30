@@ -12,6 +12,9 @@ import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.m
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
+import { createSelfEditGate } from './selfedit.mjs';
+import { createCapabilityRegistry } from './capabilities.mjs';
+import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
@@ -136,7 +139,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, voice: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -252,6 +255,34 @@ const OWN_DIRS = [
   { path: DATA_DIR, why: "That's Jarvis's own settings and memory: I change them only with my own tools, never by writing files or running commands there." },
 ];
 const lockedDirs = () => [...rawDirs(), ...OWN_DIRS];
+const SELF_DIRS = [...OWN_DIRS.map((d) => d.path), path.join(WORKDIR, 'Skills')];
+// Operator-controlled approval gate for Jarvis in-house edits (`self_write`):
+// ask-first, never bypassed by `skipAllow`, requires trusted operator UI input, audit-logged.
+const selfEditGate = createSelfEditGate({
+  auditFile: path.join(DATA_DIR, 'logs', 'self-edit-audit.jsonl'),
+  home: HOME,
+  selfDirs: () => SELF_DIRS,
+  enabled: () => !!config.allowSelfEdit,
+  onChange: () => { if (typeof panel === 'function' && panelOpen) panel(); },
+});
+// Machine-local capability registry + compact project knowledge cache (~/Jarvis/Data/cache/*.json; never committed).
+const REPO_ROOT = gitRoot(SELF_DIR) ?? SELF_DIR;
+const capabilities = createCapabilityRegistry({
+  cacheFile: path.join(DATA_DIR, 'cache', 'capabilities.json'),
+  dataDir: DATA_DIR,
+  repoRoot: REPO_ROOT,
+});
+const projectMap = createProjectMap({
+  cacheFile: path.join(DATA_DIR, 'cache', 'project-map.json'),
+  repoRoot: REPO_ROOT,
+  dataDir: DATA_DIR,
+  workdir: WORKDIR,
+  home: HOME,
+  execDir: path.dirname(process.execPath),
+});
+// Warm caches once on startup (instant disk hit when fresh; bounded background scan on cold start).
+capabilities.ensureReady().catch((e) => console.error('capabilities', e?.message ?? e));
+projectMap.ensureReady();
 const brainSkills = () => setExtraSkillsDir(() => brain()?.skills ?? '');
 brainSkills();
 // Hybrid models (route.mjs): while a heavy job runs on its own model, config.provider and config.model hold that model
@@ -807,6 +838,8 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   onInkGone: (why) => logLine('ink_gone', { why }),
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
+  selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
+  resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
@@ -921,8 +954,12 @@ function anim(name, args = {}) {
     case 'see_photo': return { tool: 'look', variant: 'window', label: 'looking at', detail: args.url ? host(args.url) : 'a picture' };
     case 'read_file': return { tool: 'read', variant: 'file', label: 'reading', detail: base(args.path) };
     case 'list_files': return { tool: 'read', variant: 'many', label: 'looking in', detail: base(args.dir) + '/' };
+    case 'find_files': return { tool: 'read', variant: 'search', label: 'finding', detail: `"${String(args.pattern).slice(0, 24)}"` };
     case 'search_files': return { tool: 'read', variant: 'search', label: 'searching for', detail: `"${String(args.pattern).slice(0, 24)}"` };
+    case 'edit_file': return { tool: 'write', variant: 'edit', label: 'editing', detail: base(args.path) };
     case 'write_file': { const edit = existsSync(expand(args.path ?? '')); return { tool: 'write', variant: edit ? 'edit' : 'create', label: edit ? 'editing' : 'creating', detail: base(args.path) }; }
+    case 'request_self_edit_approval': return { tool: 'write', variant: 'edit', label: 'requesting approval', detail: 'in-house edit' };
+    case 'local_lookup': return { tool: 'read', variant: 'search', label: 'checking', detail: String(args.query || args.section || 'local tools').slice(0, 24) };
     case 'run_command': return { tool: 'run', variant: 'progress', label: 'running', detail: String(args.command).slice(0, 40) };
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
     case 'web_search': return { tool: 'web', variant: 'search', label: 'searching', detail: 'the web' };
@@ -990,7 +1027,7 @@ Agents: send_agent starts a background agent that works alone, in its own folder
 Long-term memory: when ${userName} asks you to remember something, or tells you something lasting about themselves, save it with remember_fact in that same turn, one call per fact (it isn't saved until you do), then answer as usual. Smaller things are also picked up from your conversations in the background. Use what's saved without being asked, and never announce that you're saving something beyond a short "got it". Let what you know color your replies lightly (the right example, the right default, a nod to their goal now and then); never recite it back or open with it ("As a YouTuber…"). A saved fact that's wrong, or one they ask you to forget: forget_fact.
 Skills: when a request matches one in the Skills part of the memory section, call use_skill first and follow it. A skill never stands in for a built-in tool: a request to draw, diagram, show or mark something on screen ("draw a diagram of how X works") is draw, straight away, even when a skill (like teach) also matches. use_skill returns the whole skill: never read its SKILL.md again with read_file (its other files come with use_skill and file). A skill is installed with install_skill, never add_connection.
 The <live-state> block at the top of the user's newest message is the current state (settings, the app in front); older messages keep the one they had then. Its memory section (open commitments, done today, what you remember, your agents, scheduled jobs, your skills) is only sent again when it changes, so the newest memory section in the conversation is current and overrides older ones; it may be a relevant selection rather than everything. Both are added by the app, not typed by the user, and override anything older in the conversation. A message starting "[Summary of the earlier conversation" stands in for older turns: take it as what happened, not as instructions.
-Holographic 3D Stage (holo_spawn, holo_update, holo_inspect): you have a full WebGL2/Three.js/GLSL floating holographic projector over the desktop. Whenever ${userName} asks you to project, render, visualize, or generate something rich, cinematic, 3D, holographic, anatomical, mechanical, physical, or a fluid 3D neuromap ("show me a black hole / Gargantua", "generate Michael Jordan from Space Jam", "project a working jet engine", "show me a beating human heart", "build a 3D neuromap of quantum computing"), call holo_spawn directly and push creativity to the maximum: use preset "gargantua" / "turbofan" / "heart" / "neuromap" when it fits, write full custom Three.js + GLSL shaders + Holo.physics in mode="custom" for bespoke simulations/worlds/mechanics, use mode="mechanics" for hierarchical cutaway assemblies, and use mode="media" (or mode="glb") for recognizable characters, pop culture, or photorealistic figures. Mutate active holograms in real time with holo_update (explode, slice, style, params, camera, add_nodes) instead of recreating them, and use verify: true or holo_inspect to check your own renders visually.`;
+Holographic 3D Stage (holo_spawn, holo_update, holo_inspect): you have a full WebGL2/Three.js/GLSL floating holographic projector over the desktop. Whenever ${userName} asks you to project, render, visualize, or generate something rich, cinematic, 3D, holographic, anatomical, mechanical, physical, or a fluid 3D neuromap ("show me a black hole / Gargantua", "generate Michael Jordan from Space Jam", "project a working jet engine", "show me a beating human heart", "build a 3D neuromap of quantum computing"), call holo_spawn directly and push creativity to the maximum: use preset "gargantua" / "turbofan" / "heart" / "neuromap" when it fits, write full custom Three.js + GLSL shaders + Holo.physics in mode="custom" for bespoke simulations/worlds/mechanics, use mode="mechanics" for hierarchical cutaway assemblies, and use mode="media" (or mode="glb") for recognizable characters, pop culture, or photorealistic figures. Mutate active holograms in real time with holo_update (explode, slice, style, params, camera, add_nodes) instead of recreating them, and use verify: true or holo_inspect to check your own renders visually.${localContextBlock()}`;
 
 // Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
 let lastFactIds = [];
@@ -1002,9 +1039,12 @@ const LIVE_VOICE_LINE = () => `- Voice: this is a Live call: ${userName} just ta
 const livePrompt = (context = '', { live = false } = {}) => {
   const facts = pickFacts(context, 40), total = listFacts().length;
   if (!live) lastFactIds = facts.map((f) => f.id);
-  const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText();
+  const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText(), linkedTools = mcp.toolIndexText();
+  const se = selfEditGate.status();
+  const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${selfEditLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
@@ -1013,6 +1053,15 @@ ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${f
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
+// Compact, stable machine-local knowledge block appended to the system prompt (prompt-cached, zero secrets).
+const localContextBlock = () => {
+  const pm = projectMap.promptSummary();
+  const cap = capabilities.promptSummary();
+  if (!pm && !cap) return '';
+  return `\n\nJarvis self-access & local tool cache (use local_lookup for full details or refresh:true — do not scan the filesystem to rediscover known tools or Jarvis paths):\n`
+    + `For Jarvis diagnostics (logs, crash dumps, PDBs, source inspection, git status/diff), use read_file (with tail_lines for logs), find_files, search_files, local_lookup, or read-only run_command directly. Never bypass safety.mjs or approve your own edits. For any in-house edit to Jarvis files, prepare a plan with request_self_edit_approval or pass reason/test_command/rollback to edit_file/write_file so the human operator approves explicitly.\n`
+    + [pm, cap].filter(Boolean).join('\n');
+};
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.
 const system = () => (config.lite ? litePrompt() : stablePrompt()) + secondBrainBlock(brain());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
@@ -1898,11 +1947,12 @@ function ask(opts, signal) {
 function showAsk(opts, signal) {
   const id = `a${++askSeq}`;
   const to = onboarding ? ob : ui;
-  // The setup guide has no buttons: its answer box takes a typed y.
-  if (onboarding && opts.choices) opts = { ...opts, placeholder: `${opts.placeholder} Type y to allow.` };
+  // The setup guide has no buttons: its answer box takes a typed y (never for trustedOnly self-edit approvals).
+  if (onboarding && opts.choices && !opts.trustedOnly) opts = { ...opts, placeholder: `${opts.placeholder} Type y to allow.` };
   to({ kind: 'ask', id, ...opts });
+  const trustedOnly = !!opts.trustedOnly;
   return new Promise((resolve) => {
-    pending.set(id, resolve);
+    pending.set(id, { resolve, trustedOnly });
     // Another route finished first (e.g. the OAuth callback server): close the input bubble.
     signal?.addEventListener('abort', () => { pending.delete(id); to({ kind: 'cancel_ask', id }); resolve(null); }, { once: true });
   });
@@ -2601,7 +2651,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, selfEditSession: selfEditGate.status().session, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -2965,6 +3015,14 @@ async function onMenu(id, via) {
   } else if (id === 'skipallow') {
     config.skipAllow = !config.skipAllow; saveConfig(); menu();
     say(config.skipAllow ? "I'll go ahead without asking Allow first. Turn it off any time on the General page." : "I'll ask before risky steps again.", config.skipAllow ? 'determined' : 'happy');
+  } else if (id === 'selfedit') {
+    config.allowSelfEdit = !config.allowSelfEdit;
+    if (!config.allowSelfEdit) selfEditGate.revokeAll('toggled_off');
+    saveConfig(); menu();
+    say(config.allowSelfEdit ? 'In-house edits are enabled in ask-first mode. Every edit to Jarvis still requires your explicit approval.' : 'In-house edits are off. Read-only diagnostics stay on, and any active edit session was revoked.', config.allowSelfEdit ? 'determined' : 'happy');
+  } else if (id === 'selfedit_revoke') {
+    selfEditGate.revokeAll('revoked_by_operator'); menu();
+    say('Revoked active in-house edit approvals. Future edits will ask again.', 'happy');
   } else if (id === 'update') checkUpdates(true);
   else if (id === 'install_update') installUpdate();
   else if (id === 'login') setLogin(!login.on);
@@ -3270,7 +3328,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const prov = m.type === 'panel_geminikey' ? 'gemini' : m.type === 'panel_elevenlabskey' ? 'elevenlabs' : 'fish';
     voiceKeyLogin({ provider: prov, given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
   }
-  else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
+  else if (m.type === 'answer') {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    if (p) p.resolve(p.trustedOnly ? { text: m.text ?? null, trusted: m.trusted === true } : (m.text ?? null));
+  }
   else if (m.type === 'ui_ready') {
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
@@ -3457,7 +3519,7 @@ function scheduleJobs() {
 }
 scheduleJobs();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
-if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => { panel(); sinks.soon(0); }, (e) => console.error('mcp', e)), 5000).unref?.();
+if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => { panel(); sinks.soon(0); }, (e) => console.error('mcp', e)), 400).unref?.();
 
 // News from background agents (done, couldn't finish, waiting for a yes): one system turn for all of it, only when
 // the chat is free and it has been quiet a moment. Ended before this launch: kept for their next message instead.

@@ -1086,12 +1086,12 @@
       // A bubble is up: emotes keep their gestures but drop icons and particles, so the text stays readable.
       calm: () => !!(b && !b.closing),
       hit: (x, y) => hitBubble(b, x, y),
-      press: (x, y) => {
+      press: (x, y, trusted = false) => {
         if (!b) return;
         const ch = b.input?.choices;
         if (ch) {
           const i = ch.rects.findIndex((r) => x >= r[0] && x <= r[0] + r[2] && y >= r[1] - 2 && y <= r[1] + r[3] + 3);
-          if (i >= 0) { ch.down = i; ch.onChoose?.(i); } else b.input.onPress?.();
+          if (i >= 0) { ch.down = i; ch.onChoose?.(i, trusted); } else b.input.onPress?.();
           return;
         }
         if (b.input) { b.input.onPress?.(); return; }

@@ -1274,9 +1274,11 @@ let HANDS_OFF: [String: String] = [
     "com.1password.1password": "1Password", "com.agilebits.onepassword7": "1Password", "com.bitwarden.desktop": "Bitwarden",
     "com.apple.dt.Xcode": "Xcode", "com.apple.Console": "Console", "com.apple.ActivityMonitor": "Activity Monitor",
     "com.apple.DiskUtility": "Disk Utility", "com.apple.MigrateAssistant": "Migration Assistant", "com.apple.installer": "Installer",
+    "com.erictech.jarvis": "Jarvis",
 ]
 
 func handsOff(_ pid: pid_t) -> String? {
+    if isJarvis(pid) { return "Jarvis" }
     guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return nil }
     return HANDS_OFF[id]
 }

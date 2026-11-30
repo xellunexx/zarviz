@@ -150,6 +150,20 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     return rows.map((s) => `- ${s.name}: ${s.state === 'connected' ? `connected, ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'}` : s.state === 'needs-login' ? "needs sign-in (the Abilities page's Connections tab)" : s.state === 'needs-key' ? `needs a key (${s.error})` : s.state === 'error' ? `not working: ${String(s.error ?? '').slice(0, 120)}` : 'not connected yet'}`).join('\n');
   }
 
+  /** Compact tool-name index for already-connected servers (so the model can call use_connection without an extra discovery round-trip). */
+  function toolIndexText() {
+    const lines = [];
+    for (const s of status()) {
+      if (!s.enabled || s.state !== 'connected') continue;
+      const l = live.get(s.name);
+      if (!l?.tools?.length) continue;
+      const names = l.tools.map((t) => (t.name.startsWith(PREFIX(s.name)) ? t.name.slice(PREFIX(s.name).length) : t.name));
+      const shown = names.slice(0, 24).join(', ') + (names.length > 24 ? `, …(+${names.length - 24})` : '');
+      lines.push(`  - ${s.name} tools: ${shown}`);
+    }
+    return lines.join('\n');
+  }
+
   /** A server's tools: [{ name, description, schema, annotations }], optionally only those matching query. */
   async function tools(server, query = '') {
     await ready();
@@ -180,7 +194,7 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     return out;
   }
 
-  return { ready, probe, add, remove, setEnabled, login, status, liveText, tools, tool, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
+  return { ready, probe, add, remove, setEnabled, login, status, liveText, toolIndexText, tools, tool, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
 }
 
 // gg's client, loaded only when a connection is first needed.

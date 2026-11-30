@@ -140,6 +140,8 @@ pub fn hands_off(exe: &str) -> Option<&'static str> {
         "keepass" => "KeePass",
         "keepassxc" => "KeePassXC",
         "devenv" => "Visual Studio",
+        // Never allow the agent to click or type into Jarvis's own UI or approval prompts.
+        "jarvis" | "jarvis-voice" | "jarvis-hands" => "Jarvis",
         _ => return None,
     })
 }
@@ -852,6 +854,7 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
         ("cmd++ zooms in, ctrl+end goes to the end", parse_combo("cmd++") == Some((MOD_CTRL | MOD_SHIFT, 0xBB)) && parse_combo("ctrl+end") == Some((MOD_CTRL, 0x23))),
         ("unknown keys fail", parse_combo("cmd+banana").is_none() && parse_combo("").is_none()),
         ("terminals and password apps are hands-off", hands_off("cmd") == Some("Command Prompt") && hands_off("WindowsTerminal").is_some() && hands_off("KeePassXC").is_some()),
+        ("Jarvis itself is hands-off so the agent cannot click its own approvals", hands_off("jarvis") == Some("Jarvis") && hands_off("Jarvis").is_some() && hands_off("jarvis-hands").is_some()),
         ("everyday apps aren't", hands_off("notepad").is_none() && hands_off("msedge").is_none()),
         ("a guess a few pixels off fits the square", fit_box(&img, 100, 60, Rect::new(25.0, 5.0, 20.0, 20.0), 0) == Some(Rect::new(30.0, 10.0, 20.0, 20.0))),
         ("a loose guess round a small dot fits the dot", fit_box(&img, 100, 60, Rect::new(63.0, 33.0, 20.0, 20.0), 0) == Some(Rect::new(70.0, 40.0, 6.0, 6.0))),

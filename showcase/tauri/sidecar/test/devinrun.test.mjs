@@ -63,7 +63,7 @@ const ses = log.find((l) => l.sessionNew).sessionNew;
 assert.equal(ses.cwd, a.dir);
 assert.equal(ses.mcpServers.length, 1);
 assert.equal(ses.mcpServers[0].name, 'jarvis');
-assert.deepEqual([...log.find((l) => l.tools).tools].sort(), ['finish', 'list_files', 'plan', 'read_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file'], 'only its own tools, plus plan and finish');
+assert.deepEqual([...log.find((l) => l.tools).tools].sort(), ['edit_file', 'find_files', 'finish', 'list_files', 'plan', 'read_file', 'run_command', 'search_files', 'web_fetch', 'web_search', 'write_file'], 'only its own tools, plus plan and finish');
 assert.deepEqual(log.find((l) => l.setConfig).setConfig, { sessionId: 'fake-session', configId: 'model', value: 'swe-ok' }, 'our model, set on the session');
 const first = log.find((l) => l.prompt);
 assert.ok(first.prompt.startsWith(DEVIN_TOOL_NOTE), 'first it is told its own tools are off and to use ours');
