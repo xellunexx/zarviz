@@ -22,6 +22,13 @@ html, body { height: 100%; background: transparent; }
   color: var(--ink);
   border: 1px solid var(--line-hi);
   transform-origin: 50% 0;
+  opacity: var(--jarvis-opacity, 1);
+}
+.frame.minimized {
+  height: 86px;
+}
+.frame.minimized .split, .frame.minimized .note {
+  display: none !important;
 }
 /* Above the icon (a taskbar at the bottom): it opens from its bottom edge. */
 .frame.from-bottom { transform-origin: 50% 100%; }
@@ -69,7 +76,13 @@ html, body { height: 100%; background: transparent; }
 }
 
 /* ---------- header: who, and what it's doing right now ---------- */
-.head { display: flex; align-items: center; gap: 8px; padding: 6px var(--gut) 6px 4px; }
+.head { display: flex; align-items: center; gap: 8px; padding: 6px var(--gut) 6px 4px; cursor: grab; user-select: none; }
+.head:active { cursor: grabbing; }
+.head button { cursor: pointer; }
+.head-ctrls { flex: none; margin-inline-start: auto; display: flex; align-items: center; gap: 10px; }
+.head-ctrl { font-size: var(--t-small); }
+/* Quit, top right: asks first (the .arm Confirm, like Forget). */
+.head-quit { flex: none; font-size: var(--t-small); }
 .head-text { min-width: 0; flex: 1; display: grid; }
 /* Jarvis stands on a small LED pad, like the setup guide's. */
 .avatar { flex: none; width: 100px; height: 74px; margin-inline-end: -10px; background: radial-gradient(closest-side, rgba(120, 255, 226, 0.10), transparent) 50% 92% / 70% 22% no-repeat; }
@@ -92,8 +105,6 @@ html, body { height: 100%; background: transparent; }
 #head-update { flex: none; margin-inline-start: 2px; }
 #head-update[hidden] { display: none; }
 .by { margin: 2px 0 0; font-size: var(--t-small); line-height: 1.35; color: var(--ink-3); }
-/* Quit, top right: asks first (the .arm Confirm, like Forget). */
-.head-quit { flex: none; margin-inline-start: auto; font-size: var(--t-small); }
 
 /* ---------- look tiles: each look, live ---------- */
 .looks { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; }

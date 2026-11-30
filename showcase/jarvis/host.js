@@ -7,6 +7,7 @@
   if (!invoke) return;
   const send = (msg) => invoke('sidecar_send', { msg }).catch(() => {});
   const typing = (on) => invoke('set_typing', { on }).catch(() => {});
+  Jarvis.send = send;
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
@@ -125,7 +126,7 @@
       ask = { id: m.id, bar: true, h: { close: () => bar.close(), focus() {} }, choices: null, choiceValues: null, trustedOnly: false, sel: -1, label: null };
       bar.open({
         placeholder: m.prompt || m.placeholder || '', value: m.value || '', label: field.getAttribute('aria-label'), cursor,
-        onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onLeft: () => finishAsk(null),
+        onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onBlur: () => typing(false), onLeft: () => finishAsk(null),
       });
       focusField();
       return;
@@ -319,10 +320,14 @@
           const p = a.visible ? [a.pos.x, a.pos.y - a.pos.r - 28] : cursor ? [cursor[0] + 30, cursor[1] + 26] : [innerWidth / 2, innerHeight / 3];
           Jarvis.agentHome?.hatch(p);
         } else if (notchOn()) N().begin();
-        else if (!listen?.open && !waveTurn) thought = a.think('', { stream: true });
+        else {
+          N()?.clearThoughts?.();
+          if (!listen?.open && !waveTurn) thought = a.think('', { stream: true });
+        }
         break;
       case 'thinking':
         if (notchOn()) { if (!research && !agentish) N().think(e.text); break; }
+        N()?.recordThought?.(e.text);
         if (speech || listen?.open || research || agentish || (waveTurn && !a.visible)) break;
         if (!thought) thought = a.think('', { stream: true, quiet: true });
         thought.append(e.text);
@@ -379,6 +384,7 @@
           N().tool(toolWords(e.anim));
           break;
         }
+        N()?.recordTool?.(toolWords(e.anim));
         endTalk();
         // The web: just the task tag ("searching the web"), and the answer is said in the bubble. The card is for an
         // answer that breaks down into points (LISTY), not every lookup; one already open this turn says what it checks.
@@ -464,15 +470,15 @@
     if (m.type === 'state' && m.state === 'listening') {
       hearing = true;
       dropAutoListen();
-      if (ask) finishAsk(null);
-      endTalk();
+      // Voice is a parallel conversation layer: never tear down copyable output cards (panel()), ask-bar, or an active turn.
+      if (ask && !ask.bar && !ask.trustedOnly) finishAsk(null);
+      if (!responding) endTalk();
       heard = null;
-      panel()?.close();
       listenTake++;
-      // Notch mode: the capsule listens (the cursor pill is switched off then, voice/wave.swift).
+      // Notch mode: the capsule listens while keeping any pinned output card intact.
       if (notchOn()) {
         waveTurn = false;
-        thought?.end(); thought = null;
+        if (!responding) { thought?.end(); thought = null; }
         if (a.visible) a.hide();
         N().listen();
         Jarvis.sfx?.play('listen');
@@ -555,6 +561,11 @@
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
+    if (m.kind === 'ui_prefs') {
+      if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
+      if (m.showThoughts != null) Jarvis.notch?.setThoughts?.(m.showThoughts);
+      return;
+    }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
     if (m.kind === 'voice_fx') { Jarvis.voiceOut?.setFx?.(m.fx); return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }

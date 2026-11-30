@@ -51,8 +51,28 @@
 @property --w { syntax: '<length>'; inherits: true; initial-value: 180px; }
 @property --h { syntax: '<length>'; inherits: true; initial-value: 32px; }
 @property --r { syntax: '<length>'; inherits: true; initial-value: 0px; }
-.nc.on { visibility: visible; }
+.nc.on { visibility: visible; opacity: var(--jarvis-opacity, 1); }
 .nc.hot { pointer-events: auto; cursor: default; }
+.nc.custom-pos, .nc.custom-pos .nc-body { transition: --w .28s cubic-bezier(.22, 1, .36, 1), --h .28s cubic-bezier(.22, 1, .36, 1), --r .28s ease, box-shadow .25s ease !important; }
+.nc.flip-up.drop.full .nc-body { top: auto; bottom: calc(var(--row) + 8px); }
+.nc-bhead { display: flex; align-items: center; gap: 6px; padding: 0 0 8px; margin-bottom: 6px; border-bottom: 1px solid rgba(120, 255, 226, .16); user-select: none; }
+.nc-bdrag { flex: 1; min-width: 0; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-2); cursor: grab; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nc-bdrag:active { cursor: grabbing; }
+.nc-bbtn, .nc-rbtn { all: unset; box-sizing: border-box; height: 22px; padding: 0 8px; border-radius: 6px; font: 600 10.5px/1 "Martian Mono", ui-monospace, monospace; color: var(--ink-2); background: rgba(120, 255, 226, .08); border: 1px solid rgba(120, 255, 226, .22); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; transition: background .12s ease, color .12s ease, border-color .12s ease; }
+.nc-bbtn:hover, .nc-rbtn:hover { background: rgba(120, 255, 226, .18); color: #fff; border-color: rgba(120, 255, 226, .45); }
+.nc-bbtn[data-active="true"], .nc-rbtn[data-active="true"] { background: rgba(120, 255, 226, .24); color: var(--accent); border-color: var(--accent); }
+.nc-bbtn[data-copied="true"] { background: var(--accent); color: #032722; border-color: var(--accent); }
+.nc-bbtn.danger, .nc-rbtn.danger { color: #ffb4a8; border-color: rgba(255, 138, 120, .38); background: rgba(255, 106, 47, .12); }
+.nc-bbtn.danger:hover, .nc-rbtn.danger:hover { background: rgba(255, 106, 47, .26); color: #fff; border-color: #ff8a78; }
+.nc-rbtns { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; pointer-events: auto; }
+.nc-rbtn { height: 20px; padding: 0 6px; font-size: 10px; }
+.nc-thoughts { margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: rgba(14, 42, 46, .65); border: 1px solid rgba(120, 255, 226, .2); font-size: 11px; line-height: 1.45; color: var(--ink-2); max-height: 110px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.nc-thoughts-head { display: flex; align-items: center; justify-content: space-between; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--accent); margin-bottom: 4px; }
+.nc-agents { display: flex; flex-direction: column; gap: 5px; margin: 0 0 8px; padding: 7px 10px; border-radius: 10px; background: rgba(11, 34, 36, .78); border: 1px solid rgba(120, 255, 226, .24); }
+.nc-agent-row { display: flex; align-items: center; gap: 8px; font-size: 11px; line-height: 1.35; }
+.nc-agent-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px var(--accent); flex: none; }
+.nc-agent-info { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.nc-agent-step { color: var(--ink-2); font-size: 10.5px; }
 /* Folding back: no spring, it should look like it's being drawn in. */
 .nc.closing { transition: --w .34s cubic-bezier(.55, 0, .75, .2) .12s, --h .3s cubic-bezier(.5, 0, .7, .3), --r .3s ease-in,
   top .42s cubic-bezier(.6, 0, .8, .35) .08s; }
@@ -214,9 +234,26 @@
   sr.setAttribute('role', 'status');
   const announce = (t) => { sr.textContent = ''; setTimeout(() => { sr.textContent = String(t ?? '').replace(/\*\*|__|`|^#+\s*/gm, ''); }, 60); };
   el.innerHTML = '<div class="nc-skin" aria-hidden="true"><i class="nc-glow l"></i><i class="nc-glow r"></i></div>'
-    + '<div class="nc-row"><span class="nc-mark">JARVIS</span><canvas class="nc-globe" aria-hidden="true"></canvas>'
-    + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span></div></div>'
-    + '<div class="nc-body"><p class="nc-text"></p><div class="nc-choices" hidden></div></div>';
+    + '<div class="nc-row" title="Drag to move anywhere · Click to fold or restore"><span class="nc-mark">JARVIS</span><canvas class="nc-globe" aria-hidden="true"></canvas>'
+    + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span>'
+    + '<span class="nc-rbtns">'
+    + '<button type="button" class="nc-rbtn nc-rbtn-thoughts" title="Toggle live thought process">Thoughts</button>'
+    + '<button type="button" class="nc-rbtn danger nc-rbtn-stop" hidden title="Cancel active generation">Cancel</button>'
+    + '<button type="button" class="nc-rbtn nc-rbtn-min" hidden title="Minimize or restore output">Restore</button>'
+    + '<button type="button" class="nc-rbtn nc-rbtn-close" title="Close capsule">×</button>'
+    + '</span></div></div>'
+    + '<div class="nc-body">'
+    + '<div class="nc-bhead">'
+    + '<span class="nc-bdrag" title="Drag to move output box">⋮⋮ <span class="nc-btitle">Output</span></span>'
+    + '<button type="button" class="nc-bbtn nc-btn-thoughts" title="Show or hide live thought process">Thoughts</button>'
+    + '<button type="button" class="nc-bbtn nc-btn-copy" title="Copy generated artifact">Copy</button>'
+    + '<button type="button" class="nc-bbtn danger nc-btn-stop" hidden title="Cancel running response">Cancel</button>'
+    + '<button type="button" class="nc-bbtn nc-btn-min" title="Minimize output to capsule pill">Minimize</button>'
+    + '<button type="button" class="nc-bbtn nc-btn-close" title="Close output">×</button>'
+    + '</div>'
+    + '<div class="nc-agents" hidden></div>'
+    + '<div class="nc-thoughts" hidden><div class="nc-thoughts-head"><span>Thought Process</span><button type="button" class="nc-bbtn nc-btn-copy-thoughts">Copy</button></div><div class="nc-thoughts-body"></div></div>'
+    + '<p class="nc-text"></p><div class="nc-choices" hidden></div></div>';
   // The goo: blurred, then its alpha thresholded, so shapes that touch melt into one (metaballs). The notch, a tongue,
   // the pill and two droplets live in it while it pours out or melts back. It's drawn twice from the same shapes:
   // - fill: the capsule's black, faded by a vertical mask so the bridge is black where it leaves the notch, clear in
@@ -259,6 +296,9 @@
   document.fonts?.addEventListener?.('loadingdone', () => refit?.());
   const $ = (s) => el.querySelector(s);
   const globe = $('.nc-globe'), label = $('.nc-label'), textEl = $('.nc-text'), choicesEl = $('.nc-choices'), wave = $('.nc-wave');
+  const bodyEl = $('.nc-body'), btitleEl = $('.nc-btitle'), thoughtsEl = $('.nc-thoughts'), thoughtsBodyEl = $('.nc-thoughts-body'), agentsEl = $('.nc-agents');
+  const btnThoughts = $('.nc-btn-thoughts'), rbtnThoughts = $('.nc-rbtn-thoughts'), btnCopy = $('.nc-btn-copy'), btnCopyThoughts = $('.nc-btn-copy-thoughts');
+  const btnStop = $('.nc-btn-stop'), rbtnStop = $('.nc-rbtn-stop'), btnMin = $('.nc-btn-min'), rbtnMin = $('.nc-rbtn-min'), btnClose = $('.nc-btn-close'), rbtnClose = $('.nc-rbtn-close');
 
   // ---------- geometry ----------
   // The notch as the shell reported it (main.rs safe_js): left edge, width and height in this screen's CSS px.
@@ -279,57 +319,67 @@
     if (R.safeTop0 == null) R.safeTop0 = R.safe?.top ?? 0;
     if (R.safe) R.safe.top = Math.max(R.safeTop0, px);
   };
-  // The shape it should have now: open for a prompt or a reply (unless folded), else the slim one.
-  // The card waits for the pill to split off the notch, and goes back in before the pill does.
-  const want = () => (!st.retractT && st.liq?.dir !== 'out' && (st.prompt || (st.text && !st.folded)) ? 'full' : 'compact');
+  // The shape it should have now: open for a prompt, reply, pinned output, thoughts, or active agents (unless folded), else the slim one.
+  const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length)) || st.agents.length);
+  const want = () => (!st.retractT && st.liq?.dir !== 'out' && hasBody() && !st.folded ? 'full' : 'compact');
   const apply = (s) => {
+    // Adaptive shape: when dragged away from the top edge (y > 14), automatically adapt to floating capsule ('drop').
+    if (st.pos && st.pos.y > 14 && !drop()) el.classList.add('drop');
+    else if (st.pos && st.pos.y <= 14 && st.baseStyle === 'spread' && drop()) el.classList.remove('drop');
+    el.classList.toggle('custom-pos', !!st.pos);
+    el.classList.toggle('flip-up', !!(st.pos && st.pos.y > innerHeight * 0.56));
     if (drop()) return applyDrop(s);
-    el.style.setProperty('--y', '0px');
     const n = notch(), row = Math.max(n.h, 34);
-    el.style.left = `calc(${n.x + n.w / 2}px - var(--w) / 2)`;
+    const cx = st.pos ? clamp(st.pos.cx, 110, innerWidth - 110) : (n.x + n.w / 2);
+    const topY = st.pos ? clamp(st.pos.y, 0, Math.max(0, innerHeight - row - 8)) : 0;
+    el.style.setProperty('--y', `${Math.round(topY)}px`);
+    el.style.left = `calc(${Math.round(cx)}px - var(--w) / 2)`;
     el.style.setProperty('--row', `${row}px`);
-    // Both wings as wide as the status needs (the capsule stays centred on the notch), within reason.
-    // Left wing: globe and name; right wing: the status. Both as wide as the wider one, so it stays centred.
     const mark = $('.nc-mark');
     const need = Math.max(12 + 28 + 8 + mark.scrollWidth + 18, (st.statusW ?? $('.nc-status').scrollWidth) + 34);
-    const wing = clamp(Math.ceil(need), WING, 240);
+    const wing = clamp(Math.ceil(need), WING, 280);
     el.style.setProperty('--wing', `${wing}px`);
     let w = n.w, h = n.real ? n.h : 0, r = n.real ? n.h * 0.36 : 0;
     if (s === 'compact') { w = n.w + wing * 2; h = row; r = row / 2; }
     else if (s === 'full') {
       w = Math.min(Math.max(OPEN_W, n.w + WING * 2), innerWidth - 24);
       el.style.setProperty('--bw', `${Math.round(w)}px`);
-      const body = $('.nc-body');
-      h = row + body.scrollHeight; r = 26;
+      h = row + bodyEl.scrollHeight; r = 26;
     }
     el.style.setProperty('--w', `${Math.round(w)}px`);
     el.style.setProperty('--h', `${Math.round(h)}px`);
     el.style.setProperty('--r', `${Math.round(r)}px`);
-    // The fillets only make sense against a real notch, or once there's a capsule to flow from.
-    el.style.setProperty('--f', `${s === 'rest' && !n.real ? 0 : FILLET}px`);
+    el.style.setProperty('--f', `${(s === 'rest' && !n.real) || topY > 2 ? 0 : FILLET}px`);
     el.classList.toggle('compact', s === 'compact');
     el.classList.toggle('full', s === 'full');
     shape = s;
-    reserve(s === 'rest' ? 0 : Math.round(h + 10));
+    reserve(s === 'rest' || topY > 40 ? 0 : Math.round(topY + h + 10));
   };
-  // Drop: at rest a pill hidden inside the notch (or above the top edge); out, a pill floating GAP below it.
+  // Drop: at rest a pill hidden inside the notch (or above the top edge); out, a pill floating GAP below it (or at custom dragged position).
   const applyDrop = (s) => {
     const n = notch(), row = DROP_ROW;
-    el.style.left = `calc(${n.x + n.w / 2}px - var(--w) / 2)`;
+    const cx = st.pos ? clamp(st.pos.cx, 110, innerWidth - 110) : (n.x + n.w / 2);
+    el.style.left = `calc(${Math.round(cx)}px - var(--w) / 2)`;
     el.style.setProperty('--row', `${row}px`);
     el.style.setProperty('--f', '0px');
     const statusW = st.statusW ?? $('.nc-status').scrollWidth;
     let w = n.real ? n.w * 0.62 : 120, h = n.real ? Math.min(n.h, row) : row, r = h / 2, y = n.real ? 0 : -row - 12;
     if (s === 'compact') {
-      // The globe dead centre: both sides as wide as the wider of the name and the status.
       const side = Math.max($('.nc-mark').scrollWidth, statusW);
-      w = Math.max(190, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2; y = n.h + GAP;
+      w = Math.max(220, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2;
+      y = st.pos ? clamp(st.pos.y, 4, Math.max(4, innerHeight - row - 8)) : (n.h + GAP);
     } else if (s === 'full') {
       const side = Math.max($('.nc-mark').scrollWidth, statusW);
-      w = Math.max(190, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2; y = n.h + GAP;
-      el.style.setProperty('--bw', `${Math.round(Math.min(OPEN_W, innerWidth - 24))}px`);
+      w = Math.max(220, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2;
+      y = st.pos ? clamp(st.pos.y, 4, Math.max(4, innerHeight - row - 8)) : (n.h + GAP);
+      const bw = Math.round(Math.min(OPEN_W, innerWidth - 24));
+      el.style.setProperty('--bw', `${bw}px`);
+      // Keep body card inside screen horizontally when capsule is dragged near left/right edge, plus any detached body drag offset.
+      const half = bw / 2, minCx = half + 8, maxCx = innerWidth - half - 8;
+      const clampedShift = clamp(cx, minCx, maxCx) - cx + (st.bodyOff?.dx || 0);
+      const dy = st.bodyOff?.dy || 0;
+      bodyEl.style.transform = clampedShift || dy ? `translate(${Math.round(clampedShift)}px, ${Math.round(dy)}px)` : '';
     }
-    // Within a turn the pill only grows: a shorter status doesn't shrink it and grow it again a moment later.
     if (s !== 'rest') st.minW = Math.max(st.minW || 0, w);
     el.style.setProperty('--w', `${Math.round(Math.min(w, innerWidth - 24))}px`);
     el.style.setProperty('--h', `${Math.round(h)}px`);
@@ -338,12 +388,16 @@
     el.classList.toggle('compact', s === 'compact');
     el.classList.toggle('full', s === 'full');
     shape = s;
-    const card = s === 'full' ? 8 + (parseFloat(getComputedStyle($('.nc-body')).getPropertyValue('--bh')) || $('.nc-body').scrollHeight) : 0;
-    reserve(s === 'rest' ? 0 : Math.round(y + h + card + 12));
+    const card = s === 'full' ? 8 + (parseFloat(getComputedStyle(bodyEl).getPropertyValue('--bh')) || bodyEl.scrollHeight) : 0;
+    reserve(s === 'rest' || (st.pos && st.pos.y > 40) ? 0 : Math.round(y + h + card + 12));
   };
 
   // ---------- state ----------
-  const st = { mode: null, open: false, text: '', heard: '', mic: 0, lingerAt: 0, linger: 0, speech: null, prompt: null, hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true };
+  const st = {
+    mode: null, open: false, text: '', pinnedText: '', heard: '', mic: 0, lingerAt: 0, linger: 0, speech: null, prompt: null,
+    hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true,
+    pos: null, bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
+  };
   let raf = 0, last = 0;
   const jst = { t: 0, dt: 0.016, mode: null, act: null, actA: 0, open: 1, look: [0, 0], sq: 0, wide: 0, dizzy: 0, happy: 0, sleepy: 0, voice: null, heard: 0 };
 
@@ -454,22 +508,90 @@
   // Grows (or shrinks) to fit what's in it, once the text has laid out.
   // One re-fit per frame at most, however fast the words stream in.
   let fitQ = 0;
-  const refit = () => { if (st.open && !fitQ) fitQ = requestAnimationFrame(() => { fitQ = 0; if (st.open) { textEl.classList.toggle('short', textEl.scrollHeight <= MAX_BODY);
-    // New words keep the newest line in view, unless they've scrolled up to read: then it stays where they are.
+  const syncControls = () => {
+    const busyNow = !!(R.notch._busy?.() || st.mode === 'think' || st.mode === 'tool' || st.mode === 'reply' || st.mode === 'talk' || R.voiceOut?.playing?.());
+    if (btnStop) btnStop.hidden = !busyNow;
+    if (rbtnStop) rbtnStop.hidden = !busyNow;
+    const activeText = st.text || st.pinnedText;
+    if (btnCopy) btnCopy.hidden = !activeText;
+    if (btnMin) {
+      btnMin.textContent = st.folded ? 'Restore' : 'Minimize';
+      btnMin.title = st.folded ? 'Restore output box' : 'Minimize output to capsule pill';
+    }
+    if (rbtnMin) {
+      rbtnMin.hidden = !hasBody();
+      rbtnMin.textContent = st.folded ? 'Restore' : 'Minimize';
+    }
+    if (btnThoughts) btnThoughts.dataset.active = String(!!st.showThoughts);
+    if (rbtnThoughts) rbtnThoughts.dataset.active = String(!!st.showThoughts);
+    if (btitleEl) {
+      btitleEl.textContent = st.prompt ? 'Approval Required' : (!st.text && st.pinnedText) ? 'Pinned Output' : busyNow ? 'Live Output' : 'Output';
+    }
+    const hasThoughts = st.showThoughts && (st.thoughts || st.toolsLog.length > 0);
+    if (thoughtsEl) {
+      thoughtsEl.hidden = !hasThoughts;
+      if (hasThoughts && thoughtsBodyEl) {
+        const lines = [];
+        if (st.toolsLog.length) lines.push(...st.toolsLog.map((t) => `• ${t}`));
+        if (st.thoughts) lines.push(st.thoughts.trim());
+        thoughtsBodyEl.textContent = lines.join('\n');
+        thoughtsEl.scrollTop = thoughtsEl.scrollHeight;
+      }
+    }
+    if (agentsEl) {
+      const liveAgents = st.agents.filter((a) => a.state === 'working' || a.state === 'waiting');
+      agentsEl.hidden = !liveAgents.length;
+      if (liveAgents.length) {
+        agentsEl.replaceChildren(...liveAgents.map((a) => {
+          const row = document.createElement('div');
+          row.className = 'nc-agent-row';
+          const dot = document.createElement('span');
+          dot.className = 'nc-agent-dot';
+          const info = document.createElement('span');
+          info.className = 'nc-agent-info';
+          info.textContent = `${a.title || 'Agent'} `;
+          const step = document.createElement('span');
+          step.className = 'nc-agent-step';
+          step.textContent = `· ${a.state === 'waiting' ? 'Waiting for OK' : (a.step || 'Working')}`;
+          info.appendChild(step);
+          const stopB = document.createElement('button');
+          stopB.type = 'button';
+          stopB.className = 'nc-bbtn danger';
+          stopB.textContent = 'Cancel';
+          stopB.title = `Cancel ${a.title || 'agent'}`;
+          stopB.addEventListener('click', (e) => {
+            e.stopPropagation();
+            stopB.disabled = true;
+            stopB.textContent = 'Stopping…';
+            R.send?.({ type: 'agent_stop', id: a.id });
+          });
+          row.append(dot, info, stopB);
+          return row;
+        }));
+      }
+    }
+  };
+  const refit = () => { if (st.open && !fitQ) fitQ = requestAnimationFrame(() => { fitQ = 0; if (st.open) {
+    syncControls();
+    textEl.classList.toggle('short', textEl.scrollHeight <= MAX_BODY);
     if (st.follow) textEl.scrollTop = textEl.scrollHeight;
     edges();
-    // The card eases to its new height as lines arrive, instead of jumping a line at a time.
-    const body = $('.nc-body'); body.style.setProperty('--bh', `${Math.ceil(textEl.offsetHeight + (choicesEl.hidden ? 0 : choicesEl.offsetHeight + 12) + 30)}px`);
+    const bheadH = $('.nc-bhead')?.offsetHeight ? $('.nc-bhead').offsetHeight + 8 : 28;
+    const agentsH = agentsEl && !agentsEl.hidden ? agentsEl.offsetHeight + 8 : 0;
+    const thoughtsH = thoughtsEl && !thoughtsEl.hidden ? thoughtsEl.offsetHeight + 8 : 0;
+    const choicesH = choicesEl.hidden ? 0 : choicesEl.offsetHeight + 12;
+    bodyEl.style.setProperty('--bh', `${Math.ceil(bheadH + agentsH + thoughtsH + textEl.offsetHeight + choicesH + 30)}px`);
     apply(want()); } }); };
   const render = () => {
-    const words = st.text || st.heard;
-    textEl.classList.toggle('nc-heard', !st.text && !!st.heard);
-    // One block per line, so a line in Arabic runs right to left and lines in English stay left to right.
+    const activeText = st.text || st.pinnedText;
+    const words = activeText || st.heard;
+    textEl.classList.toggle('nc-heard', !activeText && !!st.heard);
     const keep = textEl.scrollTop;
     textEl.replaceChildren(...words.replace(/\*\*|__|`|^#+\s*/gm, '').split('\n').map((ln) => {
       const d = document.createElement('div'); d.className = 'nc-line'; d.dir = 'auto'; d.textContent = ln || '\u200b'; return d;
     }));
-    if (!st.follow) textEl.scrollTop = keep; // scrolled up to read: new words don't move it
+    if (!st.follow) textEl.scrollTop = keep;
+    syncControls();
     refit();
   };
   // It takes clicks only while it has buttons or something to read (hovering keeps it open).
@@ -608,8 +730,8 @@
     if (playing) { st.talkAt = now; if (st.mode !== 'listen' && st.mode !== 'talk' && st.mode !== 'error' && st.mode !== 'ask') setMode('talk', ''); }
     else if (st.mode === 'talk' && now - (st.talkAt ?? 0) > 400) setMode('done', '');
     if (st.mode === 'listen' || st.mode === 'talk') drawWave(now / 1000);
-    // After the turn: stay while the voice plays or the cursor rests on it, then fold back in.
-    if (st.open && st.lingerAt && !st.prompt) {
+    // Persistence rule: when output text is displayed, never auto-dismiss on a timer; wait for deliberate Minimize or Close.
+    if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting')) {
       const speaking = st.speech ? !R.voiceOut?.finished?.(st.speech) : playing;
       if (speaking || st.hover) st.lingerAt = now;
       else if (now - st.lingerAt > st.linger) close();
@@ -623,7 +745,7 @@
   // the notch reaches down, the pill squashes, stretches up into it and melts away.
   const OUT_MS = 820, IN_MS = 620;
   const pour = (dir) => {
-    if (!drop() || reduced()) { st.liq = null; return; }
+    if (!drop() || reduced() || st.pos) { st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); return; }
     st.liq = { dir, t0: performance.now(), dropped: false };
     el.classList.add('liquid');
     goo.style.display = 'block';
@@ -716,81 +838,357 @@
     jst.look = look;
   };
 
-  // ---------- pointer ----------
-  const within = (r, x, y) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-  const inside = (x, y) => {
-    if (!st.open) return false;
-    // The drop card hangs below the pill, outside its box.
-    return within(el.getBoundingClientRect(), x, y) || (drop() && shape === 'full' && within($('.nc-body').getBoundingClientRect(), x, y));
+  // ---------- standalone thought box (used when notch mode is 'off' / Classic cursor mode) ----------
+  const jtCss = document.createElement('style');
+  jtCss.textContent = `
+    .jt-box {
+      position: fixed; left: 20px; bottom: 24px; width: 340px; max-width: calc(100vw - 40px);
+      background: rgba(10, 10, 14, 0.94); color: rgba(255, 255, 255, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px;
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+      font: 430 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      z-index: 2147483645; pointer-events: auto; user-select: none; -webkit-user-select: none;
+      opacity: var(--jarvis-opacity, 1); overflow: hidden;
+    }
+    .jt-box[hidden] { display: none !important; }
+    .jt-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 7px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      cursor: grab; background: rgba(255, 255, 255, 0.03);
+    }
+    .jt-head:active { cursor: grabbing; }
+    .jt-title { font: 600 10.5px/1 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; letter-spacing: 0.05em; text-transform: uppercase; color: rgba(94, 234, 212, 0.92); }
+    .jt-acts { display: flex; align-items: center; gap: 4px; }
+    .jt-body {
+      padding: 8px 11px 10px; max-height: 190px; overflow-y: auto;
+      font: 430 11.5px/1.42 "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      color: rgba(255, 255, 255, 0.78); white-space: pre-wrap; word-break: break-word;
+      user-select: text; -webkit-user-select: text; scrollbar-width: thin;
+    }
+    .jt-box.min .jt-body { display: none; }
+  `;
+  document.head.appendChild(jtCss);
+  const jtBox = document.createElement('div');
+  jtBox.className = 'jt-box';
+  jtBox.hidden = true;
+  jtBox.innerHTML = `
+    <div class="jt-head">
+      <span class="jt-title">⋮⋮ Thought process</span>
+      <div class="jt-acts">
+        <button type="button" class="nc-bbtn jt-copy" title="Copy thought process">Copy</button>
+        <button type="button" class="nc-bbtn jt-min" title="Minimize">−</button>
+        <button type="button" class="nc-bbtn jt-close" title="Hide thought process">×</button>
+      </div>
+    </div>
+    <div class="jt-body">Waiting for reasoning or tool activity…</div>
+  `;
+  document.body.appendChild(jtBox);
+  const jtBody = jtBox.querySelector('.jt-body');
+  const jtMinBtn = jtBox.querySelector('.jt-min');
+  const syncThoughtViews = () => {
+    const lines = [];
+    if (st.toolsLog.length) lines.push(...st.toolsLog.map((t) => `• ${t}`));
+    if (st.thoughts.trim()) lines.push(st.thoughts.trim());
+    const content = lines.join('\n') || (R.notch._busy?.() ? 'Thinking…' : 'No thoughts recorded for this turn yet.');
+    thoughtsBodyEl.textContent = content;
+    thoughtsBodyEl.scrollTop = thoughtsBodyEl.scrollHeight;
+    jtBody.textContent = content;
+    jtBody.scrollTop = jtBody.scrollHeight;
+    jtBox.hidden = !(st.showThoughts && !R.notch.enabled);
+    syncControls();
+    if (st.open) refit();
   };
-  // Clicks go to the app below unless there's something to act on: Allow buttons, or a reply to fold or open.
-  const takes = () => !!st.prompt || !!st.text;
+  jtBox.querySelector('.jt-copy').addEventListener('click', (e) => {
+    e.stopPropagation();
+    R.copyArtifact?.(jtBody.textContent || '', e.currentTarget);
+  });
+  jtMinBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const min = jtBox.classList.toggle('min');
+    jtMinBtn.textContent = min ? '+' : '−';
+  });
+  jtBox.querySelector('.jt-close').addEventListener('click', (e) => {
+    e.stopPropagation();
+    st.showThoughts = false;
+    syncThoughtViews();
+    R.send?.({ type: 'set_thoughts', on: false });
+  });
+  let jtDrag = null;
+  jtBox.querySelector('.jt-head').addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    const r = jtBox.getBoundingClientRect();
+    jtDrag = { id: e.pointerId, ox: e.clientX - r.left, oy: e.clientY - r.top };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  });
+  jtBox.querySelector('.jt-head').addEventListener('pointermove', (e) => {
+    if (!jtDrag || e.pointerId !== jtDrag.id) return;
+    const r = jtBox.getBoundingClientRect();
+    const x = clamp(e.clientX - jtDrag.ox, 6, innerWidth - r.width - 6);
+    const y = clamp(e.clientY - jtDrag.oy, 6, innerHeight - r.height - 6);
+    jtBox.style.left = `${Math.round(x)}px`;
+    jtBox.style.top = `${Math.round(y)}px`;
+    jtBox.style.bottom = 'auto';
+  });
+  const endJtDrag = (e) => { if (jtDrag && e.pointerId === jtDrag.id) jtDrag = null; };
+  jtBox.querySelector('.jt-head').addEventListener('pointerup', endJtDrag);
+  jtBox.querySelector('.jt-head').addEventListener('pointercancel', endJtDrag);
+
+  // ---------- pointer & drag ----------
+  const within = (r, x, y) => r && r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  const inside = (x, y) => {
+    if (!jtBox.hidden && within(jtBox.getBoundingClientRect(), x, y)) return true;
+    if (!st.open) return false;
+    if (within(el.getBoundingClientRect(), x, y)) return true;
+    if (shape === 'full' && within(bodyEl.getBoundingClientRect(), x, y)) return true;
+    return false;
+  };
+  // Whenever the capsule or thought box is visible, pointer events on it are interactive (drag, minimize, close, copy, cancel).
+  const takes = () => st.open || !jtBox.hidden;
   R.notchHit = (x, y, sample = true) => {
     if (!sample) return inside(x, y) && takes();
     st.px = x; st.py = y;
     const on = inside(x, y);
     st.hover = on;
-    el.classList.toggle('hov', on && drop() && shape === 'compact');
+    el.classList.toggle('hov', on && drop() && shape === 'compact' && !st.dragging);
     const take = on && takes();
     hot(take);
     return take;
   };
   // Linux takes clicks by region (host.js): the capsule's box, while it has something to click.
-  R.notchTakes = () => st.open && takes();
+  R.notchTakes = () => (st.open || !jtBox.hidden) && takes();
   R.notchRect = () => {
-    if (!st.open) return null;
-    const a = el.getBoundingClientRect(), b = drop() && shape === 'full' ? $('.nc-body').getBoundingClientRect() : a;
+    if (!st.open) return !jtBox.hidden ? (() => { const r = jtBox.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })() : null;
+    const a = el.getBoundingClientRect(), b = shape === 'full' ? bodyEl.getBoundingClientRect() : a;
     const l = Math.min(a.left, b.left), t = Math.min(a.top, b.top);
     return [l, t, Math.max(a.right, b.right) - l, Math.max(a.bottom, b.bottom) - t];
   };
-  // A click on the capsule (not a button) folds it away: the reply's been read.
-  // Drop: a click folds the reply into the pill (its first words as the status) and opens it again.
-  el.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('button, .nc-body') || st.prompt) return;
-    if (!drop()) { close(); return; }
-    if (!st.text) return;
+
+  const toggleFold = () => {
+    if (!hasBody() && !(st.text || st.pinnedText)) return;
     st.folded = !st.folded;
     if (st.folded) st.preFoldW = st.minW; else st.minW = st.preFoldW ?? 0;
-    st.lingerAt &&= performance.now();
     apply(want());
-    setMode(st.mode, st.folded ? `${st.text.replace(/\s+/g, ' ').slice(0, 28).trim()}…` : '');
+    const activeText = st.text || st.pinnedText || '';
+    setMode(st.mode, st.folded && activeText ? `${activeText.replace(/\s+/g, ' ').slice(0, 28).trim()}…` : '');
+  };
+
+  const dismissOutput = () => {
+    st.text = ''; st.pinnedText = ''; st.heard = ''; st.thoughts = ''; st.toolsLog = [];
+    st.folded = false; st.lingerAt = 0; st.speech = null; st.bodyOff = null;
+    textEl.textContent = '';
+    syncThoughtViews();
+    if (R.notch._busy?.() || st.agents.length > 0 || st.mode === 'listen') {
+      apply(want());
+    } else {
+      close();
+    }
+  };
+
+  const cancelActiveWork = () => {
+    R.send?.({ type: 'cancel_turn' });
+    for (const a of st.agents) {
+      if (a?.id) R.send?.({ type: 'agent_stop', id: a.id });
+    }
+  };
+
+  const toggleThoughts = () => {
+    st.showThoughts = !st.showThoughts;
+    if (st.showThoughts && st.folded) st.folded = false;
+    syncThoughtViews();
+    if (st.open) apply(want());
+    R.send?.({ type: 'set_thoughts', on: st.showThoughts });
+  };
+
+  btnThoughts.addEventListener('click', (e) => { e.stopPropagation(); toggleThoughts(); });
+  rbtnThoughts.addEventListener('click', (e) => { e.stopPropagation(); toggleThoughts(); });
+  btnCopy.addEventListener('click', (e) => {
+    e.stopPropagation();
+    R.copyArtifact?.(st.text || st.pinnedText || '', btnCopy);
   });
+  btnCopyThoughts.addEventListener('click', (e) => {
+    e.stopPropagation();
+    R.copyArtifact?.(thoughtsBodyEl.textContent || '', btnCopyThoughts);
+  });
+  btnStop.addEventListener('click', (e) => { e.stopPropagation(); cancelActiveWork(); });
+  rbtnStop.addEventListener('click', (e) => { e.stopPropagation(); cancelActiveWork(); });
+  btnMin.addEventListener('click', (e) => { e.stopPropagation(); toggleFold(); });
+  rbtnMin.addEventListener('click', (e) => { e.stopPropagation(); toggleFold(); });
+  btnClose.addEventListener('click', (e) => { e.stopPropagation(); dismissOutput(); });
+  rbtnClose.addEventListener('click', (e) => { e.stopPropagation(); dismissOutput(); });
+
+  // Double-click mark to snap back to default top-center position.
+  $('.nc-mark').addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    st.pos = null; st.bodyOff = null;
+    if (st.open) apply(want());
+  });
+
+  // Dragging the pill (.nc-row) moves the entire shell anywhere on screen; shape adapts to placement.
+  // A short click (< 5px movement) folds or restores the output body instead of trapping it in a loop.
+  let pillDrag = null;
+  const rowEl = $('.nc-row');
+  rowEl.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    const r = el.getBoundingClientRect();
+    pillDrag = {
+      id: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      cx0: r.left + r.width / 2,
+      y0: r.top,
+      moved: false,
+    };
+    st.dragging = true;
+    rowEl.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  });
+  rowEl.addEventListener('pointermove', (e) => {
+    if (!pillDrag || e.pointerId !== pillDrag.id) return;
+    const dx = e.clientX - pillDrag.startX, dy = e.clientY - pillDrag.startY;
+    if (!pillDrag.moved && Math.hypot(dx, dy) < 5) return;
+    pillDrag.moved = true;
+    const r = el.getBoundingClientRect();
+    const cx = clamp(pillDrag.cx0 + dx, r.width / 2 + 8, innerWidth - r.width / 2 - 8);
+    const y = clamp(pillDrag.y0 + dy, 0, innerHeight - 48);
+    st.pos = { cx, y };
+    apply(want());
+  });
+  const endPillDrag = (e) => {
+    if (!pillDrag || e.pointerId !== pillDrag.id) return;
+    const wasMoved = pillDrag.moved;
+    pillDrag = null;
+    st.dragging = false;
+    if (!wasMoved && !st.prompt && (st.text || st.pinnedText)) {
+      toggleFold();
+    }
+  };
+  rowEl.addEventListener('pointerup', endPillDrag);
+  rowEl.addEventListener('pointercancel', endPillDrag);
+
+  // Dragging the output header (.nc-bdrag) moves the detached output body independently (or the whole shell when docked).
+  let bodyDrag = null;
+  const bdragEl = $('.nc-bdrag');
+  bdragEl.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    const r = el.getBoundingClientRect();
+    bodyDrag = {
+      id: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      dx0: st.bodyOff?.dx ?? 0,
+      dy0: st.bodyOff?.dy ?? 0,
+      cx0: r.left + r.width / 2,
+      y0: r.top,
+    };
+    st.dragging = true;
+    bdragEl.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  bdragEl.addEventListener('pointermove', (e) => {
+    if (!bodyDrag || e.pointerId !== bodyDrag.id) return;
+    const dx = e.clientX - bodyDrag.startX, dy = e.clientY - bodyDrag.startY;
+    if (drop()) {
+      st.bodyOff = { dx: bodyDrag.dx0 + dx, dy: bodyDrag.dy0 + dy };
+    } else {
+      const r = el.getBoundingClientRect();
+      st.pos = {
+        cx: clamp(bodyDrag.cx0 + dx, r.width / 2 + 8, innerWidth - r.width / 2 - 8),
+        y: clamp(bodyDrag.y0 + dy, 0, innerHeight - 48),
+      };
+    }
+    apply(want());
+  });
+  const endBodyDrag = (e) => {
+    if (!bodyDrag || e.pointerId !== bodyDrag.id) return;
+    bodyDrag = null;
+    st.dragging = false;
+  };
+  bdragEl.addEventListener('pointerup', endBodyDrag);
+  bdragEl.addEventListener('pointercancel', endBodyDrag);
+
   addEventListener('resize', () => { if (st.open) apply(shape); });
 
   // ---------- API ----------
-  // A new turn starts clean: anything left from the last one (a reply still lingering, or one folding away) goes.
-  const fresh = () => {
-    st.text = ''; st.heard = ''; st.prompt = null; st.folded = false; st.lingerAt = 0; st.speech = null; st.minW = 0; st.statusW = null; st.follow = true;
-    textEl.textContent = ''; choicesEl.hidden = true; choicesEl.textContent = '';
+  // A new turn starts clean for incoming tokens, EXCEPT copyable output from the previous turn stays pinned in st.pinnedText
+  // until new reply text replaces it or the operator clicks Close (×) — Requirement 11.
+  const fresh = ({ keepPinned = true } = {}) => {
+    if (keepPinned && st.text && !st.prompt) st.pinnedText = st.text;
+    else if (!keepPinned) st.pinnedText = '';
+    st.text = ''; st.heard = ''; st.prompt = null; st.lingerAt = 0; st.speech = null; st.minW = 0; st.statusW = null; st.follow = true;
+    st.thoughts = ''; st.toolsLog = [];
+    if (!st.pinnedText) st.folded = false;
+    choicesEl.hidden = true; choicesEl.textContent = '';
+    render();
+    syncThoughtViews();
     if (st.open) refit();
   };
   const closing = () => !st.open || el.classList.contains('closing') || !!st.retractT;
   const linger = () => {
-    // Long enough to read it: about a third of a second a word, between 3 and 14 seconds.
-    const words = (st.text.match(/\S+/g) ?? []).length;
+    const activeText = st.text || st.pinnedText || '';
+    const words = (activeText.match(/\S+/g) ?? []).length;
     st.linger = clamp(words * 320, 3000, 14000);
     st.lingerAt = performance.now();
   };
+  const renderAgentsStrip = () => {
+    agentsEl.textContent = '';
+    const active = st.agents.filter((a) => a && (a.state === 'working' || a.state === 'waiting'));
+    if (!active.length) {
+      agentsEl.hidden = true;
+      syncControls();
+      if (st.open) refit();
+      return;
+    }
+    agentsEl.hidden = false;
+    for (const a of active) {
+      const row = document.createElement('div');
+      row.className = 'nc-ag-row';
+      const dot = document.createElement('span');
+      dot.className = 'nc-ag-dot';
+      const txt = document.createElement('span');
+      txt.className = 'nc-ag-txt';
+      const status = a.activity || (a.state === 'waiting' ? 'Needs input' : 'Working…');
+      txt.textContent = `${a.title || 'Agent'} · ${status}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nc-bbtn warn';
+      btn.textContent = 'Cancel';
+      btn.title = `Cancel ${a.title || 'agent'}`;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        R.send?.({ type: 'agent_stop', id: a.id });
+      });
+      row.append(dot, txt, btn);
+      agentsEl.appendChild(row);
+    }
+    syncControls();
+    if (st.open) apply(want());
+    else show();
+  };
+
+  let notchEnabled = false;
   R.notch = {
-    enabled: false,
-    get style() { return drop() ? 'drop' : 'spread'; },
+    get enabled() { return notchEnabled; },
+    set enabled(v) { notchEnabled = !!v; syncThoughtViews(); },
+    get style() { return st.baseStyle; },
     // The name on the capsule: the look's own (JARVIS, Sarah, …).
     set name(v) { $('.nc-mark').textContent = String(v || 'JARVIS'); if (st.open) apply(shape); },
     // The look in the lens: 'jarvis' (also for any look that's gone) or a person ('sarah', 'adrian', 'rita', 'ultren', 'glayos').
     set look(v) { st.look = String(v || 'jarvis'); jst.swing = null; },
     set style(v) {
-      const d = v === 'drop';
-      if (d === drop()) return;
-      // Open: fold away in the old style, come back out in the new one with the same contents.
+      const next = v === 'drop' ? 'drop' : 'spread';
+      if (next === st.baseStyle) return;
+      st.baseStyle = next;
+      const d = drop();
       if (st.open) {
-        const keep = { mode: st.mode, words: label.textContent };
-        close();
-        setTimeout(() => { el.classList.toggle('drop', d); if (!st.open && keep.mode) { setMode(keep.mode, keep.words); show(); } }, 800);
+        el.classList.toggle('drop', d);
+        apply(want());
       } else el.classList.toggle('drop', d);
     },
     get active() { return st.open; },
     listen() {
-      fresh(); setMode('listen', 'Listening'); render(); show();
+      fresh({ keepPinned: true }); setMode('listen', 'Listening'); render(); show();
     },
     level(v) { st.mic = clamp(+v || 0, 0, 1); },
     heard(text) { st.heard = String(text ?? ''); if (!st.text) render(); },
@@ -801,19 +1199,38 @@
     // The answer is being drawn on screen: the capsule folds its text away (one place for the answer) and says so.
     // A click on the pill still opens the text.
     yieldTo(words) { st.folded = true; st.lingerAt = 0; setMode('tool', words || 'Showing you'); show(); refit(); },
-    // A new request: clears the last reply, then thinks.
-    begin() { fresh(); this.think(); },
+    // A new request: keeps previous output pinned until new reply tokens stream in, then thinks.
+    begin() { fresh({ keepPinned: true }); this.think(); },
     think(text) {
-      if (closing() || st.lingerAt) fresh();
+      if (closing()) fresh({ keepPinned: true });
       st.lingerAt = 0;
+      if (typeof text === 'string' && text.trim()) {
+        st.thoughts += text;
+        syncThoughtViews();
+      }
       if (st.mode !== 'tool' || text == null) setMode('think', 'Thinking');
       show();
     },
-    tool(words) { if (closing() || st.lingerAt) fresh(); st.lingerAt = 0; setMode('tool', words || 'Working'); show(); },
-    text(chunk) {
-      if (closing()) fresh();
+    tool(words) {
+      if (closing()) fresh({ keepPinned: true });
       st.lingerAt = 0;
-      if (!st.text) chunk = String(chunk).replace(/^\s+/, '');
+      if (typeof words === 'string' && words.trim()) {
+        const w = words.trim();
+        if (st.toolsLog[st.toolsLog.length - 1] !== w) {
+          st.toolsLog.push(w);
+          syncThoughtViews();
+        }
+      }
+      setMode('tool', words || 'Working');
+      show();
+    },
+    text(chunk) {
+      if (closing()) fresh({ keepPinned: false });
+      st.lingerAt = 0;
+      if (!st.text) {
+        st.pinnedText = '';
+        chunk = String(chunk).replace(/^\s+/, '');
+      }
       st.text += chunk; st.heard = ''; st.tokAt = performance.now();
       if (!st.folded && st.mode !== 'talk') setMode('reply', '');
       render(); show();
@@ -822,27 +1239,67 @@
       // A turn cut short by talking again ends while the mic is already on: the capsule stays listening.
       if (st.mode === 'listen' && st.open) return;
       st.speech = speech ?? null;
-      if (!st.text && !st.prompt) { close(); return; }
+      syncThoughtViews();
+      if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0) { close(); return; }
       if (!st.prompt && !st.folded && st.mode !== 'talk' && st.mode !== 'error') setMode('done', '');
       if (st.text && !st.prompt && st.mode !== 'error') announce(st.text);
       linger();
     },
     fail(message) {
       if (st.mode === 'listen' && st.open) return;
-      if (closing()) fresh();
+      if (closing()) fresh({ keepPinned: false });
+      st.pinnedText = '';
       st.text = String(message ?? 'Something went wrong.'); st.speech = null;
       setMode('error', 'Couldn’t finish'); render(); show(); linger(); announce(st.text);
     },
-    // A line on its own (a reminder, a greeting): out, said, back in.
-    say(text) { if (R.notch._busy?.() && st.text) return; st.text = ''; this.text(text); this.done(); },
+    // A line on its own (a reminder, a greeting): if copyable output is already pinned/visible, keep it and show status.
+    say(text) {
+      if (R.notch._busy?.() && (st.text || st.pinnedText)) return;
+      if (st.text) st.pinnedText = st.text;
+      st.text = ''; this.text(text); this.done();
+    },
     // The reply moved to the research card: the capsule stops showing it.
-    reset() { st.text = ''; st.heard = ''; render(); },
+    reset() { st.text = ''; st.pinnedText = ''; st.heard = ''; render(); },
+    setThoughts(on) {
+      st.showThoughts = !!on;
+      syncThoughtViews();
+      if (st.open) apply(want());
+    },
+    recordThought(text) {
+      if (typeof text === 'string' && text.trim()) {
+        st.thoughts += text;
+        syncThoughtViews();
+      }
+    },
+    recordTool(words) {
+      if (typeof words === 'string' && words.trim()) {
+        const w = words.trim();
+        if (st.toolsLog[st.toolsLog.length - 1] !== w) {
+          st.toolsLog.push(w);
+          syncThoughtViews();
+        }
+      }
+    },
+    clearThoughts() {
+      st.thoughts = ''; st.toolsLog = [];
+      syncThoughtViews();
+    },
+    get thoughtsShown() { return st.showThoughts; },
+    setAgents(list) {
+      st.agents = Array.isArray(list) ? list : [];
+      renderAgentsStrip();
+    },
+    resetPosition() {
+      st.pos = null; st.bodyOff = null;
+      if (st.open) apply(want());
+    },
+    dismissOutput,
     // Allow / Don't allow. onChoose(i): the first answers yes. The host's hidden field still takes Y, N, Tab, Enter.
     prompt(question, choices, onChoose) {
-      if (closing()) fresh();
+      if (closing()) fresh({ keepPinned: true });
       const me = { onChoose };
       st.prompt = me; st.lingerAt = 0; st.folded = false;
-      st.reply = st.text; // the reply so far comes back once it's answered
+      st.reply = st.text || st.pinnedText; // the reply so far comes back once it's answered
       st.text = String(question ?? '');
       setMode('ask', 'Needs your OK');
       announce(st.text);
@@ -864,11 +1321,9 @@
           if (st.prompt !== me) return; // already answered, or the capsule went away
           st.prompt = null; choicesEl.hidden = true;
           st.text = st.reply ?? ''; st.reply = null; render();
-          // An answered prompt says so: the chosen word stays on the status line until the turn's next beat
-          // takes over, so the operator sees the decision land instead of the box just mutating.
           if (outcome) { setMode('done', String(outcome)); if (!R.notch._busy?.()) linger(); }
           else if (R.notch._busy?.()) R.notch.think();
-          else if (!st.text) close();
+          else if (!st.text && !st.pinnedText) close();
           else { setMode('done', ''); linger(); }
         },
         set() {}, focus() {},

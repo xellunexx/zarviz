@@ -23,15 +23,23 @@
   filter: drop-shadow(0 0 10px rgba(120, 255, 226, .18)) drop-shadow(0 8px 22px rgba(0, 0, 0, .45));
   opacity: 0; transform: translateX(-8px) scale(.98); transform-origin: top left;
   transition: opacity .16s var(--ease), transform .16s var(--ease); pointer-events: auto; cursor: default; }
-.rp.on { opacity: 1; transform: none; }
+.rp.on { opacity: var(--jarvis-opacity, 1); transform: none; }
+.rp.min .rp-body { display: none; }
 .rp-in { background: rgba(5, 18, 20, .97); color: var(--ink); clip-path: var(--notch); display: flex; flex-direction: column; min-height: 0; flex: 1; }
-.rp-head { display: flex; align-items: center; gap: 8px; padding: 9px 8px 8px 14px; border-bottom: 1px solid #12302e; cursor: grab; touch-action: none; user-select: none; }
+.rp-head { display: flex; align-items: center; gap: 6px; padding: 9px 8px 8px 14px; border-bottom: 1px solid #12302e; cursor: grab; touch-action: none; user-select: none; }
 .rp.drag .rp-head { cursor: grabbing; }
 .rp.drag { transition: none; }
 .rp-dot { width: 6px; height: 6px; background: var(--accent); box-shadow: 0 0 6px var(--accent); flex: none; }
 .rp.busy .rp-dot { animation: rp-blink .9s steps(2, jump-none) infinite; }
 .rp-status { flex: 1; font-size: 11px; line-height: 1.3; letter-spacing: .04em; text-transform: uppercase; color: var(--ink-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rp-btn { all: unset; height: 22px; padding: 0 7px; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10.5px; color: var(--ink-2); background: rgba(120, 255, 226, .06); border: 1px solid #1a4743; cursor: pointer; flex: none; }
+.rp-btn:hover { color: var(--ink); background: #0d2a2a; border-color: var(--line-hi); }
+.rp-btn.copied { color: var(--accent); border-color: var(--accent); }
+.rp-btn.warn { color: #fca5a5; border-color: rgba(248, 113, 113, .38); background: rgba(248, 113, 113, .1); }
+.rp-btn.warn:hover { color: #fecaca; background: rgba(248, 113, 113, .22); }
+.rp-btn[hidden] { display: none !important; }
 .rp-x { all: unset; width: 26px; height: 26px; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; flex: none; }
 .rp-x:hover { color: var(--ink); background: #0d2a2a; }
 .rp-x:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -125,7 +133,7 @@
     }
   };
 
-  let el = null, body = null, statusEl = null, text = '', streaming = false, raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
+  let el = null, body = null, statusEl = null, copyBtn = null, stopBtn = null, minBtn = null, text = '', streaming = false, raf = 0, closeTimer = 0, hovered = false, follow = true, drag = null;
   // Older versions kept where it was last dragged and opened every later card there: that spot is forgotten.
   try { localStorage.removeItem('roamies.cardPos'); } catch {} // its name from before the rename
   const build = () => {
@@ -137,16 +145,26 @@
     const head = document.createElement('div'); head.className = 'rp-head';
     const dot = document.createElement('span'); dot.className = 'rp-dot'; dot.setAttribute('aria-hidden', 'true');
     statusEl = document.createElement('span'); statusEl.className = 'rp-status'; statusEl.setAttribute('aria-live', 'polite');
+    copyBtn = document.createElement('button'); copyBtn.className = 'rp-btn rp-copy'; copyBtn.type = 'button'; copyBtn.textContent = 'Copy'; copyBtn.title = 'Copy generated artifact';
+    copyBtn.addEventListener('click', (e) => { e.stopPropagation(); R.copyArtifact?.(text, copyBtn); });
+    stopBtn = document.createElement('button'); stopBtn.className = 'rp-btn warn rp-stop'; stopBtn.type = 'button'; stopBtn.textContent = 'Cancel'; stopBtn.title = 'Cancel running answer';
+    stopBtn.addEventListener('click', (e) => { e.stopPropagation(); R.send?.({ type: 'cancel_turn' }); api.end('Cancelled'); });
+    minBtn = document.createElement('button'); minBtn.className = 'rp-btn rp-min'; minBtn.type = 'button'; minBtn.textContent = '−'; minBtn.title = 'Minimize or restore output';
+    minBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const min = el.classList.toggle('min');
+      minBtn.textContent = min ? '+' : '−';
+    });
     const x = document.createElement('button'); x.className = 'rp-x'; x.type = 'button'; x.setAttribute('aria-label', 'Close');
     x.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>';
     x.addEventListener('click', () => api.close());
     body = document.createElement('div'); body.className = 'rp-body';
     // Scrolling up to reread stops the auto-follow; scrolling back to the bottom resumes it.
     body.addEventListener('scroll', () => { follow = body.scrollTop + body.clientHeight >= body.scrollHeight - 8; }, { passive: true });
-    head.append(dot, statusEl, x);
+    head.append(dot, statusEl, copyBtn, stopBtn, minBtn, x);
     // Drag it by the top bar; it stays where it's put.
     head.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || e.target.closest('.rp-x')) return;
+      if (e.button !== 0 || e.target.closest('button')) return;
       const r = el.getBoundingClientRect();
       drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
       el.classList.add('drag');
@@ -205,11 +223,9 @@
     moveTo(x, cy - 28);
   };
 
+  // Copyable output cards persist across turns and conversations until deliberately closed (×) — Requirement 11.
   const armClose = () => {
     clearTimeout(closeTimer);
-    // Read at leisure: it stays while the cursor is on it, and goes a while after the answer is done.
-    const tick = () => { if (hovered) { closeTimer = setTimeout(tick, 4000); return; } api.close(); };
-    closeTimer = setTimeout(tick, 60000);
   };
 
   const api = {
@@ -225,6 +241,9 @@
       const wasOpen = api.isOpen;
       text = ''; streaming = true; follow = true;
       el.classList.add('busy');
+      el.classList.remove('min');
+      if (minBtn) minBtn.textContent = '−';
+      if (stopBtn) stopBtn.hidden = false;
       statusEl.textContent = status;
       paint();
       // A follow-up reuses the open card where it is.
@@ -237,6 +256,7 @@
     end(label = 'From the web') {
       if (!el) return api;
       streaming = false; el.classList.remove('busy'); statusEl.textContent = label;
+      if (stopBtn) stopBtn.hidden = true;
       schedule(); armClose();
       return api;
     },

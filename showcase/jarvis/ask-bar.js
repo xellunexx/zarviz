@@ -32,9 +32,18 @@
   position: fixed; left: 0; top: 0; z-index: 6; width: 320px; max-width: calc(100vw - 16px); box-sizing: border-box; padding: 2px;
   background: var(--line-hot); color: #051214; clip-path: var(--notch); cursor: text; will-change: transform;
   opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .14s cubic-bezier(.2, .8, .2, 1), visibility 0s .14s; }
-.ab.on { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity .14s cubic-bezier(.2, .8, .2, 1); }
-.ab-in { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; background: rgba(5, 18, 20, .97); color: var(--ink); clip-path: var(--notch); }
-.ab-mark { flex: none; width: 6px; height: 6px; margin-top: 6px; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.ab.on { opacity: var(--jarvis-opacity, 1); visibility: visible; pointer-events: auto; transition: opacity .14s cubic-bezier(.2, .8, .2, 1); }
+.ab-in { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px 8px 12px; background: rgba(5, 18, 20, .97); color: var(--ink); clip-path: var(--notch); }
+.ab-mark { flex: none; width: 8px; height: 12px; margin-top: 3px; cursor: grab; display: grid; place-items: center; }
+.ab-mark::before { content: ""; width: 6px; height: 6px; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.ab-mark:active { cursor: grabbing; }
+.ab-ctrls { flex: none; display: flex; align-items: center; gap: 4px; margin-top: -1px; }
+.ab-btn { all: unset; box-sizing: border-box; width: 20px; height: 20px; display: grid; place-items: center; color: var(--ink-3); font: 700 12px/1 "Martian Mono", monospace; cursor: pointer; }
+.ab-btn:hover { color: var(--ink); background: #0d2a2a; }
+.ab.min { width: auto; min-width: 150px; }
+.ab.min .ab-text { display: none; }
+.ab-min-label { display: none; flex: 1; font: 600 11px/18px "Martian Mono", monospace; color: var(--ink-2); white-space: nowrap; cursor: pointer; padding-right: 4px; }
+.ab.min .ab-min-label { display: block; }
 .ab-in .ab-text { display: block; flex: 1; min-width: 0; height: 18px; box-sizing: border-box; margin: 0; padding: 0; border: 0; border-radius: 0;
   resize: none; overflow-x: hidden; overflow-y: hidden; overflow-wrap: anywhere; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; appearance: none; -webkit-appearance: none;
@@ -53,68 +62,124 @@
   style.textContent = css;
   document.head.appendChild(style);
 
-  let el = null, ta = null, on = false, draft = '', pick = false, at = [0, 0], size = [320, 38], cursor = null, openedAt = 0, cb = {};
+  let el = null, ta = null, minBtn = null, closeBtn = null, minLabel = null, on = false, minimized = false, pinned = false, drag = null, draft = '', pick = false, at = [0, 0], size = [320, 38], cursor = null, openedAt = 0, cb = {};
   const bounds = () => { const S = R.safe ?? { top: 0, right: 0, bottom: 0, left: 0 }; return { l: S.left + 8, t: S.top + 8, r: innerWidth - S.right - 8, b: innerHeight - S.bottom - 8 }; };
   const put = (p) => { at = p; el.style.transform = `translate(${p[0]}px, ${p[1]}px)`; };
   const over = (x, y) => x >= at[0] && x <= at[0] + size[0] && y >= at[1] && y <= at[1] + size[1];
-  // It holds still while the cursor is on it (so it can be clicked); else it's beside the cursor.
-  const held = () => !cursor || over(cursor[0], cursor[1]);
+  // Once placed, dragged, minimized, or typed into, it stays anchored where it is instead of running away or closing on outside click.
+  const held = () => pinned || minimized || !!drag || !cursor || over(cursor[0], cursor[1]) || (ta && ta.value.length > 0);
   const follow = () => { if (!held()) put(R.askBarPlace(cursor, size, bounds())); };
   // One line, growing to five as you type (then it scrolls).
   const fit = () => {
-    ta.style.height = `${LINE}px`;
-    const full = ta.scrollHeight;
-    ta.style.height = `${Math.max(LINE, Math.min(full, LINE * LINES))}px`;
-    ta.style.overflowY = full > LINE * LINES ? 'auto' : 'hidden';
-    size = [el.offsetWidth, el.offsetHeight];
-    // Taller now: beside the cursor still, or (held still) kept on screen where it is.
+    if (!minimized) {
+      ta.style.height = `${LINE}px`;
+      const full = ta.scrollHeight;
+      ta.style.height = `${Math.max(LINE, Math.min(full, LINE * LINES))}px`;
+      ta.style.overflowY = full > LINE * LINES ? 'auto' : 'hidden';
+    }
+    size = [el.offsetWidth || 320, el.offsetHeight || 38];
     const B = bounds();
     if (held()) put([Math.max(B.l, Math.min(at[0], B.r - size[0])), Math.max(B.t, Math.min(at[1], B.b - size[1]))]);
     else follow();
   };
+  const setMinimized = (v) => {
+    minimized = !!v;
+    if (!el) return;
+    el.classList.toggle('min', minimized);
+    if (minBtn) {
+      minBtn.textContent = minimized ? '+' : '−';
+      minBtn.setAttribute('aria-label', minimized ? 'Restore ask bar' : 'Minimize ask bar');
+      minBtn.title = minimized ? 'Restore' : 'Minimize';
+    }
+    if (minLabel) {
+      const preview = ta?.value?.trim();
+      minLabel.textContent = preview ? `Ask: ${preview.slice(0, 22)}${preview.length > 22 ? '…' : ''}` : 'Ask Jarvis…';
+    }
+    fit();
+    if (minimized) cb.onBlur?.();
+    else cb.onPress?.();
+  };
   const build = () => {
     el = document.createElement('div'); el.className = 'ab';
     const inner = document.createElement('div'); inner.className = 'ab-in';
-    const mark = document.createElement('span'); mark.className = 'ab-mark'; mark.setAttribute('aria-hidden', 'true');
+    const mark = document.createElement('span'); mark.className = 'ab-mark'; mark.title = 'Drag to move'; mark.setAttribute('aria-hidden', 'true');
     ta = document.createElement('textarea'); ta.className = 'ab-text'; ta.rows = 1; ta.dir = 'auto'; // typing Arabic or Hebrew runs right to left
     ta.autocomplete = 'off'; ta.spellcheck = false; ta.setAttribute('autocapitalize', 'off'); ta.setAttribute('enterkeyhint', 'send');
-    ta.addEventListener('input', fit);
+    minLabel = document.createElement('span'); minLabel.className = 'ab-min-label'; minLabel.textContent = 'Ask Jarvis…';
+    minLabel.addEventListener('click', (e) => { e.stopPropagation(); setMinimized(false); });
+    const ctrls = document.createElement('div'); ctrls.className = 'ab-ctrls';
+    minBtn = document.createElement('button'); minBtn.type = 'button'; minBtn.className = 'ab-btn ab-min'; minBtn.textContent = '−'; minBtn.title = 'Minimize'; minBtn.setAttribute('aria-label', 'Minimize ask bar');
+    closeBtn = document.createElement('button'); closeBtn.type = 'button'; closeBtn.className = 'ab-btn ab-close'; closeBtn.textContent = '×'; closeBtn.title = 'Close (Esc)'; closeBtn.setAttribute('aria-label', 'Close ask bar');
+    minBtn.addEventListener('click', (e) => { e.stopPropagation(); setMinimized(!minimized); });
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const kept = ta.value;
+      draft = kept.trim() ? kept : '';
+      cb.onLeft?.();
+    });
+    ctrls.append(minBtn, closeBtn);
+    mark.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation(); e.preventDefault();
+      pinned = true;
+      drag = { id: e.pointerId, dx: e.clientX - at[0], dy: e.clientY - at[1] };
+      mark.setPointerCapture?.(e.pointerId);
+    });
+    mark.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const B = bounds();
+      put([Math.round(Math.max(B.l, Math.min(e.clientX - drag.dx, B.r - size[0]))), Math.round(Math.max(B.t, Math.min(e.clientY - drag.dy, B.b - size[1])))]);
+    });
+    const endDrag = () => { drag = null; };
+    mark.addEventListener('pointerup', endDrag);
+    mark.addEventListener('pointercancel', endDrag);
+    ta.addEventListener('input', () => { pinned = true; fit(); });
     ta.addEventListener('keydown', (e) => { if (on) cb.onKey?.(e); });
     ta.addEventListener('blur', () => {
       if (!on) return;
       // A stray blur while it opens (the window is still becoming the one that takes keys): ask for them again.
       if (performance.now() - openedAt < 300) { cb.onPress?.(); return; }
-      const kept = ta.value;
-      cb.onLeft?.();
-      draft = kept.trim() ? kept : '';
+      // Never auto-dismiss on outside mouse click: stay pinned and hand keyboard focus back to the desktop until clicked again.
+      pinned = true;
+      cb.onBlur?.();
     });
     // A click anywhere on it takes the keys back (the overlay has to be made the key window first: the host does it).
-    el.addEventListener('pointerdown', (e) => { if (e.target !== ta) e.preventDefault(); cb.onPress?.(); });
-    inner.append(mark, ta);
+    el.addEventListener('pointerdown', (e) => {
+      if (e.target.closest?.('.ab-btn, .ab-mark, .ab-min-label')) return;
+      if (e.target !== ta) e.preventDefault();
+      pinned = true;
+      if (minimized) setMinimized(false);
+      else cb.onPress?.();
+    });
+    inner.append(mark, ta, minLabel, ctrls);
     el.append(inner);
     document.body.append(el);
   };
 
   const api = {
     get isOpen() { return on; },
+    get minimized() { return minimized; },
     get value() { return ta ? ta.value : ''; },
-    open({ placeholder = '', value = '', label = '', cursor: c = null, onKey, onPress, onLeft } = {}) {
+    minimize() { setMinimized(true); },
+    restore() { setMinimized(false); },
+    open({ placeholder = '', value = '', label = '', cursor: c = null, onKey, onPress, onLeft, onBlur } = {}) {
       if (!el) build();
-      cb = { onKey, onPress, onLeft };
+      cb = { onKey, onPress, onLeft, onBlur };
       const back = !value && draft;
       ta.value = back ? draft : String(value); ta.placeholder = placeholder;
       draft = '';
       if (label) ta.setAttribute('aria-label', label);
-      // No cursor seen yet (Wayland, until it crosses the overlay): the upper middle of the screen.
       const B = bounds();
       cursor = c ?? cursor ?? [(B.l + B.r) / 2 - 160 - AHEAD, B.t + (B.b - B.t) / 3];
-      at = [-1e5, -1e5]; // nowhere yet, so the first placement is never "held still under the cursor"
-      on = true; openedAt = performance.now();
-      // Measured (which settles its starting, see-through style) and then shown at once, so it fades in and can
-      // take the keys straight away: a hidden field can't be focused.
+      at = [-1e5, -1e5];
+      on = true; minimized = false; pinned = false; el.classList.remove('min');
+      if (minBtn) minBtn.textContent = '−';
+      openedAt = performance.now();
       fit();
+      // Anchor initial position once opened so outside clicks never chase or dismiss it.
+      pinned = true;
       el.classList.add('on');
-      pick = !!back; // selected once it has the keys: typing replaces it, an arrow key keeps it
+      pick = !!back;
       return api;
     },
     // The cursor moved (every sample the host gets).

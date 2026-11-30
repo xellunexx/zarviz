@@ -22,6 +22,49 @@
     // The camera notch on this screen (macOS, main.rs safe_js), for the notch capsule (notch.js), or null.
     const n = s?.notch; R.safe.notch = n && +n.w > 0 ? { x: +n.x || 0, w: +n.w, h: +n.h || 32 } : null; };
   R.origin = { x: 0, y: 0 };
+  R.opacity = 1;
+  R.setOpacity = (v) => {
+    const n = Number(v);
+    const op = Number.isFinite(n) && n > 0 ? clamp(n > 1 ? n / 100 : n, 0.25, 1) : 1;
+    R.opacity = op;
+    if (typeof document !== 'undefined') document.documentElement?.style?.setProperty('--jarvis-opacity', String(op));
+    return op;
+  };
+  // Extracts the generated artifact (code blocks, blockquote draft, or clean body without Sources/framing) for Copy.
+  R.extractArtifact = (raw) => {
+    const s = String(raw ?? '').replace(/\r\n/g, '\n').trim();
+    if (!s) return '';
+    const fences = [...s.matchAll(/```(?:[\w.+-]*)[ \t]*\n([\s\S]*?)```/g)].map((m) => m[1].replace(/\s+$/, '')).filter(Boolean);
+    if (fences.length) return fences.join('\n\n');
+    const lines = s.split('\n');
+    const quotes = lines.filter((l) => /^\s*>\s?/.test(l)).map((l) => l.replace(/^\s*>\s?/, ''));
+    if (quotes.length) return quotes.join('\n').trim();
+    const withoutSources = s.replace(/\n+Sources:\s+[^\n]+$/i, '').trim();
+    // If there is a short conversational opener paragraph followed by a structured artifact/list, copy the artifact body.
+    const paras = withoutSources.split(/\n{2,}/);
+    if (paras.length >= 2 && paras[0].length < 110 && !/^[-*•\d]/.test(paras[0].trim()) && (/^[-*•\d]|[:={[\n]/.test(paras.slice(1).join('\n\n').trim()))) {
+      return paras.slice(1).join('\n\n').trim();
+    }
+    return withoutSources;
+  };
+  R.copyArtifact = (raw, btn = null) => {
+    const text = R.extractArtifact(raw);
+    if (!text) return '';
+    R.sfx?.play('pip');
+    try { navigator.clipboard?.writeText?.(text)?.catch?.(() => {}); } catch {}
+    R.send?.({ type: 'copy_artifact', text });
+    if (btn) {
+      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+      btn.textContent = 'Copied';
+      btn.dataset.copied = 'true';
+      clearTimeout(btn._copyT);
+      btn._copyT = setTimeout(() => {
+        btn.textContent = btn.dataset.origLabel || 'Copy';
+        delete btn.dataset.copied;
+      }, 1400);
+    }
+    return text;
+  };
 
   // Damped 1D spring, used for squash/pop.
   class Spring {

@@ -19,7 +19,6 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
 use std::{thread, time::Duration};
 
 use serde_json::{json, Value};
@@ -37,8 +36,6 @@ static SIDEKICK_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
 static ONBOARDING: AtomicBool = AtomicBool::new(false);
 const ONBOARDING_LABEL: &str = "onboarding";
 const PANEL_LABEL: &str = "panel";
-/// When the panel last hid because it lost focus: a click on the icon that caused it mustn't reopen it.
-static PANEL_BLURRED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Counts opens, so a close that's still playing its animation can tell it was opened again and stay up.
 static PANEL_GEN: AtomicUsize = AtomicUsize::new(0);
 /// The close animation is playing (the window is still on screen, but on its way out).
@@ -656,10 +653,19 @@ fn quit_app(app: &AppHandle) {
     });
 }
 
-/// The panel's Esc, or an action that happens somewhere else (asking, the setup guide).
+/// The panel's Esc, close button, or an action that happens somewhere else (asking, the setup guide).
 #[tauri::command]
 fn panel_hide(app: AppHandle) {
     hide_panel(&app, "panel");
+}
+
+/// Folds the panel down to its compact header bar (compact: true) or restores its full height (compact: false).
+#[tauri::command]
+fn panel_compact(app: AppHandle, compact: bool) {
+    let Some(w) = app.get_webview_window(PANEL_LABEL) else { return };
+    let s = w.scale_factor().unwrap_or(1.0);
+    let h = if compact { 88.0 * s } else { PANEL_H * s };
+    set_panel_size(&w, PANEL_W * s, h, s);
 }
 
 /// The panel's "Choose folder…" (the second brain): the system's folder dialog, opened from Rust so the webview needs no
@@ -814,10 +820,6 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
             return;
         }
     }
-    // The click that took focus away (and so hid it) is the same one asking to toggle: leave it closed.
-    if toggle && PANEL_BLURRED.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
-        return;
-    }
     let w = match existing {
         Some(w) => w,
         None => {
@@ -842,13 +844,6 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
                 Ok(w) => {
                     #[cfg(target_os = "macos")]
                     over_fullscreen(&w);
-                    let app2 = app.clone();
-                    w.on_window_event(move |e| {
-                        if let tauri::WindowEvent::Focused(false) = e {
-                            *PANEL_BLURRED.lock().unwrap() = Some(Instant::now());
-                            hide_panel(&app2, "blur");
-                        }
-                    });
                     w
                 }
                 Err(e) => {
@@ -1999,7 +1994,7 @@ fn main() {
         .manage(HighlightChord(Mutex::new(vec!["control".into(), "command".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, read_holo_asset, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, read_holo_asset, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_compact, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => quit_app(app),
             "restart" => spawn_sidecar(app),

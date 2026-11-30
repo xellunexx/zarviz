@@ -249,7 +249,7 @@
       // Resting on it for a moment (not just passing over it after a fast flick).
       fol.rest = something && dz === 0 && sp < 200 ? fol.rest + env0.dt : 0;
       const onIt = fol.rest > 0.2;
-      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]);
+      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]) || R.homeHit?.(p[0], p[1]) || R.notchHit?.(p[0], p[1], false) || R.askBarHit?.(p[0], p[1]);
     };
     const env0 = { mouse: {}, dt: 0 };
     // From the tip to the body point: the cursor form's arrow tip sits up and left of it. The same offset in every form,
@@ -398,6 +398,9 @@
     const G = R.glass;
     // Padding inside a bubble. The thinking tag is slim, one line, with its three dots before the words.
     const DOTS_W = 24;
+    const CTRL_H = 22, CTRL_F = `500 10px ${G.MONO}`;
+    const hasCtrl = (bb) => bb.kind === 'speech' && !bb.input && (bb.text?.length > 0 || bb.minimized);
+    const topPadY = (bb) => padY(bb) + (hasCtrl(bb) ? CTRL_H : 0);
     const padX = (bb) => (bb.kind === 'thought' ? 13 : k.P * 3), padY = (bb) => (bb.kind === 'thought' ? 5 : k.P * 3);
     const dotsDx = (bb) => (bb.kind === 'thought' && bb.text ? DOTS_W + 10 : 0);
     // Under a question: how to answer it.
@@ -411,7 +414,8 @@
     const make = (kind) => ({
       kind, text: '', lines: [{ start: 0, s: '' }], shown: 0, at: [], ended: false, age: 0, wait: 0,
       x: sp(m.x - 40), y: sp(m.y - k.R * 2), w: sp(k.P * 6), h: sp(k.P * 4), pop: sp(0), cloud: sp(kind === 'thought' ? 1 : 0),
-      scroll: sp(0), follow: true, expanded: false, closing: 0, dwell: 0, hover: false, trail: 0, mood: null,
+      scroll: sp(0), follow: true, expanded: false, minimized: false, userPos: null, ctrls: [], copiedAt: 0,
+      closing: 0, dwell: 0, hover: false, trail: 0, mood: null,
       tail: { x: sp(m.x), y: sp(m.y) }, below: false, closed: deferred(), revealed: deferred(), speed: kind === 'thought' ? 75 : 38,
     });
 
@@ -480,12 +484,16 @@
         const footW = bb.input.choices ? choicesW(bb) : hintH(bb) ? G.textW(HINT, HINT_F) : 0;
         return { cols, rows, maxRows: MAX_LINES, w: Math.max(cols * colW(t), footW), h: rows * CH * t + meter + footH(bb) };
       }
+      if (bb.minimized) {
+        return { cols: 18, rows: 1, maxRows, w: 184, h: 0 };
+      }
       const shownLines = bb.lines.filter((l) => l.start < Math.max(1, bb.shown) || l === bb.lines[0]);
       let cols = 4;
       for (const l of (bb.expanded ? bb.lines : shownLines)) cols = Math.max(cols, Math.min(l.s.length, maxCols));
       if (bb.lines.length > 1) cols = Math.max(cols, Math.min(maxCols, 18));
       const rows = clamp(bb.expanded ? bb.lines.length : shownLines.length, 1, maxRows);
-      return { cols, rows, maxRows, w: cols * colW(t) + dotsDx(bb), h: rows * CH * t };
+      const minCtrlW = hasCtrl(bb) ? 184 : 0;
+      return { cols, rows, maxRows, w: Math.max(cols * colW(t) + dotsDx(bb), minCtrlW), h: rows * CH * t };
     };
 
     const step = (bb, dt, env) => {
@@ -515,7 +523,7 @@
       }
       const done = bb.ended && bb.shown >= bb.text.length;
       const inner = innerSize(bb);
-      const tw = Math.ceil(inner.w + padX(bb) * 2), thh = Math.ceil(inner.h + padY(bb) * 2);
+      const tw = Math.ceil(inner.w + padX(bb) * 2), thh = Math.ceil(inner.h + topPadY(bb) + padY(bb));
       // Input bubbles track their text tightly (near-critical damping) so new lines never outrun the frame. Speech
       // grows critically damped too: an overshoot as each line arrives bobbed the text up and down mid-read.
       const [sk, sc] = bb.input ? [460, 42] : [190, 28];
@@ -555,29 +563,28 @@
         return sd === 'above' || sd === 'below' ? c.y >= T0 - slack && c.y + h <= B0 + slack : c.x >= L0 - slack && c.x + w <= R0 + slack;
       };
       const roomRight = m.x < (S.l + S.r) / 2;
-      // Beside the cursor: open away from it first, so the bubble never covers what the cursor is on. Following,
-      // that's the side it keeps (fol.side), not where it is this instant: a fast flick can carry the cursor past
-      // it for a moment, which used to swing the bubble across and back.
       const away = station.byCursor ? (m.drive && fol.keep ? (fol.side > 0 ? 'right' : 'left') : m.x >= station.byCursor[0] ? 'right' : 'left') : null;
       const order = away ? [away, 'above', 'below', away === 'right' ? 'left' : 'right'] : ['above', 'below', roomRight ? 'right' : 'left', roomRight ? 'left' : 'right'];
-      // Keep the current side while it still fits, so the bubble doesn't flicker between sides; it changes only
-      // when it would run off the screen. Pushed off its first choice by an edge, it goes back once there's clear
-      // room again (not the moment it just fits, which flickered at the edge).
       if (!bb.side || bb.order !== order[0] || !fits(bb.side, P * 2)) {
         bb.order = order[0];
         bb.side = order.find((sd) => fits(sd)) ?? (m.y - T0 > B0 - m.y ? 'above' : 'below');
       } else if (bb.side !== order[0] && fits(order[0], -P * 6)) bb.side = order[0];
       bb.below = bb.side === 'below';
-      const tgt = place[bb.side], maxX = Math.max(L0, R0 - w), maxY = Math.max(T0, B0 - h);
-      // Following the cursor: carry the bubble along with the body exactly, so it can't trail or wobble.
-      if (m.drive && bb.mx != null) {
+      const tgt = bb.userPos ?? place[bb.side], maxX = Math.max(L0, R0 - w), maxY = Math.max(T0, B0 - h);
+      // Following the cursor: carry the bubble along with the body unless the user manually dragged it.
+      if (m.drive && bb.mx != null && !bb.userPos) {
         const ddx = m.x - bb.mx, ddy = m.y - bb.my;
         bb.x.x += ddx; bb.y.x += ddy; bb.tail.x.x += ddx; bb.tail.y.x += ddy;
       }
       bb.mx = m.x; bb.my = m.y;
       // It opens where it belongs (its pop-in is the entrance), rather than sliding there and overshooting.
       if (!bb.placed) { bb.placed = true; bb.x.x = clamp(tgt.x, L0, maxX); bb.y.x = clamp(tgt.y, T0, maxY); bb.x.v = bb.y.v = 0; }
-      spring(bb.x, clamp(tgt.x, L0, maxX), 70, 17, dt); spring(bb.y, clamp(tgt.y, T0, maxY), 70, 17, dt);
+      if (bb.userPos) {
+        bb.x.x = clamp(bb.userPos.x, L0, maxX); bb.y.x = clamp(bb.userPos.y, T0, maxY);
+        bb.x.v = bb.y.v = 0;
+      } else {
+        spring(bb.x, clamp(tgt.x, L0, maxX), 70, 17, dt); spring(bb.y, clamp(tgt.y, T0, maxY), 70, 17, dt);
+      }
       // Hard clamp after the spring: lag or overshoot must never push it past the edge.
       bb.x.x = clamp(bb.x.x, L0, maxX); bb.y.x = clamp(bb.y.x, T0, maxY);
       const beside = bb.side === 'left' || bb.side === 'right';
@@ -586,12 +593,10 @@
         : { x: m.x + clamp((bb.x.x + w / 2 - m.x) * 0.25, -k.R * 0.4, k.R * 0.4), y: bb.below ? m.y + k.R * 0.95 : m.y - k.R * 0.98 };
       spring(bb.tail.x, tip.x, 90, 9, dt); spring(bb.tail.y, tip.y, 90, 9, dt);
       bb.trail = clamp(bb.trail + dt * (bb.kind === 'thought' ? 3 : -4), 0, 1);
-      // lifetime
+      // lifetime: copyable speech bubbles persist until deliberately closed (×) or replaced by a new reply.
       if (bb.closing) { bb.closing += dt; return; }
       if (done) {
         if (!bb.hover && !bb.expanded && !R.voiceOut?.playing()) bb.dwell += dt;
-        const linger = clamp(1.1 + bb.text.length * 0.015, 1.3, bb.overflow ? 8 : 4.5);
-        if (bb.kind === 'speech' && bb.dwell > linger) close(bb);
         if (bb.kind === 'thought' && bb.dwell > 0.4) close(bb);
       }
     };
@@ -672,9 +677,45 @@
           });
         }
       }
+      // Top control strip on copyable speech bubbles: drag handle (⋮⋮), Copy, Stop (when active), Minimize/Expand (−/+), Close (×).
+      bb.ctrls = [];
+      if (hasCtrl(bb) && bb.pop.x > 0.6 && !bb.closing) {
+        const cy = f.y + 4, chH = 16;
+        ctx.save();
+        ctx.font = CTRL_F;
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = G.DIM;
+        ctx.fillText('⋮⋮', f.x + padX(bb), cy + chH / 2 + 0.5);
+        const buttons = [];
+        const isCopied = now - (bb.copiedAt || 0) < 1.3;
+        buttons.push({ id: 'copy', label: isCopied ? 'Copied' : 'Copy', accent: isCopied });
+        if (!bb.ended || bb.shown < bb.text.length || presence.working || tool) {
+          buttons.push({ id: 'stop', label: 'Stop', warn: true });
+        }
+        buttons.push({ id: 'min', label: bb.minimized ? '+' : (bb.overflow ? (bb.expanded ? '−' : '+') : '−') });
+        buttons.push({ id: 'close', label: '×' });
+        let rx = f.x + f.w - padX(bb);
+        for (let i = buttons.length - 1; i >= 0; i--) {
+          const btn = buttons[i];
+          const bw = Math.ceil(ctx.measureText(btn.label).width) + 12;
+          rx -= bw;
+          ctx.fillStyle = btn.warn ? 'rgba(248, 113, 113, 0.16)' : btn.accent ? 'rgba(94, 234, 212, 0.2)' : 'rgba(255, 255, 255, 0.08)';
+          ctx.fillRect(rx, cy, bw, chH);
+          ctx.strokeStyle = btn.warn ? 'rgba(248, 113, 113, 0.4)' : btn.accent ? 'rgba(94, 234, 212, 0.5)' : 'rgba(255, 255, 255, 0.18)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx + 0.5, cy + 0.5, bw - 1, chH - 1);
+          ctx.fillStyle = btn.warn ? G.CORAL : btn.accent ? G.ACC : G.TEXT;
+          ctx.fillText(btn.label, rx + 6, cy + chH / 2 + 0.5);
+          bb.ctrls.push({ id: btn.id, x: rx, y: cy, w: bw, h: chH });
+          rx -= 4;
+        }
+        // Drag handle region occupies the left portion of the header strip.
+        bb.ctrls.push({ id: 'drag', x: f.x, y: f.y, w: Math.max(24, rx - f.x), h: CTRL_H + 4 });
+        ctx.restore();
+      }
       // Long text: a thin scrollbar, and a little chevron while there's more below.
-      if (bb.overflow && bb.kind === 'speech') {
-        const bx = f.x + f.w - 7, top = f.y + padY(bb), len = Math.max(4, f.h - padY(bb) * 2);
+      if (bb.overflow && bb.kind === 'speech' && !bb.minimized) {
+        const bx = f.x + f.w - 7, top = f.y + topPadY(bb), len = Math.max(4, f.h - topPadY(bb) - padY(bb));
         const total = bb.lines.length, frac = bb.rows / total, pos = bb.scroll.x / Math.max(1, total - bb.rows);
         const tl = Math.max(6, len * frac), t0 = top + (len - tl) * clamp(pos, 0, 1);
         ctx.fillStyle = G.rgba(G.ACC, 0.15); ctx.fillRect(bx, top, 2, len);
@@ -690,13 +731,14 @@
 
     // ---- the bubble's words: real type, crisp at any size ----
     const drawText = (ctx, env, bb) => {
+      if (bb.minimized) return;
       const ph = bb.input && !bb.text;
       const fr = bb.frame;
       if (!fr || (!bb.text && !bb.input)) return;
       const P = k.P, t = T(), dpr = env.dpr || 1, cw = colW(t), lh = CH * t;
       const fade = bb.closing ? clamp(1 - bb.closing / 0.25, 0, 1) : clamp((bb.age - 0.08) / 0.2, 0, 1);
       if (fade <= 0 || bb.pop.x < 0.6) return;
-      const ix = fr.x + padX(bb) + dotsDx(bb), iy = fr.y + padY(bb);
+      const ix = fr.x + padX(bb) + dotsDx(bb), iy = fr.y + topPadY(bb);
       const iw = bb.cols * cw, ih = bb.rows * lh;
       const pw = Math.ceil(iw * dpr) + 2, phh = Math.ceil(ih * dpr) + 2;
       if (tcan.width !== pw || tcan.height !== phh) { tcan.width = pw; tcan.height = phh; }
@@ -988,9 +1030,16 @@
       get pos() { return k.presence === 'in' && station.x != null ? { x: station.x, y: station.y, r: m.radius } : { x: m.x, y: m.y, r: m.radius }; },
       get presence() { return k.presence; },
       // A listening bubble: live transcript plus a voice meter. set() takes the latest transcript.
+      // If a copyable speech reply was on screen before listening, preserve it and restore it if listening ends without a new reply.
       listen: (opts = {}) => {
         comeToCursor();
         ensureShown();
+        const savedReply = b && b.kind === 'speech' && !b.input && b.text ? {
+          raw: b.raw || b.text,
+          userPos: b.userPos,
+          expanded: b.expanded,
+          minimized: b.minimized,
+        } : null;
         const h = open('speech', '', { stream: true });
         const bb = b;
         bb.input = { placeholder: opts.placeholder ?? 'Listening…', focused: true, caretAt: now, listen: true, level: 0, target: 0, levels: [], processing: false };
@@ -1006,7 +1055,20 @@
           },
           level(v) { bb.input.target = clamp(v, 0, 1); return this; },
           processing() { bb.input.processing = true; return this; },
-          close() { if (b === bb) close(bb); },
+          close() {
+            if (b === bb) {
+              close(bb);
+              if (savedReply) {
+                open('speech', savedReply.raw, { stream: false });
+                if (b) {
+                  b.shown = b.text.length;
+                  b.userPos = savedReply.userPos;
+                  b.expanded = savedReply.expanded;
+                  b.minimized = savedReply.minimized;
+                }
+              }
+            }
+          },
           get open() { return b === bb && !bb.closing; },
           get closed() { return h.closed; },
         };
@@ -1095,8 +1157,52 @@
           return;
         }
         if (b.input) { b.input.onPress?.(); return; }
+        if (b.ctrls?.length) {
+          const hit = b.ctrls.find((c) => x >= c.x - 2 && x <= c.x + c.w + 2 && y >= c.y - 2 && y <= c.y + c.h + 2);
+          if (hit) {
+            if (hit.id === 'copy') {
+              b.copiedAt = now;
+              R.copyArtifact?.(b.raw || b.text || '');
+              k.S('tick');
+              return;
+            }
+            if (hit.id === 'stop') {
+              b.ended = true; b.shown = b.text.length;
+              R.send?.({ type: 'cancel_turn' });
+              return;
+            }
+            if (hit.id === 'min') {
+              if (b.minimized) { b.minimized = false; }
+              else if (b.overflow && !b.expanded) { b.expanded = true; b.follow = false; k.S('expand'); }
+              else if (b.expanded) { b.expanded = false; b.scrollTarget = 0; }
+              else { b.minimized = true; }
+              b.dwell = 0;
+              return;
+            }
+            if (hit.id === 'close') {
+              close(b);
+              return;
+            }
+            if (hit.id === 'drag') {
+              const bb = b, x0 = bb.x.x, y0 = bb.y.x;
+              const onMove = (ev) => {
+                if (b !== bb) { cleanup(); return; }
+                bb.userPos = { x: x0 + (ev.clientX - x), y: y0 + (ev.clientY - y) };
+              };
+              const cleanup = () => {
+                removeEventListener('pointermove', onMove);
+                removeEventListener('pointerup', cleanup);
+                removeEventListener('pointercancel', cleanup);
+              };
+              addEventListener('pointermove', onMove);
+              addEventListener('pointerup', cleanup);
+              addEventListener('pointercancel', cleanup);
+              return;
+            }
+          }
+        }
+        if (b.minimized) { b.minimized = false; return; }
         if (b.overflow || b.expanded) { b.expanded = !b.expanded; b.follow = false; b.dwell = 0; k.S('expand'); if (!b.expanded) b.scrollTarget = 0; }
-        else close(b);
       },
       wheel: (dy) => {
         if (!b) return;
@@ -1316,11 +1422,14 @@
       quiet: () => !b && !dying.length && !tool,
       over: (ctx, env) => {
         if (!stage()) return;
+        ctx.save();
+        ctx.globalAlpha *= R.opacity ?? 1;
         // The tag goes under every bubble, so it can never cover the words or the Allow and Don't allow buttons of the
         // open one, nor sit on one that's fading out (the tag takes its usual spot back as soon as a bubble closes).
         if (tool) drawTag(ctx, tool);
         for (const bb of dying) { drawBubble(ctx, bb); drawText(ctx, env, bb); }
         if (b) { drawBubble(ctx, b); drawText(ctx, env, b); }
+        ctx.restore();
       },
     };
     return self;
