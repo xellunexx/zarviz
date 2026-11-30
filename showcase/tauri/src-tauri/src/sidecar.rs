@@ -2,6 +2,9 @@
 
 use super::*;
 use std::io::{BufRead, BufReader};
+// Named here, where it is used: it used to arrive through `super::*` from an import in main.rs, so removing that
+// import there (main.rs no longer needed it) broke this file's build.
+use std::time::Instant;
 
 fn find_node() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("JARVIS_NODE") {

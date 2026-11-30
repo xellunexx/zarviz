@@ -39,6 +39,10 @@ an offline copy of the overlay page driven in a browser, before and after.
   sat in every output box; closing the ask bar with × threw away what was typed; the settings panel ignored the
   see-through setting (its opening animation overrode it) and its new Minimize and Hide buttons had no code behind
   them; the capsule had two competing agent lists, one never fed; two tests round 1 broke (`askbar`, `notch`).
+- **The shell compiles again.** Round 1 removed `use std::time::Instant` from `main.rs`, which `sidecar.rs` was still
+  using through `use super::*`, so a release build stopped with two errors. `sidecar.rs` now names the import itself.
+  Measured: `cargo check --release` went from 2 errors to finished (Windows; the macOS and Linux builds use the same
+  line and were not compiled here).
 
 #### Added
 - **One policy for every box Jarvis shows** (`showcase/jarvis/surface.js`). A surface registers how it can be closed,
