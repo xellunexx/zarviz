@@ -10,6 +10,99 @@
   const ADAPT = !!window.JARVIS_LINUX, MAX_LEAD = 1, JITTER = 0.5;
   let lead = LEAD, late = false;
   let ac = null, out = null, meter = null, buf = null, id = null, endAt = 0, live = [], lv = 0;
+  // Real-time Stark acoustic DSP presets ('off' | 'hud' | 'helmet'):
+  // - hud: Workshop HUD — crisp studio presence + airy articulation + subtle glass-lab micro-resonance.
+  // - helmet: Mk VII Helmet — tighter telemetry midrange focus + subtle metallic HUD acoustic halo.
+  const FX_MODES = new Set(['off', 'hud', 'helmet']);
+  const FX_PRESETS = {
+    hud: {
+      hpf: 95,
+      lowMidFreq: 260, lowMidQ: 1.3, lowMidGain: -1.8,
+      midFreq: 1650, midQ: 1.0, midGain: 0.6,
+      presFreq: 3300, presQ: 1.1, presGain: 2.6,
+      airType: 'highshelf', airFreq: 8500, airGain: 2.0,
+      compThresh: -19, compKnee: 12, compRatio: 3.2, compAttack: 0.008, compRelease: 0.09,
+      makeup: 1.18,
+      resHp: 650, resLp: 4600, d1: 0.009, d2: 0.015, fb1: 0.16, fb2: 0.12, resWet: 0.12,
+    },
+    helmet: {
+      hpf: 160,
+      lowMidFreq: 280, lowMidQ: 1.2, lowMidGain: -2.4,
+      midFreq: 1900, midQ: 1.1, midGain: 2.2,
+      presFreq: 3800, presQ: 1.2, presGain: 3.2,
+      airType: 'lowpass', airFreq: 10500, airGain: 0,
+      compThresh: -21, compKnee: 10, compRatio: 4.0, compAttack: 0.005, compRelease: 0.075,
+      makeup: 1.24,
+      resHp: 800, resLp: 4800, d1: 0.010, d2: 0.017, fb1: 0.22, fb2: 0.16, resWet: 0.18,
+    },
+  };
+  let fxMode = 'hud', dsp = null;
+  const setParam = (p, v, now, smooth = false) => {
+    if (!p) return;
+    if (smooth && typeof p.setTargetAtTime === 'function') p.setTargetAtTime(v, now, 0.03);
+    else p.value = v;
+  };
+  const applyFx = (smooth = false) => {
+    if (!dsp || !ac) return;
+    const now = ac.currentTime, on = fxMode !== 'off';
+    setParam(dsp.dryPass.gain, on ? 0 : 1, now, smooth);
+    setParam(dsp.fxReturn.gain, on ? 1 : 0, now, smooth);
+    const pr = FX_PRESETS[fxMode];
+    if (!pr) return;
+    setParam(dsp.hpf.frequency, pr.hpf, now, smooth);
+    setParam(dsp.lowMid.frequency, pr.lowMidFreq, now, smooth);
+    setParam(dsp.lowMid.Q, pr.lowMidQ, now, smooth);
+    setParam(dsp.lowMid.gain, pr.lowMidGain, now, smooth);
+    setParam(dsp.mid.frequency, pr.midFreq, now, smooth);
+    setParam(dsp.mid.Q, pr.midQ, now, smooth);
+    setParam(dsp.mid.gain, pr.midGain, now, smooth);
+    setParam(dsp.pres.frequency, pr.presFreq, now, smooth);
+    setParam(dsp.pres.Q, pr.presQ, now, smooth);
+    setParam(dsp.pres.gain, pr.presGain, now, smooth);
+    dsp.air.type = pr.airType;
+    setParam(dsp.air.frequency, pr.airFreq, now, smooth);
+    setParam(dsp.air.gain, pr.airGain, now, smooth);
+    setParam(dsp.comp.threshold, pr.compThresh, now, smooth);
+    setParam(dsp.comp.knee, pr.compKnee, now, smooth);
+    setParam(dsp.comp.ratio, pr.compRatio, now, smooth);
+    setParam(dsp.comp.attack, pr.compAttack, now, smooth);
+    setParam(dsp.comp.release, pr.compRelease, now, smooth);
+    setParam(dsp.makeup.gain, pr.makeup, now, smooth);
+    setParam(dsp.resHp.frequency, pr.resHp, now, smooth);
+    setParam(dsp.resLp.frequency, pr.resLp, now, smooth);
+    setParam(dsp.d1.delayTime, pr.d1, now, smooth);
+    setParam(dsp.d2.delayTime, pr.d2, now, smooth);
+    setParam(dsp.fb1.gain, pr.fb1, now, smooth);
+    setParam(dsp.fb2.gain, pr.fb2, now, smooth);
+    setParam(dsp.resWet.gain, pr.resWet, now, smooth);
+  };
+  const buildDsp = (a, src, dst) => {
+    if (typeof a.createBiquadFilter !== 'function' || typeof a.createDynamicsCompressor !== 'function' || typeof a.createDelay !== 'function') {
+      src.connect(dst);
+      return null;
+    }
+    const dryPass = a.createGain(), fxReturn = a.createGain();
+    const hpf = a.createBiquadFilter(); hpf.type = 'highpass';
+    const lowMid = a.createBiquadFilter(); lowMid.type = 'peaking';
+    const mid = a.createBiquadFilter(); mid.type = 'peaking';
+    const pres = a.createBiquadFilter(); pres.type = 'peaking';
+    const air = a.createBiquadFilter(); air.type = 'highshelf';
+    const comp = a.createDynamicsCompressor();
+    const makeup = a.createGain();
+    const resHp = a.createBiquadFilter(); resHp.type = 'highpass';
+    const resLp = a.createBiquadFilter(); resLp.type = 'lowpass';
+    const d1 = a.createDelay(0.1), d2 = a.createDelay(0.1);
+    const fb1 = a.createGain(), fb2 = a.createGain(), resWet = a.createGain();
+    src.connect(dryPass); dryPass.connect(dst);
+    src.connect(hpf); hpf.connect(lowMid); lowMid.connect(mid); mid.connect(pres); pres.connect(air); air.connect(comp); comp.connect(makeup);
+    makeup.connect(fxReturn);
+    makeup.connect(resHp); resHp.connect(resLp);
+    resLp.connect(d1); d1.connect(fb1); fb1.connect(d1); d1.connect(resWet);
+    resLp.connect(d2); d2.connect(fb2); fb2.connect(d2); d2.connect(resWet);
+    resWet.connect(fxReturn);
+    fxReturn.connect(dst);
+    return { dryPass, fxReturn, hpf, lowMid, mid, pres, air, comp, makeup, resHp, resLp, d1, d2, fb1, fb2, resWet };
+  };
   // How fast the voice talks (characters a second), learned from each whole reply: its audio length against how much
   // text it said. Drawings pace their marks to it (ink.js).
   let rate = 15, secs = 0;
@@ -28,7 +121,9 @@
       try { ac = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' }); } catch { ac = new AudioContext({ latencyHint: 'interactive' }); }
       out = ac.createGain();
       meter = ac.createAnalyser(); meter.fftSize = 512; buf = new Float32Array(meter.fftSize);
-      out.connect(meter); meter.connect(ac.destination);
+      dsp = buildDsp(ac, out, meter);
+      if (dsp) applyFx(false);
+      meter.connect(ac.destination);
     }
     if (ac.state !== 'running') ac.resume().catch(() => {});
     return ac;
@@ -117,6 +212,13 @@
       return buf;
     },
     stop,
+    setFx(mode) {
+      if (!FX_MODES.has(mode)) return fxMode;
+      fxMode = mode;
+      applyFx(true);
+      return fxMode;
+    },
+    fx: () => fxMode,
     // Make the audio context ahead of the first reply (host.js calls it when a request starts), so the first
     // chunk doesn't pay for creating it.
     warm() { try { ctx(); } catch { /* no audio */ } },

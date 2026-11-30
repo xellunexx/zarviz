@@ -97,6 +97,7 @@ export function redactArgs(name, args = {}) {
   if (name === 'use_connection') return { ...args, args: len(args.args) };
   if (name === 'save_skill') return { ...args, steps: len(args.steps) };
   if (name === 'schedule_job') return { ...args, brief: len(args.brief) };
+  if (name === 'holo_spawn') return { ...args, ...(args.code != null ? { code: len(args.code) } : {}) };
   return args;
 }
 /** A tool call's 'tool' line in the activity log, the same for Classic and Live: its arguments through redactArgs. */
@@ -737,3 +738,40 @@ export function checkMcpCall({ name, annotations } = {}) {
   if (a.readOnlyHint === true) return verdict(SAFE);
   return { ...verdict(ASK, "The server doesn't say it only reads."), always: false };
 }
+
+// ---------- holographic stage (holo.mjs) ----------
+
+const HOLO_CODE_MAX = 48_000;
+// Defense-in-depth static filter on LLM-authored scene code (runs inside an opaque-origin
+// `<iframe sandbox="allow-scripts">` with `connect-src 'none'`). Blocks host/network/storage probes.
+const HOLO_CODE_BLOCK = [
+  [/\b__TAURI__\b/, 'it references Tauri internals'],
+  [/\b(?:window\s*\.\s*(?:parent|top|opener)|parent\s*\.\s*postMessage|top\s*\.\s*postMessage)\b/, 'it accesses the parent frame directly (use Holo.emit instead)'],
+  [/\b(?:document\s*\.\s*cookie|localStorage|sessionStorage|indexedDB)\b/, 'it accesses browser storage'],
+  [/\b(?:fetch\s*\(|XMLHttpRequest\b|WebSocket\b|EventSource\b|sendBeacon\b|importScripts\b)/, 'it tries to make network requests inside the offline hologram sandbox'],
+];
+
+/** Validates LLM-authored Three.js/GLSL code before sending it to the sandboxed HoloStage iframe. */
+export function checkHoloCode(code) {
+  const s = String(code ?? '');
+  if (!s.trim()) return verdict(BLOCK, 'Hologram code cannot be empty.');
+  if (s.length > HOLO_CODE_MAX) return verdict(BLOCK, `Hologram code is too large (${s.length} chars; max ${HOLO_CODE_MAX}).`);
+  for (const [re, why] of HOLO_CODE_BLOCK) {
+    if (re.test(s)) return verdict(BLOCK, `Hologram scene code blocked because ${why}.`);
+  }
+  return verdict(SAFE);
+}
+
+/** Validates an explicit local GPU generator endpoint (e.g. ComfyUI / local 3D server): loopback only, no credentials. */
+export function checkHoloLocalUrl(url) {
+  let u;
+  try { u = new URL(String(url)); } catch { return verdict(BLOCK, "That local generator address isn't a valid URL."); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return verdict(BLOCK, 'Local generator URL must use http or https.');
+  if (u.username || u.password) return verdict(BLOCK, 'Local generator URL must not include credentials.');
+  if (!LOCAL_HOST.test(u.hostname)) return verdict(BLOCK, 'Local GPU generator endpoint must be on this computer (localhost or 127.0.0.1).');
+  return verdict(SAFE);
+}
+
+/** Validates a public remote asset URL (image, video, .glb) before fetching into the hologram cache. */
+export const checkHoloAssetUrl = (url, opts) => checkFetch(url, opts);
+

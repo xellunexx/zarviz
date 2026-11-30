@@ -328,6 +328,46 @@ fn sidecar_send(app: AppHandle, msg: Value) {
     to_sidecar(&app, &msg);
 }
 
+const HOLO_ASSET_MAX: u64 = 64 * 1024 * 1024;
+const HOLO_ASSET_EXTS: &[&str] = &["glb", "gltf", "png", "jpg", "jpeg", "webp", "mp4", "webm"];
+
+/// Resolves a cached holographic asset ID strictly inside `<base>/Jarvis/Data/holo-assets/`.
+/// Rejects path separators, traversal, control characters and unknown extensions.
+fn holo_asset_path(base: &std::path::Path, id: &str) -> Option<PathBuf> {
+    if id.len() < 5 || id.len() > 80 {
+        return None;
+    }
+    let (stem, ext) = id.split_once('.')?;
+    if stem.is_empty() || ext.contains('.') {
+        return None;
+    }
+    if !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return None;
+    }
+    let ext_low = ext.to_ascii_lowercase();
+    if !HOLO_ASSET_EXTS.contains(&ext_low.as_str()) {
+        return None;
+    }
+    Some(data_root(base).join("Data").join("holo-assets").join(id))
+}
+
+/// Transfers a cached binary 3D/media asset (.glb, texture, video) from ~/Jarvis/Data/holo-assets/
+/// straight to the overlay as raw bytes (ArrayBuffer) without passing multi-MB payloads through stdio eval().
+#[tauri::command]
+fn read_holo_asset(app: AppHandle, id: String) -> Result<tauri::ipc::Response, String> {
+    let base = std::env::var_os("JARVIS_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| app.path().home_dir().ok())
+        .ok_or_else(|| "Could not locate Jarvis data directory.".to_string())?;
+    let path = holo_asset_path(&base, &id).ok_or_else(|| "Invalid holographic asset id.".to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|_| "Holographic asset not found.".to_string())?;
+    if !meta.is_file() || meta.len() > HOLO_ASSET_MAX {
+        return Err("Holographic asset is missing or exceeds 64 MB limit.".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read holographic asset: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// The input bubble needs keystrokes: make the overlay key while typing, then hand focus back.
 #[tauri::command]
 fn set_typing(app: AppHandle, window: WebviewWindow, on: bool) {
@@ -586,7 +626,34 @@ fn drag_window(window: WebviewWindow) {
 /// Screen Recording only takes effect after a relaunch. The guide reopens on the same step after.
 #[tauri::command]
 fn relaunch(app: AppHandle) {
+    shutdown_children(&app);
     app.restart();
+}
+
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Cleanly tears down the voice helper, Node sidecar (plus MCP child tree), and tray icon so
+/// Quit/Exit never leaves zombie helpers or WebView2 processes behind on Windows.
+fn shutdown_children(app: &AppHandle) {
+    if SHUTDOWN_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    sidecar::QUITTING.store(true, Ordering::SeqCst);
+    stop_voice(app);
+    sidecar::stop_sidecar(app);
+}
+
+fn quit_app(app: &AppHandle) {
+    shutdown_children(app);
+    for (_, w) in app.webview_windows() {
+        let _ = w.destroy();
+    }
+    app.exit(0);
+    // Safety net: on Windows, WebView2/COM threads can sometimes stall Tauri's event loop exit.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(800));
+        std::process::exit(0);
+    });
 }
 
 /// The panel's Esc, or an action that happens somewhere else (asking, the setup guide).
@@ -991,7 +1058,7 @@ fn starts_interaction(msg: &Value) -> bool {
 /// (The turn's start isn't one: the pill's dots are what shows while it thinks.)
 fn shows_answer(msg: &Value) -> bool {
     match msg.get("kind").and_then(Value::as_str) {
-        Some("summon" | "say" | "ask" | "list") => true,
+        Some("summon" | "say" | "ask" | "list" | "holo") => true,
         Some("agent") => match msg.pointer("/e/type").and_then(Value::as_str) {
             Some("tool") => msg.pointer("/e/anim").is_some_and(|a| !a.is_null()),
             Some("text" | "emote" | "draw" | "act_start" | "trail" | "done" | "error") => true,
@@ -1778,7 +1845,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         // A drawing is on a window (or isn't any more): the voice helper reports clicks there that change the screen.
         Some("watch_clicks") => to_voice(app, &json!({ "cmd": "watch_clicks", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
-        Some("quit") => app.exit(0),
+        Some("quit") => quit_app(app),
         Some("onboard") => {
             if let Some(m) = msg.get("msg") {
                 to_onboarding(app, m);
@@ -1932,9 +1999,9 @@ fn main() {
         .manage(HighlightChord(Mutex::new(vec!["control".into(), "command".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, read_holo_asset, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
-            "quit" => app.exit(0),
+            "quit" => quit_app(app),
             "restart" => spawn_sidecar(app),
             id => to_sidecar(app, &json!({ "type": "menu", "id": id })),
         })
@@ -1990,9 +2057,9 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to run Jarvis")
-        .run(|_, e| {
+        .run(|app, e| {
             if matches!(e, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
-                sidecar::QUITTING.store(true, Ordering::SeqCst);
+                shutdown_children(app);
             }
         });
 }
@@ -2089,5 +2156,31 @@ mod tests {
         assert_eq!(data_root(&home), home.join("Jarvis"));
         assert!(home.join("Roamies").exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn holo_asset_ids_are_strictly_validated_inside_data_dir() {
+        let base = std::env::temp_dir().join(format!("jarvis-holo-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(
+            holo_asset_path(&base, "mesh_01-abc.glb"),
+            Some(base.join("Jarvis").join("Data").join("holo-assets").join("mesh_01-abc.glb"))
+        );
+        assert!(holo_asset_path(&base, "mj_dunk.PNG").is_some());
+        for bad in [
+            "../settings.json",
+            "..\\settings.json",
+            "sub/mesh.glb",
+            "evil.js",
+            "shell.exe",
+            "a.b.glb",
+            ".glb",
+            "bad space.png",
+            "a.pn",
+        ] {
+            assert_eq!(holo_asset_path(&base, bad), None, "must reject {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -30,7 +30,7 @@ export const JOB_PATTERNS = {
     /\b(stack ?trace|traceback|syntax error|compile error|segfault|npm|pnpm|yarn|pip|brew install|cargo|git|docker|kubectl|python|typescript|javascript|swift|rust|golang|json|yaml|dockerfile|makefile|bash|zsh|ssh|curl|sudo|chmod)\b/i,
     /\b(rename|move|delete|organi[sz]e|sort|tidy|clean up|zip|unzip|copy)\b[^.?!]{0,40}\b(files?|folders?|downloads|directory|directories)\b/i,
   ],
-  draw: [/\b(draw|diagram|sketch|flow ?chart|mind ?map|infographic|timeline|bar chart|pie chart|line graph|illustrate|visuali[sz]e|plot)\b/i],
+  draw: [/\b(draw|diagram|sketch|flow ?chart|mind ?map|neuro ?map|hologram|holographic|3d model|3d scene|black ?hole|gargantua|render|infographic|timeline|bar chart|pie chart|line graph|illustrate|visuali[sz]e|plot)\b/i],
   web: [
     /\b(search the (web|internet)|search online|look (it|this|that) up|google (it|this|that|for)|browse the web|find out online)\b/i,
     /\b(latest|current|today'?s|recent|newest)\b[^.?!]{0,30}\b(news|price|prices|version|release|score|scores|update|updates)\b/i,
@@ -57,7 +57,7 @@ export function jobKinds(text, { agentCheck = wantsAgent } = {}) {
 const TOOL_KIND = {
   act_in_app: 'computer', read_window: 'computer', list_windows: 'computer', take_screenshot: 'computer',
   write_file: 'code', run_command: 'code',
-  send_agent: 'agents', draw: 'draw', web_search: 'web', web_fetch: 'web',
+  send_agent: 'agents', draw: 'draw', holo_spawn: 'draw', holo_update: 'draw', holo_inspect: 'draw', web_search: 'web', web_fetch: 'web',
 };
 export const kindOfTool = (name) => TOOL_KIND[name] ?? null;
 

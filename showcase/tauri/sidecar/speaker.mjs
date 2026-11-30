@@ -20,6 +20,7 @@ import { StudioVoice, studioStatus } from './voicestudio.mjs';
 import { cueFeel } from './speech.mjs';
 import { GEMINI_DEFAULT_VOICE, GEMINI_MODEL, GEMINI_MODELS, GEMINI_PITCH, GEMINI_RATE, GeminiVoice, geminiAccount } from './gemini.mjs';
 import { MS_DEFAULT_VOICE, MS_MODELS, MS_RATE, MicrosoftVoice, microsoftAccount } from './microsoft.mjs';
+import { EL_DEFAULT_VOICE, EL_MODEL, EL_MODELS, EL_RATE, ElevenLabsVoice, elevenlabsAccount } from './elevenlabs.mjs';
 
 // The services that can speak. models: priciest first, the pick and the ones after it are tried in turn; pick:
 // the one used until the user picks (else the first); freeModel: the one for an account with no credit; rate:
@@ -30,6 +31,7 @@ export const PROVIDERS = {
   // Microsoft (Azure AI Speech): the key is the saved key-and-region credential (microsoft.mjs); no models to pick.
   microsoft: { id: 'microsoft', name: 'Microsoft', Voice: MicrosoftVoice, account: microsoftAccount, models: MS_MODELS, pick: MS_MODELS[0], freeModel: null, rate: MS_RATE, defaultVoice: MS_DEFAULT_VOICE },
   gemini: { id: 'gemini', name: 'Gemini', Voice: GeminiVoice, account: geminiAccount, models: GEMINI_MODELS, pick: GEMINI_MODEL, freeModel: null, rate: GEMINI_RATE, play: Math.round(GEMINI_RATE * GEMINI_PITCH), defaultVoice: GEMINI_DEFAULT_VOICE, warmDelay: 15_000 },
+  elevenlabs: { id: 'elevenlabs', name: 'ElevenLabs', Voice: ElevenLabsVoice, account: elevenlabsAccount, models: EL_MODELS, pick: EL_MODEL, freeModel: null, rate: EL_RATE, defaultVoice: EL_DEFAULT_VOICE, warmDelay: 15_000 },
 };
 
 // Silence trimmed from both ends (a little kept), so a beat starts the moment it plays.
@@ -77,7 +79,7 @@ export function bundledBeats(dir = path.join(path.dirname(fileURLToPath(import.m
 }
 
 // What the overlay says when a reply's voice fails (onProblem's argument): the service's own reason when there is one.
-export const voiceWhy = (message) => String(message ?? '').replace(/^(Gemini|Fish Audio):\s*/, '').replace(/[.\s]+$/, '');
+export const voiceWhy = (message) => String(message ?? '').replace(/^(Gemini|Fish Audio|ElevenLabs):\s*/, '').replace(/[.\s]+$/, '');
 export function voiceProblemText(what, name) {
   if (what === 'key') return `My ${name} key isn't working, so replies are text for now.`;
   const why = typeof what === 'string' ? voiceWhy(what) : '';

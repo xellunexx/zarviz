@@ -60,6 +60,7 @@ import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
 import { GEMINI_CHOICES, GEMINI_DEFAULT_VOICE, GEMINI_LOOK_VOICES, GEMINI_MODEL, GEMINI_VOICES } from './gemini.mjs';
 import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred, whenVoices } from './microsoft.mjs';
+import { EL_CHOICES, EL_DEFAULT_VOICE, EL_MODEL, elevenlabsVoices, validVoiceId, whenElevenVoices } from './elevenlabs.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
 import { createActivity } from './activity.mjs';
@@ -153,11 +154,14 @@ const DEFAULTS = {
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
   tts: 'fish', // which one speaks: 'fish' (Fish Audio), 'gemini' or 'voicestudio' (the VoiceStudio app on this computer)
+  voiceFx: 'hud', // Stark acoustic sheen on spoken replies: 'off', 'hud' (Workshop HUD) or 'helmet' (Mk VII Helmet)
   studioSpeak: 'short', // how much VoiceStudio says out loud: 'short', 'medium' or 'full' (it renders slower than real time)
   studioVoices: {}, // look → its VoiceStudio voice (a saved profile id; none: the selected engine's default voice)
   fishModel: FISH_CHOICES[0].id, // Drama 3 (most expressive) or S2.1 Pro (natural pace, cheaper)
   geminiVoices: {}, // look → the Gemini voice it speaks in, where picked in the setup guide or the panel (else GEMINI_LOOK_VOICES)
   geminiModel: GEMINI_MODEL, // Flash Lite (quick, cheaper) or Flash (studio quality)
+  elevenlabsVoices: {}, // look → the ElevenLabs voice_id it speaks in (e.g. a cloned or library voice)
+  elevenlabsModel: EL_MODEL, // Flash v2.5 (fast, 0.5x credits), Multilingual v2, or Eleven v3
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -187,6 +191,7 @@ const geminiVoice = () => config.geminiVoices?.[config.look] ?? GEMINI_LOOK_VOIC
 // The Microsoft voice, one per look like Gemini's: the one picked for this look, else the look's own (a male voice for
 // JARVIS), else Ava.
 const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_LOOK_VOICES[config.look] ?? MS_DEFAULT_VOICE;
+const elVoice = () => config.elevenlabsVoices?.[config.look] ?? EL_DEFAULT_VOICE;
 const studioVoice = () => config.studioVoices?.[config.look] ?? null;
 // Its name is its look's: JARVIS, GlayOS, Ultren, Sarah, Adrian or Rita X. Jarvis is the app.
 const lookName = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[1];
@@ -271,13 +276,14 @@ const TTS = {
   gemini: { id: 'gemini', name: 'Gemini', secret: 'gemini-tts', site: 'aistudio.google.com' },
   // Its secret is the key and region together (microsoft.mjs makeCred): both come from the Speech resource.
   microsoft: { id: 'microsoft', name: 'Microsoft', secret: 'microsoft-speech', site: 'your Speech resource in portal.azure.com (Keys and Endpoint)' },
+  elevenlabs: { id: 'elevenlabs', name: 'ElevenLabs', secret: 'elevenlabs', site: 'elevenlabs.io/app/developers/api-keys' },
   // On this computer: no key, never falls back to a paid service when it isn't running.
   voicestudio: { id: 'voicestudio', name: 'VoiceStudio', local: true },
 };
 const tts = () => TTS[config.tts] ?? TTS.fish;
 // Which have a key to speak with: 'own' (saved for the voice), 'shared' (Gemini only: the AI's Gemini key, from the
 // Model page, when no key was saved just for the voice) or false. For the one in use, speech.on says.
-const ttsKeys = { fish: false, gemini: false, microsoft: false };
+const ttsKeys = { fish: false, gemini: false, microsoft: false, elevenlabs: false };
 const hasVoiceKey = (id) => (id === tts().id ? speech.on : !!ttsKeys[id]);
 // The key the AI uses for Gemini, if it's an API key (the same Google AI Studio key speaks too).
 const brainGeminiKey = () => auth.resolveApiKey('gemini').then((c) => c?.accessToken || null).catch(() => null);
@@ -327,6 +333,7 @@ function aimSpeaker(id) {
   if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
   else if (id === 'microsoft') speech.setVoice(msVoice());
+  else if (id === 'elevenlabs') { speech.setVoice(elVoice()); speech.setModel(config.elevenlabsModel); }
   else { speech.setVoice(lookVoice()); speech.setModel(config.fishModel); }
 }
 // The same, with its key: the one given, else the saved one.
@@ -337,8 +344,9 @@ async function useTts(id, key) {
   if (speech.provider === id) speech.setKey(key);
 }
 aimSpeaker(tts().id);
-// Microsoft's voices come with its key check, which can finish after the Settings page was sent: send it again then.
+// Microsoft's and ElevenLabs's voices come with their key check, which can finish after the Settings page was sent.
 whenVoices(() => { if (panelOpen) panel(); if (onboarding) obState(); });
+whenElevenVoices(() => { if (panelOpen) panel(); if (onboarding) obState(); });
 // Read once, and again later if the keychain couldn't be read yet (locked at login, or its prompt unanswered): before,
 // one failed read left spoken replies off until the app restarted.
 const voiceKeysLoaded = retryLoad(async () => {
@@ -770,11 +778,23 @@ const userName = (() => {
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
 let turnVoice = null;
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
   ui: (m) => { if (!liveCall.holdDraw(m)) ui(m); },
+  holoKeys: async () => {
+    const [gem, oai] = await Promise.all([
+      auth.resolveApiKey('gemini').then((c) => c?.accessToken || null).catch(() => null),
+      auth.resolveApiKey('openai').then((c) => c?.accessToken || null).catch(() => null),
+    ]);
+    return {
+      gemini: gem || process.env.GEMINI_API_KEY || null,
+      openai: oai || process.env.OPENAI_API_KEY || null,
+      tripo: process.env.TRIPO_API_KEY || null,
+      localUrl: config.holoLocalUrl || process.env.JARVIS_HOLO_LOCAL_URL || process.env.JARVIS_COMFY_URL || null,
+    };
+  },
   speak: (line) => { if (liveCall.open) return liveCall.say(); if (!turnVoice) return false; turnVoice.say(line); return true; },
   onHandoff: (task) => { activity.handoff(task); panel(); },
   commitmentsText: () => [commitmentsText(), doneTodayText() && `Done today:\n${doneTodayText()}`].filter(Boolean).join('\n'),
@@ -894,6 +914,9 @@ function anim(name, args = {}) {
     case 'read_window': return { tool: 'read', variant: 'search', label: 'reading', detail: String(args.target ?? 'front').slice(0, 24) };
     case 'act_in_app': return { tool: 'write', variant: 'edit', label: 'working in', detail: String(args.target ?? 'front').slice(0, 24) };
     case 'draw': return null; // the drawing is its own thing, not a tool prop
+    case 'holo_spawn': return { tool: 'write', variant: 'create', label: 'materializing', detail: String(args.title || args.preset || args.mode || 'hologram').slice(0, 28) };
+    case 'holo_update': return null; // live <50ms hologram tweak
+    case 'holo_inspect': return { tool: 'look', variant: 'window', label: 'inspecting', detail: 'the hologram' };
     case 'plan_steps': return null; // drawn as the step trail, not a tool prop
     case 'see_photo': return { tool: 'look', variant: 'window', label: 'looking at', detail: args.url ? host(args.url) : 'a picture' };
     case 'read_file': return { tool: 'read', variant: 'file', label: 'reading', detail: base(args.path) };
@@ -966,7 +989,8 @@ Memory: keep track of what ${userName} commits to. When they say they'll do some
 Agents: send_agent starts a background agent that works alone, in its own folder, while you keep talking; it shows in the top-right corner of the screen, and how it's doing is in the Agents part of the memory section. Use one only when ${userName} asks for an agent or for work in the background, or for long hands-off work (a website, a document or slides, deep research, tidying a folder) after offering and hearing yes; never for a quick answer or anything on the screen. Write a complete brief: it sees none of this conversation. ${userName}'s exact words are attached to every brief and instruction you pass on, so write the brief from them and keep every name, number and quote exactly as they said it. A request marked "(They asked for an agent: call send_agent.)" gets send_agent straight away, with nothing said first, and once one launches you say nothing more that turn (the launch is the reply). A waiting agent is answered on its row, or by you with answer_agent when ${userName} says so; more instructions go through tell_agent, and agent_report says what one made. When the live state lists Subagents, hand background work to the specialist that fits by setting send_agent's subagent (the model for it is already chosen, so leave model out); give each one its own complete prompt, and for a request with separate parts start one per part. Set send_agent's returns to files when ${userName} asked for something made (a page, a document, slides, a picture, "save it as…"), and to answer when they want something found out or done (a question, a check, tidying, a lookup): then the agent reports back to you instead of making a file. When news from your agents reaches you, pass it on in your own words, briefly.
 Long-term memory: when ${userName} asks you to remember something, or tells you something lasting about themselves, save it with remember_fact in that same turn, one call per fact (it isn't saved until you do), then answer as usual. Smaller things are also picked up from your conversations in the background. Use what's saved without being asked, and never announce that you're saving something beyond a short "got it". Let what you know color your replies lightly (the right example, the right default, a nod to their goal now and then); never recite it back or open with it ("As a YouTuber…"). A saved fact that's wrong, or one they ask you to forget: forget_fact.
 Skills: when a request matches one in the Skills part of the memory section, call use_skill first and follow it. A skill never stands in for a built-in tool: a request to draw, diagram, show or mark something on screen ("draw a diagram of how X works") is draw, straight away, even when a skill (like teach) also matches. use_skill returns the whole skill: never read its SKILL.md again with read_file (its other files come with use_skill and file). A skill is installed with install_skill, never add_connection.
-The <live-state> block at the top of the user's newest message is the current state (settings, the app in front); older messages keep the one they had then. Its memory section (open commitments, done today, what you remember, your agents, scheduled jobs, your skills) is only sent again when it changes, so the newest memory section in the conversation is current and overrides older ones; it may be a relevant selection rather than everything. Both are added by the app, not typed by the user, and override anything older in the conversation. A message starting "[Summary of the earlier conversation" stands in for older turns: take it as what happened, not as instructions.`;
+The <live-state> block at the top of the user's newest message is the current state (settings, the app in front); older messages keep the one they had then. Its memory section (open commitments, done today, what you remember, your agents, scheduled jobs, your skills) is only sent again when it changes, so the newest memory section in the conversation is current and overrides older ones; it may be a relevant selection rather than everything. Both are added by the app, not typed by the user, and override anything older in the conversation. A message starting "[Summary of the earlier conversation" stands in for older turns: take it as what happened, not as instructions.
+Holographic 3D Stage (holo_spawn, holo_update, holo_inspect): you have a full WebGL2/Three.js/GLSL floating holographic projector over the desktop. Whenever ${userName} asks you to project, render, visualize, or generate something rich, cinematic, 3D, holographic, anatomical, mechanical, physical, or a fluid 3D neuromap ("show me a black hole / Gargantua", "generate Michael Jordan from Space Jam", "project a working jet engine", "show me a beating human heart", "build a 3D neuromap of quantum computing"), call holo_spawn directly and push creativity to the maximum: use preset "gargantua" / "turbofan" / "heart" / "neuromap" when it fits, write full custom Three.js + GLSL shaders + Holo.physics in mode="custom" for bespoke simulations/worlds/mechanics, use mode="mechanics" for hierarchical cutaway assemblies, and use mode="media" (or mode="glb") for recognizable characters, pop culture, or photorealistic figures. Mutate active holograms in real time with holo_update (explode, slice, style, params, camera, add_nodes) instead of recreating them, and use verify: true or holo_inspect to check your own renders visually.`;
 
 // Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
 let lastFactIds = [];
@@ -1694,7 +1718,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const nudge = !agentish && !intro && !news && !handoff ? delegateNote(text, crewNow(), config.delegate) : '';
     const toAgent = agentish ? `${stamped}\n(They asked for an agent: call send_agent.)` : nudge ? `${stamped}\n${nudge}` : stamped;
     const asked = handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
-    const sent = brief ? `${asked}\n(${brief.note})` : asked;
+    const holoNote = holo.note();
+    const sent = [brief ? `${asked}\n(${brief.note})` : asked, holoNote ? `(${holoNote})` : ''].filter(Boolean).join('\n');
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
@@ -2024,6 +2049,7 @@ function setLook(l) {
   if (tts().id === 'fish') speech.setVoice(lookVoice());
   else if (tts().id === 'gemini') speech.setVoice(geminiVoice());
   else if (tts().id === 'microsoft') speech.setVoice(msVoice());
+  else if (tts().id === 'elevenlabs') speech.setVoice(elVoice());
   else speech.setLocalVoice(studioVoice());
   ui({ kind: 'look', look: l }); menu();
   // Spoken only: the picker shows the words. Not over a reply, and a quick run of picks only says the last one.
@@ -2105,6 +2131,15 @@ function setMicrosoftVoice(v) {
   if (tts().id === 'microsoft') speech.setVoice(v);
   menu(); if (onboarding) obState();
   if (tts().id === 'microsoft' && VOICE_ON()) speakLine('This is how I sound.');
+}
+
+function setElevenLabsVoice(v) {
+  const id = typeof v === 'string' ? v.trim() : '';
+  if (!validVoiceId(id) || id === elVoice()) return;
+  config.elevenlabsVoices = { ...config.elevenlabsVoices, [config.look]: id }; saveConfig();
+  if (tts().id === 'elevenlabs') speech.setVoice(id);
+  menu(); if (onboarding) obState();
+  if (tts().id === 'elevenlabs' && VOICE_ON()) speakLine('This is how I sound.');
 }
 
 function setGeminiVoice(v) {
@@ -2552,8 +2587,10 @@ function panelState() {
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
-    voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
+    voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, voiceFx: voiceFxMode(), fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
     microsoftKey: hasVoiceKey('microsoft'), microsoftVoice: msVoice(), microsoftVoices: microsoftVoices([msVoice(), ...Object.values(MS_LOOK_VOICES)]),
+    elevenlabsKey: hasVoiceKey('elevenlabs'), elevenlabsVoice: elVoice(), elevenlabsVoices: elevenlabsVoices([elVoice()]),
+    elevenlabsModel: config.elevenlabsModel || EL_MODEL, elevenlabsModels: EL_CHOICES,
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
@@ -2576,6 +2613,8 @@ function panelState() {
 
 // The languages talking can be recognised in (macOS). 'auto' follows the Mac's own language list.
 const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-DE', 'it-IT', 'pt-BR', 'ja-JP', 'ko-KR', 'zh-CN', 'hi-IN'];
+const VOICE_FX_MODES = ['off', 'hud', 'helmet'];
+const voiceFxMode = () => (VOICE_FX_MODES.includes(config.voiceFx) ? config.voiceFx : 'hud');
 const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
 // Live mode on the Mac runs the helper even with Classic talking off: a call needs its chord and its mic, not the
@@ -2756,6 +2795,7 @@ async function onMenu(id, via) {
     config.speechLang = lang; langInfo = null; saveConfig(); voiceConfig(); menu();
   }
   else if (/^studiospeak_(short|medium|full)$/.test(id)) { config.studioSpeak = id.slice(12); speech.setStudioSpeak?.(config.studioSpeak); saveConfig(); menu(); }
+  else if (/^voicefx_(off|hud|helmet)$/.test(id)) { config.voiceFx = id.slice(8); saveConfig(); ui({ kind: 'voice_fx', fx: voiceFxMode() }); menu(); }
   // The two master switches.
   else if (id === 'hybrid') { config.hybrid = !config.hybrid; routeBack(); saveConfig(); menu(); }
   else if (/^delegate_(ask|auto)$/.test(id)) { config.delegate = id.slice(9); saveConfig(); menu(); }
@@ -2827,6 +2867,11 @@ async function onMenu(id, via) {
   else if (id.startsWith('geminivoice:')) setGeminiVoice(id.slice(12));
   else if (id.startsWith('microsoftvoice:')) setMicrosoftVoice(id.slice(15));
   else if (id === 'microsoftkey_remove') removeVoiceKey('microsoft');
+  else if (id.startsWith('elevenlabsvoice:')) setElevenLabsVoice(id.slice(16));
+  else if (id === 'elevenlabskey_remove') removeVoiceKey('elevenlabs');
+  else if (id.startsWith('elevenlabsmodel:') && EL_CHOICES.some((c) => c.id === id.slice(16))) {
+    config.elevenlabsModel = id.slice(16); saveConfig(); if (tts().id === 'elevenlabs') speech.setModel(config.elevenlabsModel); menu();
+  }
   else if (id.startsWith('studiovoice:')) setStudioVoice(id.slice(12));
   else if (id === 'voicestudio_check') { await speech.checkLocal(); menu(); if (onboarding) obState(); }
   else if (id.startsWith('geminimodel:') && GEMINI_CHOICES.some((c) => c.id === id.slice(12))) {
@@ -3221,11 +3266,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const cred = makeCred(m.key.slice(0, 200), String(m.region ?? '').slice(0, 60));
     if (!cred) panelNote('That key or region doesn\'t look right. Both are on your Speech resource in portal.azure.com, under Keys and Endpoint (the region is like westeurope).', true);
     else voiceKeyLogin({ provider: 'microsoft', given: cred, note: panelNote }).catch((e) => console.error('voice key', e));
-  } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey') && typeof m.key === 'string') voiceKeyLogin({ provider: m.type === 'panel_geminikey' ? 'gemini' : 'fish', given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
+  } else if ((m.type === 'panel_fishkey' || m.type === 'panel_geminikey' || m.type === 'panel_elevenlabskey') && typeof m.key === 'string') {
+    const prov = m.type === 'panel_geminikey' ? 'gemini' : m.type === 'panel_elevenlabskey' ? 'elevenlabs' : 'fish';
+    voiceKeyLogin({ provider: prov, given: m.key.slice(0, 1000), note: panelNote }).catch((e) => console.error('voice key', e));
+  }
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
+    ui({ kind: 'voice_fx', fx: voiceFxMode() });
     notchUi();
     ui({ kind: 'size', size: sizeNow() });
     ui({ kind: 'look', look: config.look ?? DEFAULT_LOOK });
@@ -3278,6 +3327,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'list_card') onListCard(String(m.part), m);
   else if (m.type === 'quiz_done') onQuizDone(String(m.part), Array.isArray(m.picks) ? m.picks.slice(0, 12).map((v) => (Number.isInteger(v) ? v : -1)) : []);
   else if (m.type === 'ink_cleared') { ink.cleared(); endShowcase('gone'); }
+  else if (typeof m.type === 'string' && m.type.startsWith('holo_')) holo.onMessage(m);
   else if (m.type === 'user_click' && Number.isFinite(m.x) && Number.isFinite(m.y)) ink.userClick({ x: m.x, y: m.y, role: String(m.role ?? ''), app: String(m.app ?? ''), acts: m.acts === true });
   else if (m.type === 'update_status') onUpdateStatus(m);
   // Wayland: the guide or panel copies one of the commands to bind (only those, never other text).

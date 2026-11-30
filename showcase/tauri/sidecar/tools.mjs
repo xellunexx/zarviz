@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
+import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, addFact, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
@@ -20,7 +21,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'run_command', 'search_files', 'list_windows']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'run_command', 'search_files', 'list_windows', 'holo_spawn', 'holo_inspect']);
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -260,7 +261,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -433,6 +434,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onF
   // drew nothing.
   // Parts (p1 …) stay editable meanwhile.
   const parts = createParts();
+  // Holographic 3D Stage (WebGL2 + Three.js + GLSL shaders + 3D Neuromap + Physics + 2.5D/GLB synthesis).
+  const holo = createHolo({ ui, getKeys: holoKeys });
   // Pictures looked at with see_photo: a photo's labels are only drawn on one of these.
   const photos = createPhotos();
   const buttons = new Map(); // part id → the button's action, for when it's clicked
@@ -970,6 +973,42 @@ A drawing stays until the user clears it or the window changes; your next drawin
       execute: draw,
     },
     {
+      name: 'holo_spawn',
+      description: `Project an interactive, full-color 3D holographic visualization floating directly over the user's desktop (WebGL2 + Three.js + custom GLSL shaders + alpha-preserving HDR bloom + physics + 3D depth parallax + explode + cross-section slicing). Use this for rich 3D visual creations, cinematic phenomena, pop-culture/character projections, fluid 3D neuromaps, and complex moving mechanical or anatomical models (use draw instead for simple screen annotations, walkthroughs, tables, bars, maps, math, quizzes).
+Choose the best engine for the request:
+1. Instant cinema presets (preset): "gargantua" (Interstellar relativistic raymarched black hole with gravitational lensing, photon ring, Doppler beaming, turbulent accretion disk), "neuromap" (fluid 3D force-directed neural graph with pulsing curved axons; pass custom nodes & links), "turbofan" (working articulated jet engine with spinning blades, compressor, combustor & airflow), "heart" (beating anatomical 4-chamber human heart with animated valves & dual oxygenated/deoxygenated blood circulation).
+2. Full creative custom 3D / GLSL / Physics (mode: "custom", code): write arbitrary JavaScript running inside a strictly sandboxed offline WebGL2 runtime with full Three.js (THREE) and Holo API:
+   - Holo.root (THREE.Group), Holo.scene, Holo.camera, Holo.controls, Holo.bloom
+   - Holo.materials.holo(hex, {opacity, fresnel}), Holo.materials.xray(hex), Holo.materials.wire(hex)
+   - Holo.geometries.gear(teeth, radius, thickness, holeRadius), Holo.makeHoloGrid(size, hex, opacity)
+   - Holo.physics.createWorld({gravity, floorY}) -> .addBody({mesh, pos, vel, mass, radius, fixed}), .addSpring(a, b, {k, damping}), .addAttractor({pos, strength}), .step(dt)
+   - Holo.addFlow(curve, {count, color, size, speed}) for blood/air/plasma/data streamlines
+   - Holo.addLabel(text, [x,y,z], {tone, trackObject}), Holo.addParam(name, {label, min, max, step, value, type, onChange})
+   - Holo.registerExplodable(group), Holo.setCamera(pos, target, {autoRotate}), Holo.onUpdate((dt, t) => {}), Holo.onStyle((style) => {})
+   Go all out on shaders, volumetric plasma, articulated anatomy, mechanical linkages, N-body gravity, fluid particles, and architectural depth!
+3. Fluid 3D Neuromap (mode: "neuromap", nodes: [{id, label, detail, tone, size, hub}], links: [{from, to, label, tone, strength, bidirectional}]): living 3D synaptic network the user can orbit, click to focus, and expand live.
+4. Structured Hierarchical Mechanics / Anatomy (mode: "mechanics", parts: [{name, shape: group|box|sphere|cylinder|cone|torus|capsule|ring|icosahedron|gear|tube|lathe, at, size, rot, tone, color, label, layer, glass, holo, teeth, points, profile, motion, children}], flows): nested parent-child moving assemblies with automatic exploded view, slice plane, and toggleable anatomical/casing layers.
+5. Characters, Pop Culture & Photorealistic Subjects (mode: "media", prompt or url; or mode: "glb", glb_url or prompt with generate_3d: true): synthesizes a high-res image (local GPU / Gemini / OpenAI / reference fallback) and projects it as a floating 2.5D depth-parallax holographic relief mesh with automatic backdrop cutout and rim glow (or loads a true rotatable PBR/hologram .glb mesh).
+Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wireframe"|"pbr"), size ("floating"|"normal"|"large"|"full"), backdrop ("transparent"|"void"), pin (default true), verify (true returns a live PNG snapshot of your render so you can inspect and refine it).`,
+      parameters: HoloSpawnArgs,
+      executionMode: 'sequential',
+      timeoutMs: 120_000,
+      execute: (args, ctx) => holo.spawn(args, ctx),
+    },
+    {
+      name: 'holo_update',
+      description: `Mutate the active 3D hologram live in under 50ms without regenerating it: change shader style (cinematic/hologram/xray/wireframe/pbr), explode parts (0 to 1), slice cross-section ({axis: x|y|z, level: -1 to 1}), tweak scene parameters (params: [{name, number|bool}] like spin, lensing, bpm, throttle, depth, layer_*), move camera ({yaw, pitch, distance, pos, target, autoRotate}), pause/resume, add_nodes/add_links/focus_node on a 3D neuromap, add 3D callouts, or close: true to dismiss.`,
+      parameters: HoloUpdateArgs,
+      executionMode: 'sequential',
+      execute: (args) => holo.update(args),
+    },
+    {
+      name: 'holo_inspect',
+      description: 'Capture a live PNG snapshot and state telemetry (params, style, explode, slice) from the active 3D holographic stage so you can visually verify what is currently rendered on screen and refine it.',
+      parameters: HoloInspectArgs,
+      execute: (args, ctx) => holo.inspect(args, ctx),
+    },
+    {
       name: 'see_photo',
       description: "Look at a picture before naming its parts. Give the same query (a thing with a Wikipedia page) or url you will give draw's photo mark: you get that picture back, so you can see where each part is. Needed once before a photo with labels; a photo without labels doesn't need it.",
       parameters: z.object({ query: z.string().max(100).optional(), url: z.string().max(2000).optional() }),
@@ -1281,5 +1320,5 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn };
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => ++turn };
 }

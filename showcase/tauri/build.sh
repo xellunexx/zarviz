@@ -4,9 +4,11 @@
 # ./build.sh dev    debug binary only, faster
 set -euo pipefail
 cd "$(dirname "$0")"
+node ../holo/build-kit.mjs
 rm -rf dist && mkdir -p dist
 cp ../desktop.html dist/
-cp -R ../jarvis ../onboarding ../panel dist/
+cp -R ../jarvis ../holo ../onboarding ../panel dist/
+rm -f dist/holo/build-kit.mjs dist/holo/three-entry.mjs
 ../tauri/sidecar/bundle.sh
 # Ship a Node.js runtime with the app, for the target being built (--target <triple>, else this machine).
 TARGET=""; prev=""; for a in "$@"; do [ "$prev" = "--target" ] && TARGET="$a"; prev="$a"; done

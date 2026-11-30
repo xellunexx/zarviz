@@ -11,6 +11,8 @@
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
   if (Jarvis.agentHome) Jarvis.agentHome.send = send;
+  // The holographic 3D stage (holo-stage.js): lifecycle, snapshots, node clicks and render errors go to the sidecar.
+  if (Jarvis.holoStage) Jarvis.holoStage.onEvent = (ev) => send(ev);
   window.__jarvisClick = (x, y) => Jarvis.ink?.click(x, y);
 
   window.__jarvisSafe = (s) => Jarvis.setSafe?.(s);
@@ -35,6 +37,7 @@
     cursor = [x, y];
     Jarvis.ink?.ptr(x, y);
     Jarvis.askBar?.ptr(x, y);
+    Jarvis.holoStage?.ptr(x, y);
     const h = Jarvis.ptr(x, y, t);
     setHot(h && !handsBusy && !Jarvis.game);
   };
@@ -61,6 +64,7 @@
       const bar = Jarvis.askBarRect?.();
       if (bar) grown(bar);
       for (const r of Jarvis.homeRects?.() ?? []) grown(r);
+      for (const r of Jarvis.holoRects?.() ?? []) grown(r);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
@@ -531,6 +535,7 @@
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
+    if (m.kind === 'voice_fx') { Jarvis.voiceOut?.setFx?.(m.fx); return; }
     if (m.kind === 'size') { for (const t of Jarvis.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
       for (const t of Jarvis.tiles ?? []) t.creature.setLook?.(m.look);
@@ -579,6 +584,12 @@
     else if (m.kind === 'live') onLive(m);
     else if (m.kind === 'list') Jarvis.ink?.reminders(m);
     else if (m.kind === 'front_window') Jarvis.sidebar?.front(m);
+    else if (m.kind === 'holo') {
+      if (m.op === 'spawn') Jarvis.holoStage?.spawn(m);
+      else if (m.op === 'update') Jarvis.holoStage?.update(m);
+      else if (m.op === 'close') Jarvis.holoStage?.close('sidecar');
+      else if (m.op === 'snapshot') Jarvis.holoStage?.snapshot(m.reqId);
+    }
   };
 
   // ---------- Esc ----------
@@ -589,7 +600,7 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
@@ -598,6 +609,8 @@
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
     if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
+    // A holographic stage on screen: Esc closes it cleanly.
+    if (Jarvis.holoStage?.busy) { Jarvis.holoStage.close('esc'); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Jarvis.ink?.busy) { Jarvis.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
     if (Jarvis.panel?.isOpen) Jarvis.panel.close();

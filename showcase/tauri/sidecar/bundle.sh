@@ -48,4 +48,5 @@ for (const name of process.argv.slice(2)) copy(name, process.cwd());
 EOF
 # The recorded beats (beats/make.mjs): the audio and its index, not the script.
 mkdir -p dist/beats && cp beats/index.json beats/*.pcm dist/beats/
+node ../../holo/build-kit.mjs
 echo '{"type":"module"}' > dist/package.json

@@ -36,10 +36,52 @@ fn sidecar_script(app: &AppHandle) -> Option<PathBuf> {
 pub(crate) static QUITTING: AtomicBool = AtomicBool::new(false);
 // Bumped per spawn, so a process replaced by a manual restart doesn't trigger an automatic one.
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
+static SIDECAR_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static CRASHES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 const BACKOFF_SECS: [u64; 3] = [1, 3, 10];
 
+fn kill_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        hide_console(&mut cmd);
+        let _ = cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Closes sidecar stdin so it flushes state, then terminates any lingering sidecar/MCP child tree.
+pub(crate) fn stop_sidecar(app: &AppHandle) {
+    *app.state::<Sidecar>().0.lock().unwrap() = None;
+    let pid = SIDECAR_PID.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        thread::sleep(Duration::from_millis(250));
+        kill_tree(pid);
+    }
+}
+
 pub(crate) fn spawn_sidecar(app: &AppHandle) {
+    let prev = SIDECAR_PID.swap(0, Ordering::SeqCst);
+    *app.state::<Sidecar>().0.lock().unwrap() = None;
+    if prev != 0 {
+        kill_tree(prev);
+    }
     let Some(node) = find_node() else {
         fallback_menu(app, "Jarvis is missing a part; reinstall it");
         return;
@@ -78,6 +120,7 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
     *app.state::<Sidecar>().0.lock().unwrap() = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let pid = child.id();
+    SIDECAR_PID.store(pid, Ordering::SeqCst);
     let app = app.clone();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -86,6 +129,7 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
             let _ = app.run_on_main_thread(move || handle_sidecar(&app2, msg));
         }
         end_orphans(pid, child.wait().ok());
+        let _ = SIDECAR_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
         *app.state::<Sidecar>().0.lock().unwrap() = None;
         if QUITTING.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != generation {
             return;

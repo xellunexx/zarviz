@@ -803,7 +803,7 @@
       ) : null,
     ];
   }
-  const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', microsoft: 'Microsoft', voicestudio: 'VoiceStudio' };
+  const TTS_NAMES = { fish: 'Fish Audio', gemini: 'Gemini', microsoft: 'Microsoft', elevenlabs: 'ElevenLabs', voicestudio: 'VoiceStudio' };
   function speakingPage() {
     // The service that speaks, each with its own key: Fish Audio's voice is the look's and it has models to pick
     // from; Gemini has a list of voices and two models; VoiceStudio runs on this computer and needs no key.
@@ -823,12 +823,15 @@
         picks('Voice provider', Object.entries(TTS_NAMES), tts, (x) => {
           if (x !== 'voicestudio' && !state[`${x}Key`]) { ui.key = x; note(`Add a ${TTS_NAMES[x]} key to hear me talk.`); } // its key field opens with it
           act(`tts:${x}`);
-        }, 'tts', { fish: 'A voice for each look, acted out with feeling. Billed to your Fish Audio account.', gemini: "Google's voices: pick one of 30. Billed to your Google AI Studio account.", microsoft: "Microsoft's neural voices (Azure AI Speech): free up to 0.5 million characters a month on the F0 tier. Needs your Speech resource's key and region.", voicestudio: 'The free VoiceStudio app on this computer, in the engine and voices you set up there. Nothing leaves your computer.' }),
+        }, 'tts', { fish: 'A voice for each look, acted out with feeling. Billed to your Fish Audio account.', gemini: "Google's voices: pick one of 30. Billed to your Google AI Studio account.", microsoft: "Microsoft's neural voices (Azure AI Speech): free up to 0.5 million characters a month on the F0 tier. Needs your Speech resource's key and region.", elevenlabs: 'ElevenLabs streaming voices (including your cloned voices and Voice Library) in Bulgarian, English, and 70+ languages. 0 GB VRAM.', voicestudio: 'The free VoiceStudio app on this computer, in the engine and voices you set up there. Nothing leaves your computer.' }),
         local ? el('div', { className: 'reveal', 'data-anim': 'studio' }, studioRows()) : null,
         local ? el('div', { className: 'reveal', 'data-anim': 'studio-speak' },
           el('p', { className: 'sub', textContent: 'How much it speaks' }),
           picks('How much it speaks', [['short', 'Short'], ['medium', 'Medium'], ['full', 'Everything']], state.voice?.studioSpeak ?? 'short', (x) => act(`studiospeak_${x}`), 'studiospeak'),
           el('p', { className: 'why wrap', textContent: 'VoiceStudio is slow. The full answer always shows as text.' })) : null,
+        el('p', { className: 'sub', textContent: 'Voice acoustic sheen' }),
+        picks('Voice acoustic sheen', [['off', 'Clean'], ['hud', 'Workshop HUD'], ['helmet', 'Mk VII Helmet']], state.voiceFx ?? 'hud', (x) => act(`voicefx_${x}`), 'voicefx',
+          { off: 'Raw voice output with no acoustic filter.', hud: 'Crisp studio presence with a subtle glass-lab holographic sheen.', helmet: 'Tighter intercom presence with a subtle Mk VII helmet HUD resonance.' }),
         tts === 'gemini' && hasKey && state.geminiVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'gemini-voice' },
           el('p', { className: 'sub', textContent: `Voice for ${state.name}` }),
           el('span', { className: 'px field select' },
@@ -841,6 +844,19 @@
             el('select', { 'aria-label': 'Microsoft voice', 'data-k': 'microsoftvoice', on: { change: (e) => act(`microsoftvoice:${e.target.value}`) } },
               state.microsoftVoices.map((v) => el('option', { value: v.id, textContent: v.name, selected: v.id === state.microsoftVoice })))),
           el('p', { className: 'why wrap', textContent: 'Multilingual voices read Bulgarian and English. Voices with styles act out how a line feels.' }),
+        ) : null,
+        tts === 'elevenlabs' && hasKey && state.elevenlabsVoices?.length ? el('div', { className: 'reveal', 'data-anim': 'elevenlabs-voice' },
+          el('p', { className: 'sub', textContent: `Voice for ${state.name}` }),
+          el('span', { className: 'px field select' },
+            el('select', { 'aria-label': 'ElevenLabs voice', 'data-k': 'elevenlabsvoice', on: { change: (e) => act(`elevenlabsvoice:${e.target.value}`) } },
+              state.elevenlabsVoices.map((v) => el('option', { value: v.id, textContent: v.name, selected: v.id === state.elevenlabsVoice })))),
+          el('p', { className: 'why wrap', textContent: 'Your cloned and saved ElevenLabs voices appear at the top. Works in Bulgarian and English at 0 GB VRAM.' }),
+        ) : null,
+        tts === 'elevenlabs' && hasKey && state.elevenlabsModels?.length ? el('div', { className: 'reveal', 'data-anim': 'elevenlabs-model' },
+          el('p', { className: 'sub', textContent: 'Voice model' }),
+          picks('Voice model', state.elevenlabsModels.map((c) => [c.id, c.name]), state.elevenlabsModel, (x) => act(`elevenlabsmodel:${x}`), 'elevenlabsmodel',
+            Object.fromEntries(state.elevenlabsModels.map((c) => [c.id, c.why ?? '']))),
+          el('p', { className: 'why', textContent: state.elevenlabsModels.find((c) => c.id === state.elevenlabsModel)?.why ?? '' }),
         ) : null,
         tts === 'gemini' && hasKey && state.geminiModels?.length ? el('div', { className: 'reveal', 'data-anim': 'gemini-model' },
           el('p', { className: 'sub', textContent: 'Voice model' }),
