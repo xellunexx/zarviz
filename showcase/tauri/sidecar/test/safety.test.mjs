@@ -707,6 +707,80 @@ console.log('safety loophole tests: passed');
   console.log('safety (project folders) tests: passed');
 }
 
+// The project ledger only looks (gitprobe.mjs): the folders it may look at, and the git commands it looks with.
+// The folders are the coding tools' own (the same rule, the same locked folders) with one exception: Jarvis's own
+// program checkout and what is inside it, since looking is not changing. Nothing else that is locked is opened by it.
+// Regression (1 Dec): written first as the coding tools' rule with no locked folders at all, it also let through the
+// second brain's raw evidence, the folder holding it, the folder holding Jarvis's checkout and the folder holding
+// Jarvis's settings (measured: all four), and its refusals spoke of "no coding tool" to someone asking to track a
+// project. Each command it runs is one this file's own rules class as only looking, so a command that changes a
+// repository can never be added to the probe unnoticed.
+{
+  const { checkLedgerRoot } = await import('../safety.mjs');
+  const { PROBE_COMMANDS } = await import('../gitprobe.mjs');
+  const T = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-ledger-root-')));
+  try {
+    const H = nodePath.join(T, 'home'), LAB = nodePath.join(T, 'lab'), APP = nodePath.join(LAB, 'app'), OWN = nodePath.join(LAB, 'jarvis');
+    const DATA = nodePath.join(H, 'Jarvis', 'Data'), RAW = nodePath.join(H, 'Brain', 'raw'), BUILT = nodePath.join(OWN, 'target', 'release'), INSIDE = nodePath.join(OWN, '.claude', 'worktrees', 'x');
+    for (const d of [APP, BUILT, INSIDE, RAW, DATA, nodePath.join(H, 'proj'), nodePath.join(H, '.ssh')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(nodePath.join(LAB, 'notes.txt'), 'x');
+    // As the sidecar passes them: the folders the coding tools are kept out of, and which of those are Jarvis's own
+    // program (its checkout, and the folder its built program runs from inside that).
+    const locked = [RAW, { path: OWN, why: 'OWN PROGRAM' }, { path: BUILT, why: 'OWN PROGRAM' }, { path: DATA, why: 'OWN DATA' }];
+    const rule = { readOnly: locked, lookable: [OWN, BUILT] };
+    const failures = [];
+    const want = (what, d, level, reason, opts = rule) => {
+      const v = checkLedgerRoot(d, H, opts);
+      if (v.level !== level || (reason && !reason.test(v.reason ?? ''))) failures.push(`${what}: ${d} -> ${v.level} (${v.reason})`);
+      if (/coding tool/i.test(v.reason ?? '')) failures.push(`${what}: the refusal speaks of a coding tool, which nobody asked for: ${v.reason}`);
+      return v;
+    };
+    const ok = want('a project outside the home folder', APP, SAFE);
+    if (ok.path.toLowerCase() !== APP.split(nodePath.sep).join('/').toLowerCase()) failures.push(`real path: ${ok.path}`);
+    want('a project in the home folder', '~/proj', SAFE);
+    want("Jarvis's own checkout: looking is allowed", OWN, SAFE);
+    want('a worktree inside that checkout', INSIDE, SAFE);
+    if (checkProjectFolder(OWN, H, { readOnly: locked }).level !== BLOCK) failures.push('a coding tool is still kept out of the same folder');
+    // Nothing else the coding tools are kept out of is opened by it.
+    for (const [what, d] of [["the second brain's raw evidence", RAW], ['the folder that holds that evidence', nodePath.join(H, 'Brain')], ["the folder that holds Jarvis's checkout", LAB],
+      ["Jarvis's settings and memory", DATA], ["the folder that holds Jarvis's settings", nodePath.join(H, 'Jarvis')]]) {
+      if (checkProjectFolder(d, H, { readOnly: locked }).level !== BLOCK) failures.push(`${what}: the coding tools' rule lets it through, so this case proves nothing`);
+      want(what, d, BLOCK, /the project ledger does not look there/i);
+    }
+    want("the second brain's raw evidence says why", RAW, BLOCK, /raw evidence/);
+    want("Jarvis's settings say why", DATA, BLOCK, /OWN DATA/);
+    want("the folder that holds Jarvis's checkout says why", LAB, BLOCK, /holds a locked folder.*OWN PROGRAM/);
+    // Being Jarvis's own program opens that lock only: a checkout that also holds something else that is locked stays shut.
+    want('a checkout that holds another locked folder', OWN, BLOCK, /holds a locked folder/, { readOnly: [...locked, nodePath.join(OWN, 'evidence')], lookable: [OWN, BUILT] });
+    want('a drive root', 'C:/', BLOCK, /whole drive/);
+    want('the root', '/', BLOCK, /whole drive/);
+    want('the home folder itself', H, BLOCK, /whole home folder/);
+    want('the folder that holds the home folder', T, BLOCK, /holds your home folder/);
+    want('secrets', '~/.ssh', BLOCK, /passwords or keys, so the project ledger does not look there/);
+    want('Windows', String.raw`C:\Windows\System32`, BLOCK);
+    want('missing', nodePath.join(LAB, 'nope'), BLOCK, /doesn't exist/);
+    want('a file', nodePath.join(LAB, 'notes.txt'), BLOCK, /isn't a folder/);
+    // The coding tools' own refusals keep their words.
+    const said = checkProjectFolder('~/.ssh', H, { readOnly: locked }).reason;
+    if (said !== '~/.ssh holds passwords or keys, so no coding tool works there.') failures.push(`a coding tool's refusal changed: ${said}`);
+    const held = checkProjectFolder(LAB, H, { readOnly: locked }).reason;
+    if (held !== `${LAB} holds a folder no coding tool may change. OWN PROGRAM`) failures.push(`a coding tool's refusal changed: ${held}`);
+    // What the probe runs, word for word.
+    const c = (s) => classifyCommand(s, H, { cwd: APP });
+    for (const [what, args] of Object.entries(PROBE_COMMANDS)) {
+      const v = c(`git ${args.join(' ')}`);
+      if (v.level !== SAFE) failures.push(`the probe's "${what}" command is not classed as only looking: git ${args.join(' ')} -> ${v.level} (${v.reason})`);
+      if (args.some((a) => /^(-c|-C|--git-dir|--work-tree|fetch|pull|push|gc|prune)$/.test(a))) failures.push(`the probe's "${what}" command carries ${args.join(' ')}`);
+    }
+    for (const [s, level] of [['git worktree list', SAFE], ['git worktree list --porcelain', SAFE], ['git worktree add ../x', ASK], ['git worktree remove x', ASK], ['git worktree prune', ASK], ['git worktree move a b', ASK], ['git worktree list --porcelain; git worktree prune', ASK]]) {
+      const v = c(s);
+      if (v.level !== level) failures.push(`${s} -> ${v.level} (${v.reason}), wanted ${level}`);
+    }
+    if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  console.log('safety (ledger roots and probe commands) tests: passed');
+}
+
 // Coding tools' commands that sign in or out, delete data, start a billed review or open this computer to remote
 // access: never run, from Jarvis or inside a Claude Code run. Their other commands are ordinary commands.
 {
