@@ -109,8 +109,10 @@ shell); none is in the ledger path. The Windows release build completed after th
 `5415C2B46D02D1CFDA144C46D295BAD7C594384B5177FB9169AB53E4B7C75304`) and
 `showcase/tauri/src-tauri/target/release/bundle/nsis/Jarvis_0.2.12_x64-setup.exe` (50,187,438 bytes, SHA-256
 `B0904361C335AA7AC80E8B2F3C8D14BD87D20EE63E6A12BB8B9AD2DA582F1A24`). The bundled sidecar passed
-`node --check` and contains the approval-order and git-version gate. Not yet installed or runtime-verified in the
-running desktop app.
+`node --check` and contains the approval-order and git-version gate. The packaged `jarvis-node.exe` ran the bundled
+sidecar against a scratch home: first launch measured a declared repository, a hard kill followed, and the restarted
+sidecar measured the newer commit from the same ledger. Not yet installed or runtime-verified as the interactive
+desktop app.
 
 #### Known, left as it is
 - No lanes (who is working where), work items, decisions or notifications yet: those are the later slices of the
