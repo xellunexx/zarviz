@@ -33,7 +33,7 @@
     },
     "claude": {
       "displayName": "Claude Code",
-      "versionMeasured": "2.1.329",
+      "versionMeasured": "2.1.333",
       "executable": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
       "promptTransport": "single-argument",
       "provider": "anthropic",

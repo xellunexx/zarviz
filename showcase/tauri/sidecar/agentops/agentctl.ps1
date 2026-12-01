@@ -73,6 +73,9 @@ function Load-RunMeta([string]$Id) {
   if ($Id -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "RunId is malformed: $Id" }
   $path = Join-Path $RunsRoot "$Id\run.json"
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "No run metadata at $path" }
+  # A record that something else wrote with a byte-order mark is first put into the form every reader takes. When
+  # that is not possible the read below says what is wrong with it.
+  try { [void](Repair-AgentOpsRunRecordEncoding (Split-Path -Parent $path)) } catch { }
   return @{ meta = (Read-AgentOpsJson $path); path = $path; dir = (Split-Path -Parent $path) }
 }
 
@@ -135,15 +138,26 @@ function Update-RunIfLost([string]$RunDir, [string]$By) {
 }
 
 function Invoke-RunSweep([string]$By) {
-  # The same decision for every run of this state root, whoever asks: no run stays "running" with nothing behind it
-  # only because nobody asked for its status. Returns the ids this call recorded as lost.
-  # (Callers wrap the call in @( ): the ids are written to the pipeline one by one, none when nothing was lost.)
-  if (-not (Test-Path -LiteralPath $RunsRoot -PathType Container)) { return }
-  foreach ($dir in @(Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue)) {
-    if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'run.json') -PathType Leaf)) { continue }
-    # A run that cannot be read or locked at this moment is looked at again by the next sweep.
-    try { if ((Update-RunIfLost $dir.FullName $By).recorded) { $dir.Name } } catch { }
+  # The same care for every run of this state root, whoever asks. No run stays "running" with nothing behind it only
+  # because nobody asked for its status, and no run stays out of sight because of how its record was written.
+  # Returns what this call did:
+  #   lost        ids it recorded as runner-lost or launch-error
+  #   repaired    ids whose record it rewrote as UTF-8 without a byte-order mark
+  #   unreadable  runs whose record it could not read or lock, each with the reason: named, never passed over in
+  #               silence (the next sweep looks at them again)
+  $lost = [System.Collections.Generic.List[string]]::new()
+  $repaired = [System.Collections.Generic.List[string]]::new()
+  $unreadable = [System.Collections.Generic.List[object]]::new()
+  if (Test-Path -LiteralPath $RunsRoot -PathType Container) {
+    foreach ($dir in @(Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue)) {
+      if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'run.json') -PathType Leaf)) { continue }
+      try {
+        if (Repair-AgentOpsRunRecordEncoding $dir.FullName) { $repaired.Add($dir.Name) }
+        if ((Update-RunIfLost $dir.FullName $By).recorded) { $lost.Add($dir.Name) }
+      } catch { $unreadable.Add([ordered]@{ runId = $dir.Name; error = [string]$_.Exception.GetBaseException().Message }) }
+    }
   }
+  return [ordered]@{ lost = $lost.ToArray(); repaired = $repaired.ToArray(); unreadable = $unreadable.ToArray() }
 }
 
 function Show-Help {
@@ -163,7 +177,10 @@ Commands:
   launch  <agent> <projectDir> <promptFile>    start the agent hidden; logs and metadata go to runs\<runId>\
   status  -RunId <runId>                       state of a run; records a run whose processes are gone as runner-lost
   reconcile                                    the same for every run: each one that says it is in progress while none
-                                               of its processes exists is recorded as runner-lost (launch does this too)
+                                               of its processes exists is recorded as runner-lost, and a record that
+                                               starts with a byte-order mark is rewritten as plain UTF-8, which is
+                                               what Jarvis reads (launch does both too); a record that cannot be read
+                                               is listed under "unreadable" and the exit code is 1
   tail    -RunId <runId> [-Tail 40]
   stop    -RunId <runId>                       end a running agent with all its descendant processes;
                                                does nothing to a run that has already finished
@@ -365,8 +382,11 @@ try {
     }
     'reconcile' {
       Assert-SupportedHost
-      $lost = @(Invoke-RunSweep 'reconcile')
-      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = $true; reconciled = @($lost); runsRoot = $RunsRoot; checkedAt = (Get-Date).ToString('o') })
+      $sweep = Invoke-RunSweep 'reconcile'
+      # ok says that every run record of this state root can be read; a record that cannot is a run nobody sees.
+      $allReadable = (@($sweep.unreadable).Count -eq 0)
+      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = $allReadable; reconciled = @($sweep.lost); repaired = @($sweep.repaired); unreadable = @($sweep.unreadable); runsRoot = $RunsRoot; checkedAt = (Get-Date).ToString('o') })
+      if (-not $allReadable) { exit 1 }
       break
     }
     { $_ -in @('dry-run', 'launch') } {
@@ -424,8 +444,9 @@ try {
 
       # Before a new run is born, runs of this state root that died without a record are put on record. A sweep that
       # fails never stands in the way of the launch.
-      $reconciled = @()
-      try { $reconciled = @(Invoke-RunSweep 'launch') } catch { }
+      $sweep = [ordered]@{ lost = @(); repaired = @(); unreadable = @() }
+      try { $sweep = Invoke-RunSweep 'launch' } catch { }
+      foreach ($bad in @($sweep.unreadable)) { $warnings += "the record of run $($bad.runId) cannot be read, so nothing shows that run: $($bad.error)" }
 
       New-Item -ItemType Directory -Force -Path $runDir | Out-Null
       [System.IO.File]::WriteAllBytes($promptCopy, $script:AgentOpsUtf8.GetBytes($prompt.text))
@@ -455,6 +476,7 @@ try {
         route = $routing.route
         model = $spec['model']
         effort = $spec['effort']
+        launchForm = 'policies.json'
         promptTransport = $plan.promptTransport
         stdin = $plan.stdin
         wrapper = $plan.wrapper
@@ -494,7 +516,7 @@ try {
       ConvertTo-AgentOpsOutputJson ([ordered]@{
         launched = $true; runId = $id; runDir = $runDir; runnerPid = $runner.Id; status = 'starting'
         promptTransport = $plan.promptTransport; stdin = $plan.stdin; promptSha256 = $prompt.sha256; warnings = $warnings
-        reconciled = @($reconciled)
+        reconciled = @($sweep.lost); repaired = @($sweep.repaired)
       })
       break
     }
@@ -514,6 +536,8 @@ try {
         childRunning = ($state.child -ceq 'match'); runnerRunning = ($state.runner -ceq 'match')
         processCheck = [ordered]@{ runner = $state.runner; agent = $state.child; identity = $state.identity }
         processId = $m['processId']; runnerPid = $m['runnerPid']; exitCode = $m['exitCode']; projectDir = $m['projectDir']
+        provider = $m['provider']; route = $m['route']; model = $m['model']; effort = $m['effort']
+        launchForm = $m['launchForm']; canonNote = $m['canonNote']
         promptTransport = $m['promptTransport']; failureKind = $m['failureKind']; error = $m['error']
         outputDrain = $m['outputDrain']; survivorsAlive = $survivorsAlive
         stdoutTail = $stdoutTail; stderrTail = $stderrTail; doneMarker = (Test-Path -LiteralPath (Join-Path $m['runDir'] 'DONE.txt'))

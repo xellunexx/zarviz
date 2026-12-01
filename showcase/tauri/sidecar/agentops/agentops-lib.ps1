@@ -270,6 +270,42 @@ function Update-AgentOpsRunMeta {
   }
 }
 
+function Get-AgentOpsByteOrderMark([byte[]]$Bytes) {
+  # The Unicode byte-order mark some bytes start with, with a strict decoder for what follows it; $null for none.
+  if ($null -eq $Bytes) { return $null }
+  if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { return [ordered]@{ name = 'UTF-8'; length = 3; decoder = [System.Text.UTF8Encoding]::new($false, $true) } }
+  if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { return [ordered]@{ name = 'UTF-16 LE'; length = 2; decoder = [System.Text.UnicodeEncoding]::new($false, $false, $true) } }
+  if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) { return [ordered]@{ name = 'UTF-16 BE'; length = 2; decoder = [System.Text.UnicodeEncoding]::new($true, $false, $true) } }
+  return $null
+}
+
+function Repair-AgentOpsRunRecordEncoding([string]$RunDir) {
+  # A run record is UTF-8 without a byte-order mark, because that is the only form all of its readers take: Jarvis
+  # reads it with a plain JSON parser, to which a record that starts with a mark does not exist. Read-AgentOpsJson
+  # tolerates a UTF-8 mark, so a record written by anything but this library (Windows PowerShell 5.1 writes a mark
+  # with Set-Content -Encoding UTF8 and UTF-16 with Out-File and ">") would be a run this toolkit sees and Jarvis
+  # does not. Such a record is rewritten under the run lock: the same text, as UTF-8 without a mark.
+  # Returns $true when it rewrote the record. Throws for a marked record whose text is not a JSON object.
+  $path = Join-Path $RunDir 'run.json'
+  if (-not (Get-AgentOpsByteOrderMark (Read-AgentOpsBytes $path))) { return $false }
+  $lock = Enter-AgentOpsRunLock $RunDir
+  try {
+    $bytes = Read-AgentOpsBytes $path
+    $mark = Get-AgentOpsByteOrderMark $bytes
+    if (-not $mark) { return $false }
+    $text = $null
+    try { $text = $mark.decoder.GetString($bytes, $mark.length, $bytes.Length - $mark.length) }
+    catch { throw "run.json in $RunDir starts with a $($mark.name) byte-order mark but is not valid $($mark.name) text" }
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($text) }
+    catch { throw "run.json in $RunDir starts with a $($mark.name) byte-order mark and is not JSON: $($_.Exception.GetBaseException().Message)" }
+    try { if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { throw "run.json in $RunDir is not a JSON object" } }
+    finally { $doc.Dispose() }
+    Write-AgentOpsFileAtomic $path ($script:AgentOpsUtf8.GetBytes($text))
+    return $true
+  } finally { Exit-AgentOpsRunLock $lock }
+}
+
 # ---------------------------------------------------------------------------------------------- process identity
 # A process id alone identifies nothing: Windows hands the same id to a new process after the old one is gone.
 # A process is "the one this run started" only when its id AND its creation time match what was recorded.

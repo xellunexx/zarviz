@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Embedded AgentOps: the runner hardening put under test, and run records no reader can miss
+Folder `showcase/tauri/sidecar/agentops/` only; no sidecar module, overlay file or safety rule changed. Detail,
+with every measurement, is in that folder's own `CHANGELOG.md` (new in this commit).
+- **Where the runner hardening is.** It is already in the folder as commit `c8fc98d` holds it: that commit took the
+  working-tree files, which the runner lane had hardened in place (truthful run endings, the routing canon as data
+  in `canon.json`, the launch-form self-test `agentctl forms`, `agentctl reconcile`, the API variables removed for
+  claude-family agents, canonical tool directories first on an agent's PATH). Its subject calls the folder a
+  "pre-hardening baseline"; the state before the hardening is commit `55bcfaa` on branch
+  `claude/agentops-runner-defects-67dfcb`. The legacy toolkit `~/agentops` was never hardened and still has the old
+  defects for any lane started through it.
+- **A run record written with a byte-order mark was a run the controller listed and no card showed.** The toolkit's
+  reader tolerates the mark; the monitor's `JSON.parse` does not. The controller now rewrites such a record (UTF-8
+  mark or UTF-16) as the same text in plain UTF-8, in `reconcile`, before every `launch`, and for the run that
+  `status`, `tail` or `stop` is asked about. A record that cannot be read at all is no longer skipped in silence:
+  `reconcile` names it under `unreadable` and exits 1, and a launch carries a warning.
+- **`agentctl status` reports the route.** `provider`, `route`, `model`, `effort`, `launchForm`, `canonNote` are in
+  its output, so the sidecar's status call sees whether a lane's model label was read from a launch form or is the
+  family default of a lane started with the caller's own arguments.
+- **The hardening has regression cases now.** 15 new cases in `tests/Test-AgentOps.ps1`; before, neither suite had
+  one for `forms`, `reconcile`, the failure reason, the API variables, or register-lane. The Node fixture is
+  `echo-agent.cjs`: as `.js` under the sidecar's `"type": "module"` it could not run in place, and two existing
+  cases failed there.
+- **Registry re-measured** for the Claude CLI, which updated itself from 2.1.329 to 2.1.333 during the day.
+- **Measured** on the files of this commit, before it was made: `Test-AgentOps.ps1 -RealLaunch` 81 pass, 0 fail,
+  0 skip (64 pass, 1 fail before, with 65 cases); `Test-AgentOps-Adoption.ps1 -JarvisImporter` 84 pass, 0 fail,
+  1 skip (83 pass, 1 fail, 1 skip before); `test/clilanes.test.mjs` 3 of 3 runs pass; `agentctl validate`, `probe`
+  and `forms` ok. The new cases against the folder as `c8fc98d` has it: 9 pass, 6 fail. No real agent CLI was
+  started and nothing was built. **Not measured:** the installed app, a lane card on screen.
+- **Still open, in files this change may not touch:** nothing calls `agentctl reconcile` on a schedule
+  (`sidekick.mjs`); the monitor does not show `canonNote` and still cannot read a marked record by itself
+  (`agentmonitor.mjs`); the importer accepts an `agy` or `devin` policy with a model the controller refuses
+  (`agentpolicy.mjs`).
+
 ### CLI agent lanes as first-class live cards, embedded AgentOps, and model-routing honesty
 Branch: `feat/cli-lanes-first-class` (from `ship/slice2-cards` at `a26bf63`). All three existing lane sources (`jarvis-agent`, `agentops`, `claude-code`) and ledger event semantics (`lane.registered`, `lane.adopted`, `lane.ended`) are preserved.
 - **Embedded hardened AgentOps inside Jarvis (`showcase/tauri/sidecar/agentops/`, `agentops.mjs`, `bundle.sh`).** Read-only controller/runner code ships beside the sidecar and bundles into `dist/agentops/` (excluding `policies.json` and `tests/`); writable state lives in `~/Jarvis/Data/agentops/`, while legacy `~/agentops/runs/` is dual-scanned read-only (deduped by `runId`) and left intact on disk. Replaces the old unquoted `pwsh -Command` / `Start-Process` launcher that died with PowerShell parser error `Missing type name after '['` on Markdown checklist briefs (`- [ ]`), using `ProcessStartInfo.ArgumentList`, `-Command` refusal, Windows Job Objects, atomic locked `run.json`, and `processStartTicks`. Refreshed `codex-help.txt`, `codex-exec-help.txt`, `tool-registry.json`, and `seed-policies.json` for installed `codex-cli 0.172.0`.

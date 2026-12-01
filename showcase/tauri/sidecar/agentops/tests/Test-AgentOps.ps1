@@ -6,6 +6,7 @@
 #     -ToolkitRoot <dir>  test another copy of the toolkit (default: the parent of this folder)
 #     -PlainSandboxPath   build the sandbox in a path without spaces (default: the path contains spaces on purpose)
 #     -KeepSandbox        leave tests\.tmp\<sandbox> in place for inspection
+#     -Only <regex>       run only the cases whose id matches (for work on one case; a full run takes no -Only)
 #
 # Outcomes: PASS / FAIL / SKIP, plus FACT lines (measurements that back statements in tool-registry.json).
 # Exit code 1 when any case FAILs.
@@ -13,7 +14,8 @@ param(
   [string]$ToolkitRoot,
   [switch]$RealLaunch,
   [switch]$PlainSandboxPath,
-  [switch]$KeepSandbox
+  [switch]$KeepSandbox,
+  [string]$Only
 )
 $ErrorActionPreference = 'Stop'
 $TestsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -37,6 +39,7 @@ function Add-Result([string]$Id, [string]$Outcome, [string]$Detail) {
   Write-Host ('{0,-4} {1} :: {2}' -f $Outcome, $Id, $Detail)
 }
 function Test-Case([string]$Id, [scriptblock]$Body) {
+  if ($Only -and $Id -notmatch $Only) { return }
   try {
     $detail = & $Body
     Add-Result $Id 'PASS' ([string](@($detail) | Select-Object -Last 1))
@@ -46,6 +49,7 @@ function Test-Case([string]$Id, [scriptblock]$Body) {
   }
 }
 function Fact-Case([string]$Id, [scriptblock]$Body) {
+  if ($Only -and $Id -notmatch $Only) { return }
   try { Add-Result $Id 'FACT' ([string](@(& $Body) | Select-Object -Last 1)) }
   catch {
     $msg = ($_.Exception.Message -replace '\s+', ' ')
@@ -113,16 +117,16 @@ $Sandbox = Join-Path $SandboxParent $(if ($PlainSandboxPath) { 'agentops' } else
 $ProjectDir = Join-Path $Sandbox 'project dir'
 $PromptDir = Join-Path $Sandbox 'prompts'
 foreach ($d in $Sandbox, (Join-Path $Sandbox 'briefs'), (Join-Path $Sandbox 'helpers'), $ProjectDir, $PromptDir) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
-foreach ($f in 'agentctl.ps1', 'agent-runner.ps1', 'agentops-lib.ps1', 'test-agent.ps1', 'tool-registry.json', 'canon.json', 'seed-policies.json') {
+foreach ($f in 'agentctl.ps1', 'agent-runner.ps1', 'agentops-lib.ps1', 'register-lane.ps1', 'test-agent.ps1', 'tool-registry.json', 'canon.json', 'seed-policies.json') {
   $src = Join-Path $ToolkitRoot $f
   if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination (Join-Path $Sandbox $f) -Force }
 }
 Get-ChildItem -LiteralPath $ToolkitRoot -Filter '*-help.txt' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Sandbox $_.Name) -Force }
 if (Test-Path -LiteralPath (Join-Path $ToolkitRoot 'captures') -PathType Container) { Copy-Item -LiteralPath (Join-Path $ToolkitRoot 'captures') -Destination (Join-Path $Sandbox 'captures') -Recurse -Force }
 Copy-Item -LiteralPath (Join-Path $ToolkitRoot 'briefs\TEMPLATE.md') -Destination (Join-Path $Sandbox 'briefs\TEMPLATE.md') -Force
-foreach ($f in 'fixture-agent.ps1', 'echo-agent.js', 'npm-shim-analog.ps1') { Copy-Item -LiteralPath (Join-Path $HelpersDir $f) -Destination (Join-Path $Sandbox "helpers\$f") -Force }
+foreach ($f in 'fixture-agent.ps1', 'echo-agent.cjs', 'npm-shim-analog.ps1') { Copy-Item -LiteralPath (Join-Path $HelpersDir $f) -Destination (Join-Path $Sandbox "helpers\$f") -Force }
 $FixtureScript = Join-Path $Sandbox 'helpers\fixture-agent.ps1'
-$EchoJs = Join-Path $Sandbox 'helpers\echo-agent.js'
+$EchoJs = Join-Path $Sandbox 'helpers\echo-agent.cjs'
 $ShimAnalog = Join-Path $Sandbox 'helpers\npm-shim-analog.ps1'
 $SandboxRuns = Join-Path $Sandbox 'runs'
 Write-Host "toolkit under test: $ToolkitRoot (shared lib present: $HasLib)"
@@ -480,6 +484,283 @@ Test-Case 'runner-records-a-start-failure' {
   Assert ($errLog.Contains('RUNNER ERROR')) "stderr.log has no RUNNER ERROR line: <$(Short $errLog)>"
   Assert ($r.exitCode -eq 2) "runner exit code $($r.exitCode), expected 2"
   "status=runner-error, error recorded (<$(Short $after.error 90)>), completedAt set, runner exit=2"
+}
+
+# ============================================================================================== canon, forms, records
+# The routing canon as data (canon.json), the launch-form self-test, the environment an agent is started with,
+# endings that say why, and run records that every reader can read. Sandbox only: no real agent CLI is ever started
+# here (a canon refusal is checked with validate and dry-run, which build a launch exactly as a launch does).
+Set-SandboxPolicy (New-StandardPolicy)
+$LanePath = Join-Path $Sandbox 'register-lane.ps1'
+function Test-NodeReads([string]$Path) {
+  # The way Jarvis reads a run record: the file as UTF-8 text, handed to JSON.parse as it is.
+  $r = Invoke-Capped $NodeExe @('-e', 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))', $Path) 20000
+  return ($r.started -and $r.exitCode -eq 0)
+}
+function Get-SeedPolicy {
+  # A fresh copy of the shipped launch forms (seed-policies.json), for a case to change.
+  if (-not $HasLib) { throw 'agentops-lib.ps1 is missing' }
+  return (Read-AgentOpsJson (Join-Path $Sandbox 'seed-policies.json') -Strict)
+}
+function Wait-RunState([string]$RunDir, [scriptblock]$Until, [int]$TimeoutSec = 10) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  $m = $null
+  do { Start-Sleep -Milliseconds 150; $m = Read-RunMeta $RunDir } while ((-not $m -or -not (& $Until $m)) -and (Get-Date) -lt $deadline)
+  return $m
+}
+
+Test-Case 'forms-self-test-renders-every-shipped-launch-form' {
+  $r = Invoke-Ctl $Sandbox @('forms')
+  Assert ($r.exitCode -eq 0 -and $r.json -and $r.json.ok -eq $true) "exit=$($r.exitCode) problems=<$(Short (@($r.json.problems) -join ' | ') 500)> stderr=<$(Short $r.stderr)>"
+  $seed = @{}
+  foreach ($f in @($r.json.forms)) { if ($f.source -eq 'seed') { $seed[[string]$f.agent] = $f } }
+  foreach ($name in 'agy', 'devin', 'claude') { Assert ($seed.ContainsKey($name) -and $seed[$name].ok -eq $true) "no rendered form for the shipped '$name' agent" }
+  $metered = @(@($r.json.forms) | Where-Object { $_.provider -eq 'anthropic' -and $_.route -eq 'api' })
+  Assert ($metered.Count -eq 0) "a form is routed through the metered API: $(@($metered | ForEach-Object agent) -join ', ')"
+  # The operator's routing canon, as the delegation briefs of 2026-12-01 state it. canon.json holds it as data; this
+  # case is the second entry that a change of the canon has to be made in on purpose.
+  $agy = $seed['agy']; $agyArgs = @($agy.args | ForEach-Object { [string]$_ })
+  Assert ($agy.provider -eq 'google' -and $agy.route -eq 'agy-cli' -and $agy.model -eq 'gemini-4-neon-xhigh' -and $agy.effort -eq 'xhigh') "agy form: $($agy.provider)/$($agy.route) model=$($agy.model) effort=$($agy.effort)"
+  Assert ($agyArgs -ccontains '--dangerously-skip-permissions' -and $agyArgs -cnotcontains '--print' -and @($agyArgs | Where-Object { $_.StartsWith('--print=<PROMPT') }).Count -eq 1) "agy argv: $(Short ($agyArgs -join ' | ') 300)"
+  Assert (([string]$agy.commandLine).Contains('--model gemini-4-neon-xhigh --effort xhigh')) "agy command line: $(Short $agy.commandLine 300)"
+  $devin = $seed['devin']
+  Assert ($devin.provider -eq 'devin' -and $devin.route -eq 'devin-cli' -and $devin.model -eq 'swe-2-1-max' -and ([string]$devin.commandLine).Contains('--model swe-2-1-max')) "devin form: $($devin.provider)/$($devin.route) model=$($devin.model) <$(Short $devin.commandLine 200)>"
+  $claude = $seed['claude']
+  $gone = @($claude.environmentRemoved | ForEach-Object { [string]$_ })
+  Assert ($claude.provider -eq 'anthropic' -and $claude.route -eq 'claude-cli') "claude form is routed $($claude.provider)/$($claude.route)"
+  Assert ($gone -ccontains 'ANTHROPIC_API_KEY' -and $gone -ccontains 'ANTHROPIC_BASE_URL') "the claude form keeps the API variables; removed: $($gone -join ', ')"
+  "ok=true, $(@($r.json.forms).Count) forms rendered; agy $($agy.model) $($agy.effort), devin $($devin.model), claude via $($claude.route) without $($gone.Count) variables"
+}
+
+$canonRefusals = [ordered]@{
+  'agy-form-with-a-bare-print' = @{
+    agent = 'agy'; expect = "must pass the prompt as the one argument '--print=\{\{PROMPT\}\}'"
+    mutate = { param($a) $a['fixedArgs'] = @(@($a['fixedArgs']) | ForEach-Object { if ($_ -ceq '--print={{PROMPT}}') { '--print'; '{{PROMPT}}' } else { $_ } }) }
+  }
+  'agy-with-another-model' = @{
+    agent = 'agy'; expect = "canon requires model 'gemini-4-neon-xhigh'"
+    mutate = { param($a) $was = [string]$a['model']; $a['fixedArgs'] = @(@($a['fixedArgs']) | ForEach-Object { if ($_ -ceq $was) { 'gemini-some-other' } else { $_ } }); $a['model'] = 'gemini-some-other' }
+  }
+  'devin-with-another-model' = @{
+    agent = 'devin'; expect = "canon requires model 'swe-2-1-max'"
+    mutate = { param($a) $was = [string]$a['model']; $a['fixedArgs'] = @(@($a['fixedArgs']) | ForEach-Object { if ($_ -ceq $was) { 'swe-some-other' } else { $_ } }); $a['model'] = 'swe-some-other' }
+  }
+  'claude-on-the-metered-api' = @{
+    agent = 'claude'; expect = 'Metered Anthropic API route .* is forbidden'
+    mutate = { param($a) $a['provider'] = 'anthropic'; $a['route'] = 'api' }
+  }
+}
+foreach ($name in $canonRefusals.Keys) {
+  $refusal = $canonRefusals[$name]
+  Test-Case "canon-refuses-$name" {
+    $policy = Get-SeedPolicy
+    & $refusal.mutate $policy['agents'][$refusal.agent]
+    Set-SandboxPolicy $policy
+    try {
+      $before = @(Get-RunDirs).Count
+      $v = Invoke-Ctl $Sandbox @('validate')
+      $problems = @($v.json.problems) -join ' | '
+      Assert ($v.exitCode -ne 0 -and $v.json -and $v.json.ok -eq $false) "validate accepted the policy (exit=$($v.exitCode))"
+      Assert ($problems -match $refusal.expect) "validate does not name the canon rule /$($refusal.expect)/: <$(Short $problems 500)>"
+      $d = Invoke-Ctl $Sandbox @('dry-run', $refusal.agent, $ProjectDir, $NastyPath)
+      Assert ($d.exitCode -ne 0) "dry-run built the launch (exit 0): <$(Short $d.stdout 200)>"
+      Assert (($d.stdout + "`n" + $d.stderr) -match $refusal.expect) "dry-run does not name the canon rule: <$(Short ($d.stdout + ' ' + $d.stderr) 400)>"
+      Assert (@(Get-RunDirs).Count -eq $before) 'a run directory was created'
+      "validate and dry-run refuse it: $(Short ([regex]::Match($problems, $refusal.expect).Value) 150)"
+    } finally { Set-SandboxPolicy (New-StandardPolicy) }
+  }
+}
+
+Test-Case 'failed-run-records-why-it-failed' {
+  $x = Invoke-SandboxLaunch 't-exit7' $NastyPath
+  Assert ($x.meta.status -eq 'failed' -and $x.meta.exitCode -eq 7) "status=$($x.meta.status) exitCode=$($x.meta.exitCode)"
+  Assert ($x.meta.failureKind -eq 'exit-code' -and ([string]$x.meta.error) -match '\bexit code 7\b') "failureKind=<$($x.meta.failureKind)> error=<$($x.meta.error)>"
+  $s = Invoke-Ctl $Sandbox @('status', '-RunId', $x.launch.runId)
+  Assert ($s.exitCode -eq 0 -and $s.json.failureKind -eq 'exit-code' -and $s.json.error -eq $x.meta.error) "status says failureKind=<$($s.json.failureKind)> error=<$($s.json.error)>"
+  Assert ($s.json.launchForm -eq 'policies.json' -and $x.meta.launchForm -eq 'policies.json') "launchForm: status=<$($s.json.launchForm)> run.json=<$($x.meta.launchForm)>"
+  "status=failed exitCode=7 failureKind=exit-code error=<$(Short $x.meta.error 110)>; status says the same and names the launch form"
+}
+
+# Fixture agents that report their environment: one whose id puts it in the canon's claude family and one outside it
+# (which variables they have), and Windows' own where.exe started as an agent, which prints where each tool of the
+# canon is found on the PATH it was started with.
+# (A fixture cannot simply print its PATH. Measured on this machine: a Store-installed pwsh and the node of nvm are
+# both started through a launcher that puts a directory of its own in front of PATH, and a shell is never launched.)
+$apiVariables = @()
+$canonTools = [ordered]@{}
+if ($HasLib) {
+  $sandboxCanon = Read-AgentOpsJson (Join-Path $Sandbox 'canon.json') -Strict
+  $claudeFamily = @($sandboxCanon['routing']['families'] | Where-Object { $_['id'] -ceq 'claude' })
+  if ($claudeFamily.Count) { $apiVariables = @($claudeFamily[0]['removeEnvironment'] | ForEach-Object { [string]$_ }) }
+  # The tools of the canon that are installed here: name -> canonical file.
+  foreach ($tool in $sandboxCanon['path']['tools'].GetEnumerator()) {
+    $file = [System.Environment]::ExpandEnvironmentVariables([string]$tool.Value)
+    if (Test-Path -LiteralPath $file -PathType Leaf) { $canonTools[[string]$tool.Key] = $file }
+  }
+}
+$environmentPolicy = New-StandardPolicy
+$reportNames = if ($apiVariables.Count) { $apiVariables -join ',' } else { 'AGENTOPS_SUITE_NO_VARIABLE' }
+foreach ($fixtureId in 'claude-fixture', 't-env') {
+  $environmentPolicy.agents[$fixtureId] = New-WrapperAgent @('-ReportEnvironment', $reportNames, '{{PROMPT}}') 'single-argument'
+}
+$WhereExe = Join-Path $env:SystemRoot 'System32\where.exe'
+if ($canonTools.Count -and (Test-Path -LiteralPath $WhereExe -PathType Leaf)) {
+  # where.exe <tool> <tool> ...: every file of that name on its PATH, in PATH order. It never reads the brief.
+  $environmentPolicy.agents['t-where'] = [ordered]@{
+    displayName = 'fixture (where.exe, prints where the canon tools are found)'; testOnly = $true; executable = $WhereExe
+    fixedArgs = @($canonTools.Keys); promptTransport = 'stdin'
+    model = $null; effort = $null; permissionProfile = 'local-test-only'
+  }
+}
+Set-SandboxPolicy $environmentPolicy
+Test-Case 'claude-family-agent-starts-without-the-api-variables' {
+  Assert ($apiVariables -ccontains 'ANTHROPIC_API_KEY' -and $apiVariables -ccontains 'ANTHROPIC_BASE_URL') "canon.json does not list the API variables for the claude family: $($apiVariables -join ', ')"
+  # Placeholder values, set for this suite's own process tree only and put back afterwards.
+  $marker = 'agentops-suite-placeholder-' + [guid]::NewGuid().ToString('N')
+  $saved = @{}
+  foreach ($n in $apiVariables) { $saved[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $marker) }
+  try {
+    $inFamily = Invoke-SandboxLaunch 'claude-fixture' $NastyPath
+    $outside = Invoke-SandboxLaunch 't-env' $NastyPath
+  } finally { foreach ($n in $apiVariables) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) } }
+  Assert ($inFamily.meta.status -eq 'completed' -and $outside.meta.status -eq 'completed') "status: claude-fixture=$($inFamily.meta.status) t-env=$($outside.meta.status)"
+  Assert ($null -ne $inFamily.facts.environmentSet -and $null -ne $outside.facts.environmentSet) 'the fixture did not report its environment'
+  $inherited = @($apiVariables | Where-Object { $outside.facts.environmentSet.$_ -eq $true })
+  Assert ($inherited.Count -eq $apiVariables.Count) "premise: an agent outside the family inherits the launcher's variables, but it had only: $($inherited -join ', ')"
+  $kept = @($apiVariables | Where-Object { $inFamily.facts.environmentSet.$_ -ne $false })
+  Assert ($kept.Count -eq 0) "the claude-family agent was started with: $($kept -join ', ')"
+  $recorded = @($inFamily.meta.environment.removed | ForEach-Object { [string]$_ })
+  Assert (@($apiVariables | Where-Object { $recorded -cnotcontains $_ }).Count -eq 0) "run.json environment.removed=<$($recorded -join ', ')>"
+  Assert ($inFamily.meta.provider -eq 'anthropic' -and $inFamily.meta.route -eq 'claude-cli') "recorded route: $($inFamily.meta.provider)/$($inFamily.meta.route)"
+  foreach ($dir in $inFamily.runDir, $outside.runDir) {
+    Assert (-not [System.IO.File]::ReadAllText((Join-Path $dir 'run.json')).Contains($marker)) "run.json in $dir contains the value of a variable"
+  }
+  "launcher had $($apiVariables.Count) set; agent outside the family: $($inherited.Count) set; claude-family agent: 0 set; run.json names them ($($recorded -join ', ')) and holds no value"
+}
+Test-Case 'agent-finds-the-canon-tools-in-their-canonical-place' {
+  if (-not $environmentPolicy.agents.Contains('t-where')) { Skip 'no tool of canon.json path.tools is installed here, or where.exe is missing' }
+  $x = Invoke-SandboxLaunch 't-where' $NastyPath
+  Assert ($x.meta.status -eq 'completed') "status=$($x.meta.status) exitCode=$($x.meta.exitCode) error=<$($x.meta.error)>"
+  Assert (@($x.meta.environment.pathPrepended).Count -gt 0) 'run.json records no canonical directory put in front of PATH'
+  $found = @([System.IO.File]::ReadAllLines((Join-Path $x.runDir 'stdout.log')) | Where-Object { $_ -match '^[A-Za-z]:\\' })
+  $elsewhere = @()
+  foreach ($tool in $canonTools.Keys) {
+    # The first file named <tool>.<anything> that where.exe printed is the one a bare <tool> starts.
+    $first = @($found | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) -ieq $tool }) | Select-Object -First 1
+    $wantDir = Split-Path -Parent $canonTools[$tool]
+    if (-not $first -or (Split-Path -Parent $first) -ine $wantDir) { $elsewhere += "$tool -> $(if ($first) { $first } else { 'not found' }) (canon: $($canonTools[$tool]))" }
+  }
+  Assert ($elsewhere.Count -eq 0) "inside an agent these resolve outside their canonical directory: $($elsewhere -join '; ')"
+  "inside an agent, each of the $($canonTools.Count) installed canon tools ($(@($canonTools.Keys) -join ', ')) is found first in its canonical directory"
+}
+Set-SandboxPolicy (New-StandardPolicy)
+
+Test-Case 'reconcile-records-a-run-whose-processes-are-gone' {
+  $r = Invoke-Ctl $Sandbox @('launch', 't-slow', $ProjectDir, $NastyPath)
+  Assert ($r.exitCode -eq 0 -and $r.json.runDir) "launch failed: <$(Short $r.stdout)> <$(Short $r.stderr)>"
+  $m = Wait-RunState $r.json.runDir { param($x) $x.status -eq 'running' -and $x.processId } 8
+  if (-not $m -or $m.status -ne 'running' -or -not $m.processId) { Stop-SandboxRun $r.json.runDir; throw "run never reached status=running with a process id (status=$($m.status))" }
+  Stop-SandboxProcess $m.runnerPid; Stop-SandboxProcess $m.processId
+  $deadline = (Get-Date).AddSeconds(8)
+  while (((Test-Alive $m.runnerPid) -or (Test-Alive $m.processId)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150 }
+  Assert (-not (Test-Alive $m.runnerPid) -and -not (Test-Alive $m.processId)) 'could not end the runner and the agent'
+  $stale = Read-RunMeta $r.json.runDir
+  Assert ($stale.status -eq 'running') "premise: with its runner killed the record should still say running; it says $($stale.status)"
+  $rec = Invoke-Ctl $Sandbox @('reconcile')
+  Assert ($rec.exitCode -eq 0 -and $rec.json.ok -eq $true -and @($rec.json.reconciled) -contains $r.json.runId) "reconcile: exit=$($rec.exitCode) reconciled=<$(@($rec.json.reconciled) -join ', ')> stderr=<$(Short $rec.stderr)>"
+  $after = Read-RunMeta $r.json.runDir
+  Assert ($after.status -eq 'runner-lost' -and $after.failureKind -eq 'runner-lost' -and $after.error -and $after.completedAt) "run.json status=$($after.status) failureKind=$($after.failureKind) error=<$($after.error)>"
+  $again = Invoke-Ctl $Sandbox @('reconcile')
+  Assert ($again.exitCode -eq 0 -and @($again.json.reconciled).Count -eq 0) "a second reconcile recorded something again: <$(@($again.json.reconciled) -join ', ')>"
+  "record said running with nothing behind it; reconcile recorded runner-lost (<$(Short $after.error 90)>); a second reconcile changes nothing"
+}
+
+foreach ($marking in 'utf-8-byte-order-mark', 'utf-16') {
+  Test-Case "reconcile-rewrites-a-run-record-written-as-$marking" {
+    if (-not $NodeExe) { Skip 'node is not installed: the reader this is for cannot be run' }
+    $x = Invoke-SandboxLaunch 't-arg' $NastyPath
+    $path = Join-Path $x.runDir 'run.json'
+    $original = [System.IO.File]::ReadAllBytes($path)
+    $marked = if ($marking -eq 'utf-16') { [byte[]]@(0xFF, 0xFE) + [System.Text.UnicodeEncoding]::new($false, $false).GetBytes($Utf8.GetString($original)) } else { [byte[]]@(0xEF, 0xBB, 0xBF) + $original }
+    [System.IO.File]::WriteAllBytes($path, [byte[]]$marked)
+    Assert (-not (Test-NodeReads $path)) 'premise: JSON.parse should not be able to read the marked record'
+    $rec = Invoke-Ctl $Sandbox @('reconcile')
+    Assert ($rec.exitCode -eq 0 -and @($rec.json.repaired) -contains $x.launch.runId) "reconcile did not report the repair: exit=$($rec.exitCode) stdout=<$(Short $rec.stdout 300)> stderr=<$(Short $rec.stderr)>"
+    $now = [System.IO.File]::ReadAllBytes($path)
+    Assert ((Get-Sha $now) -eq (Get-Sha $original)) "the rewritten record is not the runner's text as plain UTF-8 ($($now.Length) bytes; the runner wrote $($original.Length))"
+    Assert (Test-NodeReads $path) 'JSON.parse still cannot read the record after reconcile'
+    $again = Invoke-Ctl $Sandbox @('reconcile')
+    Assert (@($again.json.repaired).Count -eq 0) 'a second reconcile rewrote it again'
+    "JSON.parse failed on the marked record ($($marked.Length) bytes) and reads it after reconcile; it is byte for byte what the runner wrote ($($now.Length) bytes)"
+  }
+}
+Test-Case 'status-rewrites-a-marked-run-record-it-is-asked-about' {
+  if (-not $NodeExe) { Skip 'node is not installed: the reader this is for cannot be run' }
+  $x = Invoke-SandboxLaunch 't-arg' $NastyPath
+  $path = Join-Path $x.runDir 'run.json'
+  $original = [System.IO.File]::ReadAllBytes($path)
+  [System.IO.File]::WriteAllBytes($path, [byte[]]([byte[]]@(0xFF, 0xFE) + [System.Text.UnicodeEncoding]::new($false, $false).GetBytes($Utf8.GetString($original))))
+  $s = Invoke-Ctl $Sandbox @('status', '-RunId', $x.launch.runId)
+  Assert ($s.exitCode -eq 0 -and $s.json.status -eq 'completed') "status could not read the record: exit=$($s.exitCode) stderr=<$(Short $s.stderr)>"
+  Assert ((Test-NodeReads $path) -and (Get-Sha ([System.IO.File]::ReadAllBytes($path))) -eq (Get-Sha $original)) 'after status the record is still not what the runner wrote'
+  "status answered (completed) and left the record as plain UTF-8, byte for byte what the runner wrote"
+}
+Test-Case 'reconcile-names-a-run-record-it-cannot-read' {
+  $id = 'crafted-unreadable-record'
+  $dir = Join-Path $SandboxRuns $id
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $junk = $Utf8.GetBytes('{ "runId": "crafted-unreadable-record", "status": ')
+  [System.IO.File]::WriteAllBytes((Join-Path $dir 'run.json'), $junk)
+  try {
+    $rec = Invoke-Ctl $Sandbox @('reconcile')
+    $named = @(@($rec.json.unreadable) | Where-Object { $_.runId -eq $id })
+    Assert ($rec.exitCode -eq 1 -and $rec.json -and $rec.json.ok -eq $false) "exit=$($rec.exitCode) ok=$($rec.json.ok): a record nobody can read must not pass as ok"
+    Assert ($named.Count -eq 1 -and $named[0].error) "unreadable=<$(Short (ConvertTo-Json -InputObject @($rec.json.unreadable) -Compress -Depth 4) 300)>"
+    Assert ((Get-Sha ([System.IO.File]::ReadAllBytes((Join-Path $dir 'run.json')))) -eq (Get-Sha $junk)) 'the unreadable record was changed'
+    $l = Invoke-Ctl $Sandbox @('launch', 't-arg', $ProjectDir, $NastyPath)
+    Assert ($l.exitCode -eq 0 -and $l.json.runDir) "a launch was refused because of another run's record: <$(Short $l.stderr)>"
+    $final = Wait-SandboxRun $l.json.runDir 45
+    Assert ($final.status -eq 'completed') "status=$($final.status)"
+    Assert ((@($l.json.warnings) -join ' ') -match [regex]::Escape($id)) "the launch did not warn about the unreadable record: <$(Short (@($l.json.warnings) -join ' | ') 300)>"
+    "reconcile: exit=1, ok=false, names the run (<$(Short $named[0].error 110)>), leaves its file alone; a launch still works and warns"
+  } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Test-Case 'register-lane-records-arguments-of-the-callers-own-as-such' {
+  Assert (Test-Path -LiteralPath $LanePath -PathType Leaf) 'register-lane.ps1 is missing from the toolkit'
+  $argsFile = Join-Path $PromptDir 'lane-args.json'
+  [System.IO.File]::WriteAllText($argsFile, (ConvertTo-Json -InputObject @(@($WrapperHostArgs) + @($FixtureScript, 'hello lane')) -Compress), $Utf8)
+  $r = Invoke-Capped $PwshExe (@($WrapperHostArgs) + @($LanePath, '-Agent', 'agy', '-DisplayName', 'suite lane', '-ProjectDir', $ProjectDir, '-Executable', $PwshExe, '-ArgsJson', $argsFile, '-RunsRoot', $SandboxRuns, '-Detached')) 60000
+  $j = $null
+  try { $j = $r.stdout | ConvertFrom-Json } catch { }
+  Assert ($r.exitCode -eq 0 -and $j -and $j.launched -eq $true -and $j.runDir) "register-lane failed: exit=$($r.exitCode) stdout=<$(Short $r.stdout)> stderr=<$(Short $r.stderr)>"
+  $m = Wait-SandboxRun $j.runDir 45
+  Assert ($m.status -eq 'completed' -and $m.exitCode -eq 0) "status=$($m.status) exitCode=$($m.exitCode) error=<$($m.error)>"
+  Assert ($m.provider -eq 'google' -and $m.route -eq 'agy-cli') "recorded route: $($m.provider)/$($m.route)"
+  Assert ($m.launchForm -eq 'caller-arguments' -and ([string]$m.canonNote) -match 'supplied by the caller' -and ([string]$m.canonNote).Contains([string]$m.model)) "launchForm=<$($m.launchForm)> canonNote=<$($m.canonNote)>"
+  "completed, exit 0, google/agy-cli; launchForm=caller-arguments and the record says so: <$(Short $m.canonNote 150)>"
+}
+Test-Case 'register-lane-attach-records-the-real-exit-code' {
+  Assert (Test-Path -LiteralPath $LanePath -PathType Leaf) 'register-lane.ps1 is missing from the toolkit'
+  # A process started the way a person starts a CLI by hand; it ends with exit code 3 some seconds from now.
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $PwshExe; $psi.UseShellExecute = $true; $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden; $psi.WorkingDirectory = $ProjectDir
+  foreach ($a in (@($WrapperHostArgs) + @($FixtureScript, '-SleepMs', '8000', '-ExitCode', '3', 'by hand'))) { [void]$psi.ArgumentList.Add($a) }
+  $p = [System.Diagnostics.Process]::Start($psi)
+  try {
+    $r = Invoke-Capped $PwshExe (@($WrapperHostArgs) + @($LanePath, '-AttachPid', "$($p.Id)", '-Agent', 't-attach', '-ProjectDir', $ProjectDir, '-RunsRoot', $SandboxRuns)) 60000
+    $j = $null
+    try { $j = $r.stdout | ConvertFrom-Json } catch { }
+    Assert ($r.exitCode -eq 0 -and $j -and $j.registered -eq $true -and $j.runDir) "register-lane failed: exit=$($r.exitCode) stdout=<$(Short $r.stdout)> stderr=<$(Short $r.stderr)>"
+    $born = Read-RunMeta $j.runDir
+    Assert ($born -and $born.processId -eq $p.Id -and $born.processStartTicks) "the record at birth: processId=<$($born.processId)> processStartTicks=<$($born.processStartTicks)>"
+    $m = Wait-SandboxRun $j.runDir 45
+    Assert ($m.status -eq 'failed' -and $m.exitCode -eq 3 -and $m.failureKind -eq 'exit-code') "status=$($m.status) exitCode=<$($m.exitCode)> failureKind=<$($m.failureKind)> error=<$($m.error)>"
+    "attached to process $($p.Id) while it ran; when it ended the record says failed, exit code 3 (<$(Short $m.error 90)>)"
+  } finally {
+    try { if (-not $p.HasExited) { $p.Kill($true) } } catch { }
+    $p.Dispose()
+  }
 }
 
 # ============================================================================================== host gate

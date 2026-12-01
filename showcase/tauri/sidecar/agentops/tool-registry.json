@@ -243,10 +243,10 @@
     },
     "claude": {
       "displayName": "Claude Code",
-      "version": { "measured": "2.1.329", "output": "2.1.329 (Claude Code)", "command": ["--version"], "evidence": "probe; claude-help.txt:260" },
+      "version": { "measured": "2.1.333", "output": "2.1.333 (Claude Code)", "command": ["--version"], "evidence": "probe; claude-help.txt:260", "remeasured": "2026-12-01, after the CLI updated itself from 2.1.329 the same day: --version and --help only. The help text differs from the 2.1.329 capture in one place (lines 276-277, the description of the doctor command), after every line this file cites." },
       "executable": {
         "path": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
-        "kind": "native exe (384179872 bytes, file version 2.1.329.0)",
+        "kind": "native exe (416165024 bytes, file version 2.1.333.0)",
         "onPathAs": ["C:\\Users\\ochak\\.local\\bin\\claude.exe"]
       },
       "shims": [],
@@ -269,7 +269,7 @@
         "flag": "--model", "value": "fable", "kind": "alias", "resolvesTo": "not measured",
         "evidence": "claude-help.txt:134-137 (\"Use an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a model's full name\")",
         "operatorIntent": "Fable 5.2 (PLAN.md:32)",
-        "fullNameFormObserved": "claude-fable-5-2, seen as --model=claude-fable-5-2 on the command line of the Claude desktop app's own bundled Claude Code 2.1.330 process on 2026-12-01. Whether the alias fable resolves to that id in claude.exe 2.1.329 is not measured: no command that spends no quota prints the resolved id."
+        "fullNameFormObserved": "claude-fable-5-2, seen as --model=claude-fable-5-2 on the command line of the Claude desktop app's own bundled Claude Code 2.1.330 process on 2026-12-01. Whether the alias fable resolves to that id in the installed claude.exe is not measured: no command that spends no quota prints the resolved id."
       },
       "fallbackModel": { "flag": "--fallback-model", "value": "opus", "kind": "alias", "resolvesTo": "not measured", "evidence": "claude-help.txt:95-99, 134-137", "operatorIntent": "Opus 5.5 (PLAN.md:32)" },
       "effort": { "flag": "--effort", "value": "xhigh", "values": ["low", "medium", "high", "xhigh", "max"], "evidence": "claude-help.txt:85-86" },
@@ -278,7 +278,7 @@
       "timeout": { "flag": null, "meaning": "The help lists no time-limit option. --max-budget-usd caps spend, not time; the policy does not pass it.", "evidence": "claude-help.txt:130-131" },
       "outputFormats": { "flag": "--output-format", "values": ["text", "json", "stream-json"], "default": "text", "policyUses": "text (the flag is not passed)", "evidence": "claude-help.txt:145-149" },
       "constraints": [
-        { "fact": "A second Claude Code build (2.1.330) ships inside the Claude desktop app. AgentOps launches only the path above; the two can differ in version.", "evidence": "process list of 2026-12-01 (desktop-bundled claude.exe 2.1.330) versus probe (2.1.329)" },
+        { "fact": "A second Claude Code build (2.1.330) ships inside the Claude desktop app. AgentOps launches only the path above; the two can differ in version.", "evidence": "process list of 2026-12-01 (desktop-bundled claude.exe 2.1.330) versus probe (2.1.329 then, 2.1.333 after the CLI updated itself later that day)" },
         { "fact": "Settings files that fail validation are silently ignored in --print mode.", "evidence": "claude-help.txt:176-179" }
       ],
       "helpCaptures": [{ "file": "claude-help.txt", "args": ["--help"] }]

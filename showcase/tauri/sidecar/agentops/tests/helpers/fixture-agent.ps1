@@ -6,6 +6,9 @@ param(
   [int]$ExitCode = 0,
   [string]$PromptFile,
   [switch]$EmitStderr,
+  # Names of environment variables, separated by commas: the facts then say which of them this process has.
+  # Only "set" or "not set" is reported, never a value.
+  [string]$ReportEnvironment,
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
 $utf8 = [System.Text.UTF8Encoding]::new($false)
@@ -34,6 +37,14 @@ $facts = [ordered]@{
 if ($PromptFile) {
   $bytes = [System.IO.File]::ReadAllBytes($PromptFile)
   $facts.promptFile = [ordered]@{ path = $PromptFile; bytes = $bytes.Length; sha256 = (Get-Sha $bytes) }
+}
+if ($ReportEnvironment) {
+  $present = [ordered]@{}
+  foreach ($name in $ReportEnvironment.Split(',')) {
+    $n = $name.Trim()
+    if ($n) { $present[$n] = ($null -ne [Environment]::GetEnvironmentVariable($n)) }
+  }
+  $facts['environmentSet'] = $present
 }
 [Console]::Out.WriteLine('FACTS ' + (ConvertTo-Json -InputObject $facts -Depth 5 -Compress -EscapeHandling EscapeNonAscii))
 exit $ExitCode
