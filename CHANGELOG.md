@@ -74,6 +74,14 @@ real one). The sidecar bundle was built (`bundle.sh`) and the lanes restart test
 app's own Node (v24.22.2).
 **Not run in the real app: not installed, no restart, no deploy. No model has called
 the new tool or `plan_steps` with lanes.**
+Built after the commit (`bcd8a29`): the Windows release build (`./build.sh`) ended with exit code 0 and produced
+`showcase/tauri/src-tauri/target/release/bundle/msi/Jarvis_0.2.12_x64_en-US.msi` (70,103,412 bytes, SHA-256
+`AF58AEF6DA79218EA32BFD2401E91C8F2AC2C9D8204E5FA51690370AFAB05ACD`) and
+`showcase/tauri/src-tauri/target/release/bundle/nsis/Jarvis_0.2.12_x64-setup.exe` (50,182,044 bytes, SHA-256
+`DB390D6113E84C4B59508EC9741C9E1960435F3E55BCFDCF586A65FFDE08EE59`). The sidecar bundled into it holds this slice's
+code (its text was searched for four of the slice's own phrases; all four are there). The version number is the same
+as the build before it (0.2.12), so that build's two installers, whose hashes are recorded further down, were first
+copied to `target/release/bundle-before-slice2/`. Not installed, not started.
 
 #### After the independent review (1 Dec): one bug and three gaps closed
 The review (its report is kept outside the repository) found one measured bug and three places where the slice did

@@ -1,0 +1,385 @@
+LEDGER SLICE 2 (lanes, work items, step wiring, exactly-once notifications) - IMPLEMENTATION REPORT
+====================================================================================================
+Date: 2026-12-01. Worktree: C:\lab\jbuz\jarvis\.claude\worktrees\ledger-integration, branch jarvis/ledger-integration,
+on top of cb19320. Spec: docs/superpowers/specs/2026-12-01-ledger-slice2-lanes-design.md.
+Second edition: section 0 is new (the four fixes after the independent review); sections 1 to 8 are brought up to
+date with them.
+
+NOTHING IS COMMITTED. Nothing was built into an app, deployed, restarted or stopped. The installed Jarvis and its
+data under AppData / ~/Jarvis were not touched: every test uses temp folders, and every test run gave each test
+file its own temp home.
+
+
+0. AFTER THE INDEPENDENT REVIEW: ONE BUG AND THREE GAPS, ALL FOUR FIXED TEST-FIRST
+---------------------------------------------------------------------------------
+Review: C:\Users\ochak\slice2-review-report.md ("not ready to commit": one measured correctness bug, three spec
+gaps). The operator's rulings on each are what was built. Each new test was run on the old code first and seen
+failing for the reason it tests; the outputs are quoted below.
+
+Tests, every file on its own with its own temp home (the isolation of test/run.mjs), on the final code:
+    before slice 2 (cb19320):       147 of 148 pass                Node v26.8.1
+    slice 2 as first reported:      151 of 152 pass                Node v26.8.1
+    after the four fixes:           152 of 153 pass, 346 s         Node v26.8.1 (the Node of the two lines above)
+    after the four fixes:           152 of 153 pass, 302 s         Node v22.23.3 (what `node` is in this shell now)
+  The one file that fails in every line is brainsetup-sidecar.test.mjs: it expects the Desktop under the temp home
+  and gets this machine's real one (a OneDrive path). 153 = 152 + the new procident.test.mjs.
+  The reviewer did not re-run the whole suite; these runs are that re-run. Nothing in the sidecar was edited after
+  the first of them started, except one line of my own new test (a made-up process number), re-run on its own.
+  Also re-measured: the sidecar bundle builds (bundle.sh, into the git-ignored dist/), and ledger-lanes-sidecar
+  passes against dist/sidekick.mjs on the app's own Node (jarvis-node v24.22.2): the 31-day-old agent is adopted and
+  the start-time question is asked from the bundle.
+
+FIX 1 - a lane serves ONE open item at a time (the measured bug)
+  The illness: ownership was kept twice and the two disagreed. An item listed its lanes (many items could list the
+  same lane), while the lane kept a single "the item I serve", overwritten by each wiring. When the lane ended,
+  only the item it named last was settled.
+  The failing test first (test/lanes.test.mjs group E2, on the old code): the same lane wired to step 1 and to
+  step 2, then finished.
+      actual:   [ 'First step',  'active',    [ 'jarvis-agent:aaa1' ] ],
+                [ 'Second step', 'verifying', [ 'jarvis-agent:aaa1' ] ],
+                [ 'Third step',  'proposed',  [] ]
+      expected: [ 'First step',  'verifying', [ 'jarvis-agent:aaa1' ] ],
+                [ 'Second step', 'active',    [] ],
+                [ 'Third step',  'proposed',  [] ]
+  That is the reviewer's own measurement: step 1 left active for good. And at the ledger itself
+  (test/ledger-lanes.test.mjs group 4b, on the old code): the second wiring was accepted,
+      actual:   [ [ 'jarvis-agent:b1' ], [ 'jarvis-agent:b1' ], 'i_22222222', 0 ]
+      expected: [ [ 'jarvis-agent:b1' ], [],                    'i_11111111', 1 ]   (one refusal counted)
+  After the fix both files pass.
+  What was built:
+   (b) The fold (ledger.mjs applyItem): an item.owner event that would give a lane a second OPEN item is refused
+       and counted ("that lane already serves another open item (i_...): a lane serves one open item at a time,
+       so it is unwired there first"). So a write straight into the journal can not get round it (tested: such a
+       write is refused, the step keeps its lane, and both steps settle).
+   (a) recordPlan (lanes.mjs): refuses the wiring before anything is written, in words that say how to move the
+       lane: 'Step 2: lane jarvis-agent:aaa1 already serves step 1 ("First step"), and a lane serves one open
+       step at a time. To move it, unwire it there first (plan_steps with unwire: ["jarvis-agent:aaa1"]), then
+       wire it here.'
+       The explicit unwire is new: plan_steps takes `unwire: [lane, ...]` (tools.mjs, sidekick.mjs). Because a
+       lane serves at most one open item, naming the lane is enough. Unwire runs before wiring, so one call can
+       move a lane. Each unwiring is its own item.owner event (on: false).
+  Sibling paths closed with it (the same illness in another place):
+   - A lane REGISTERED as serving an item set the lane's pointer without putting the lane on the item's list. Now
+     it is a wiring like any other: on the item's list too, refused for a closed or full item.
+   - A step wired to a lane that was ALREADY over was never settled (the end had already been). Now a step is
+     settled whenever its set of lanes changes: wiring an ended lane, or unwiring the last lane still working.
+   - A test holds the invariant itself: after every sequence tried, at most one open item lists a lane, and it is
+     the one the lane names.
+  My calls inside this fix (cost if wrong):
+   - An item that CLOSES frees its lanes with no unwiring (the closed item keeps them as history). If wrong: one
+     condition in the fold.
+   - A step of a to-do that was REPLACED by a new plan stays open with its lanes; wiring one of those lanes again
+     is refused with 'already serves "Third step" (a step of an earlier to-do)' and the same unwire fixes it.
+     Not done: closing the old plan's steps when a plan is replaced (nothing in the spec says what they become).
+
+FIX 2 - a process is the one on record only by number AND start time (spec part 5)
+  The failing test first (test/lanes.test.mjs group D2, on the old code): a session whose own record of its start
+  equals the system's answer was still
+      actual:   [ 'running', { alive: true, identity: 'unverified' } ]
+      expected: [ 'running', { alive: true, identity: 'verified' } ]
+  and the module's own test fails when the rule is broken on purpose (mutation: "always verified"):
+      AssertionError: another start: another process has the number now   actual 'verified', expected 'mismatch'
+  What was built:
+   - procident.mjs (new, 120 lines): processStarts(pids) asks the system when each process started.
+       Windows: powershell.exe -NoProfile -NonInteractive -Command "Get-Process -Id <numbers> -ErrorAction
+                SilentlyContinue | Select-Object Id, @{n='s';e={$_.StartTime.ToFileTimeUtc()}} | ConvertTo-Json
+                -Compress"   (no shell; whole numbers are its only changing part; test/safety.test.mjs holds it
+                to safety.mjs's own "only looks" PowerShell rule, with no rule changed)
+       macOS:   ps -o pid= -o lstart= -p <numbers>
+       Linux:   /proc/<pid>/stat field 22 and btime from /proc/stat (nothing is run)
+     identityOf(osStart, { startedAt | notAfter }) -> verified | mismatch | unverified.
+   - lanes.mjs: one question per look for every recorded process that is there, then:
+       Claude Code session: its own procStart (a Windows file time) against the system's answer. Without one (or
+         off Windows, where what Claude Code writes there is not known to me): what the ledger recorded at first
+         sight; with neither, a process that started more than a minute after the file was last written is another.
+       AgentOps run: its record holds no process start, so the system's answer is recorded at first sight and
+         compared from the next look on; at first sight, a process that started more than a minute after run.json
+         was last written is not that run.
+       A lane whose record is gone: "unknown"/"orphaned" only while its process is the same one or can not be told
+         apart (and it says which: identity verified / unverified); a number that now belongs to another process
+         ends the lane ("pid-reused"), instead of keeping it alive for as long as that other process lives.
+     lane_status shows it: "alive, the same process (its start time matches the record)" / "alive, not verified" /
+     "another process has this number now".
+  Measured on this machine: both real session files in ~/.claude/sessions carry procStart, and for both it equals
+  the system's StartTime.ToFileTimeUtc() exactly (134406067302369131 and 134406087800556176); their startedAt is
+  1.7 to 1.9 s later, so startedAt is NOT the process start. One question costs 387 to 432 ms (three runs), and
+  for this very process the answer was 23 ms from Node's own count.
+  What "a recycled pid must never be read as the original lane" still does not cover:
+   - A process whose start the system will not give (not ours to look into, or the question failed): "unverified",
+     shown as such, and still counted as there. It is never called verified.
+   - A number that changed hands BEFORE the ledger's first look at an AgentOps run, with the new process starting
+     within a minute of the run's last record: not caught (the record holds no start to compare with).
+   - macOS and Linux: the readings are tested against kept samples of what those systems print, not run on such a
+     machine. On those systems the live check in the test prints what it got and fails only on a wrong time.
+
+FIX 3 - the first adoption reads the agents' own folders
+  The failing test first (test/lanes.test.mjs group B2, on the old code): six agent folders, one of them listed by
+  the manager.
+      actual:   [ 'jarvis-agent:anew' ]
+      expected: [ 'jarvis-agent:acut', 'jarvis-agent:anew', 'jarvis-agent:anoe', 'jarvis-agent:aodd',
+                  'jarvis-agent:aol2.3', 'jarvis-agent:aold' ]
+  What was built: createLanes takes agentsDir (sidekick.mjs passes <Jarvis root>/Agents). Once per launch every
+  <folder>/.agent.json is read; an agent that the manager does not list and that is not on record is adopted as
+  history (lane.adopted + its end, never announced): its title, type, model name, state and end. Its end is the
+  time in its file, or when the file was last written when the file has none. A file that still says "working"
+  with nothing running it is recorded as cut off (inferred). The brief, the request, the report and the saved path
+  are not read into the record (asserted).
+  Measured with the real agents manager (test/agenthooks.test.mjs): with a 31-day-old and a 29-day-old folder,
+  mgr.list() holds only the 29-day-old one (the premise), and the registry puts both on record. And with the real
+  sidecar (test/ledger-lanes-sidecar.test.mjs): a 31-day-old agent folder is adopted at launch.
+  My calls (cost if wrong):
+   - Read once per LAUNCH, not only while the lanes table is empty: a first scan cut short would otherwise never
+     adopt the rest. Cost: one small file read per agent folder per launch (the manager does the same).
+   - An agent only its folder knows of is always history, even when found later: nobody watched it end.
+   - A folder that can not be read is said in the cycle's log line and counted as a failed look; nothing ends.
+  Not done: earlier runs of a continued agent (history.md) are not lanes of their own; the newest run names its
+  predecessor as parent, as before.
+
+FIX 4 - a stop nobody pressed is news; the operator's own stop is not
+  The failing tests first (on the old code): the manager recorded no cause,
+      actual:   [ 'stopped', undefined ] x 7
+      expected: [ 'stopped', 'operator' ], [ 'stopped', 'operator' ], [ 'stopped', 'assistant' ],
+                [ 'stopped', 'declined' ], [ 'stopped', 'operator' ], [ 'stopped', 'setting' ],
+                [ 'stopped', 'jarvis-closed' ]
+  and the registry wrote "stopped" where the test expects "operator-stop".
+  What CAN be told apart reliably, and how: for Jarvis's own agents, the stop is recorded where it happens
+  (agents.mjs, a new field stoppedBy on the agent's record, saved in its folder):
+      operator        the Stop press on its row; or the stop_agent tool in a turn of the operator's own words
+      declined        the operator's no to a Claude Code run's start question
+      assistant       the stop_agent tool in a turn that is not the operator's (news, a system line)
+      setting         stopped because file edits and commands were switched off
+      jarvis-closed   Jarvis closing under it, or found cut off at the next launch
+  The registry reads that code, never the reason's wording, and writes it as a coded label (operator-stop,
+  operator-declined, assistant-stop, edits-switched-off, jarvis-closed; "stopped" when the record does not say).
+  NOT news: operator-stop and operator-declined. They pressed it or said it: they were there.
+  NEWS, queued once and told once: every other stop.
+  What can NOT be told apart with the evidence there is, and is therefore told (the operator's fallback):
+   - A Claude Code session that ends. Its file and process are gone; whether the operator closed it, it finished
+     a headless run, or it crashed is not on record anywhere I can read.
+   - An AgentOps run whose status says stopped / cancelled: by whom is not in its record.
+   - Jarvis closing under an agent: a quit and a crash leave the same record.
+   - A lane whose record is gone.
+  The news says it as a stop, in its own words (agents.mjs newsBlock / fallbackLine, a new kind "stopped"):
+      'A session ended, and how it went was not measured: its process is gone (evidence process-gone, measured)'
+  The manager's own "told" flag is true for every stopped agent (a stop was never its news), so it no longer
+  marks a stop's notification delivered: tested, with the real news desk telling all seven once, a second tick
+  saying nothing, and a restart queuing and telling nothing.
+  Found while re-reading my own change, and closed the same way (test first seen failing: 4 items instead of 7):
+  other news about the same agent or run (its later result, a monitor event) used to "stand for" every untold
+  notification of that lane. Those voices never say a stop, so a stop would have been marked told when their own,
+  different news went out. A stop is now left to nobody else.
+  THE NOISE COST (asked for in the ruling):
+   - Every Claude Code session that ends on this computer produces one news item, at the next look (launch, every
+     15 minutes, or a lane_status call). On this machine there are 2 session files right now; the operator's own
+     interactive sessions are among them, so closing one by hand is announced.
+   - An agent cut off by Jarvis closing is told once at the next launch AND asked about by the existing resume
+     question: the same fact twice, by two voices.
+   - NOT MEASURED: whether a Claude Code run started by Jarvis leaves a session file. If it does, that run is told
+     twice: the agent's own result, and "its session ended". (The agent and its session are still two unlinked
+     lanes.)
+   - Items that end in the same look are told in one news turn, not one turn each.
+  My calls (cost if wrong):
+   - The stop_agent tool counts as the operator's own stop when the turn carries the operator's words (sidekick's
+     turnWords, empty for news and system turns). If wrong: one condition in the tool.
+   - "File edits switched off" is news: the operator flipped a switch, they did not press stop on that run.
+
+Files touched by the four fixes:
+  new      showcase/tauri/sidecar/procident.mjs, showcase/tauri/sidecar/test/procident.test.mjs
+  changed  ledger.mjs (the fold's ownership rule), lanes.mjs, agents.mjs (stoppedBy; the news wording for a stop),
+           sidekick.mjs (agentsDir; unwire passed through), tools.mjs (plan_steps unwire),
+           test/lanes.test.mjs (+4 groups, 2 updated), test/ledger-lanes.test.mjs (+1 group),
+           test/agenthooks.test.mjs (+2 groups), test/ledger-lanes-sidecar.test.mjs (old agent folder; wiring),
+           test/toolschema.test.mjs (unwire), test/safety.test.mjs (the probe's command is held to the rule),
+           CHANGELOG.md, this file.
+Existing assertions that had to change, and why:
+  - lanes.test.mjs group A: an operator's stop is recorded as "operator-stop" (was "stopped"); still not news.
+  - lanes.test.mjs group C: a lane whose process is gone is now news (2 notifications, was 0), and its identity
+    reads "verified" where the stand-in system agrees with the record.
+  - lanes.test.mjs group D: the system's answer is a stand-in there now (so it is the same on every machine); the
+    live session reads "verified", and a run's detail carries its identity.
+  - ledger-lanes-sidecar.test.mjs: one more adopted lane (the 31-day-old agent), counts raised by one.
+
+
+1. FILES
+--------
+New:
+  showcase/tauri/sidecar/lanes.mjs                          the lane registry (createLanes), mirrors projects.mjs
+  showcase/tauri/sidecar/procident.mjs                      which process a number is now: number and start time
+  showcase/tauri/sidecar/test/ledger-lanes.test.mjs         the six test groups of the spec, and 4b (one open item per lane)
+  showcase/tauri/sidecar/test/lanes.test.mjs                lanes.mjs: hooks, adoption, agent folders, gone, real probes,
+                                                            process identity, plan steps, one step per lane, view, stops, off/broken
+  showcase/tauri/sidecar/test/agenthooks.test.mjs           agents.mjs hooks and stoppedBy, with a stand-in fork and the real registry
+  showcase/tauri/sidecar/test/ledger-lanes-sidecar.test.mjs the real sidekick.mjs: launch, kill, restart, told exactly once
+  showcase/tauri/sidecar/test/procident.test.mjs            the start-time probe: the rule, the readings, the real question
+  SLICE2-REPORT.txt                                         this file
+Changed:
+  showcase/tauri/sidecar/ledger.mjs       10 new event types, their validation, the fold (lanes, items, notifications)
+  showcase/tauri/sidecar/agents.mjs       a `hooks` option called at every start and end; stoppedBy; a stop's news wording
+  showcase/tauri/sidecar/sidekick.mjs     one shared ledger, the registry, its tool, live line, reconcile, news, to-do
+  showcase/tauri/sidecar/tools.mjs        plan_steps: `lanes` and `unwire`, and its answer says what was not wired
+  showcase/tauri/sidecar/test/ledger-schema.test.mjs   3 assertions that pinned the old list of event types (see D1)
+  showcase/tauri/sidecar/test/toolschema.test.mjs      lane_status, plan_steps' lanes and unwire
+  showcase/tauri/sidecar/test/safety.test.mjs          one case: the start-time probe's command is "only looking"
+  CHANGELOG.md                            the slice-2 section
+Size (git diff --stat, tracked files I changed): 8 files, 497 insertions, 37 deletions: ledger.mjs +290, CHANGELOG
++106, sidekick.mjs +50, agents.mjs +46 (13 of its lines replaced), toolschema.test +13, safety.test +12,
+ledger-schema.test +9, tools.mjs +8. New: lanes.mjs, procident.mjs and five test files.
+Not touched: projects.mjs, gitprobe.mjs, safety.mjs, agentmonitor.mjs, the overlay's JS, anything outside the sidecar.
+Found in the tree before I started and left exactly as it was (not mine): the spec file (untracked) and a one-line
+change to docs/superpowers/specs/2026-12-01-orchestration-ledger-design.md (one added blank line).
+
+
+2. TESTS: BEFORE AND AFTER
+--------------------------
+How they were run: every test/*.test.mjs on its own, each with its own temp HOME / USERPROFILE, carrying on past
+failures (the same isolation as `npm test` = test/run.mjs, which stops at the first failure). See D7 for why not
+`node --test`.
+
+  BEFORE slice 2 (cb19320 as found):        147 of 148 test files pass.  Failing: brainsetup-sidecar.test.mjs
+  Slice 2 as first reported:                151 of 152 test files pass.  Failing: brainsetup-sidecar.test.mjs
+  After the four review fixes:              152 of 153 pass, 346 s.  Failing: brainsetup-sidecar.test.mjs   (Node v26.8.1)
+  The same, on Node v22.23.3:               152 of 153 pass, 302 s.  Failing: brainsetup-sidecar.test.mjs
+  The first three lines were measured on Node v26.8.1. Since then `node` in this shell became v22.23.3 (not my
+  doing), so the final code was run on both.
+
+brainsetup-sidecar fails the same way before and after: it expects the Desktop under the temp home and gets this
+machine's real Desktop folder (a OneDrive path). It has nothing to do with the ledger.
+
+Each new test was seen failing first for the reason it tests, except where said:
+  - ledger-lanes groups 1-5: failed ("does not provide an export named ITEM_CLOSES"), then passed.
+  - ledger-lanes group 6 and the first lanes.test.mjs groups: written before lanes.mjs existed (their failure then
+    is "module not found", not run). To show they can fail, two faults were put into lanes.mjs on purpose: both
+    files failed, the faults were removed, both pass.
+  - agenthooks.test.mjs: failed (no hook was called), then passed.
+  - ledger-lanes-sidecar.test.mjs: written before the wiring, first run after it (passed). Not seen failing.
+  - The review fixes: see section 0 (each quoted there). procident.test.mjs was written before procident.mjs and
+    first run after it; it was then seen failing with the rule broken on purpose (quoted in section 0).
+
+
+3. THE SPEC, PART BY PART
+-------------------------
+Schema (ledger.mjs)                                                                                      DONE
+  TYPES += the 10 new types. project may be null for lane.* and notify.* (and item.*, see D2). Optional `item` and
+  `lane` ids on any event, written only when given, so a project event is byte-for-byte what it was. Strict keys,
+  8 KB cap and the scrubber are unchanged and apply to the new types.
+Fold                                                                                                     DONE
+  state.lanes, state.items, state.notifications beside state.projects; counts and rejected shared.
+  Duplicate lane.registered: ignored, not rejected. Late observation: dropped, counted late. After an end: an
+  observation from before the end is counted late, one from after it is refused and counted. A second, different
+  end is refused. A lane serves one open item at a time (review fix 1). A snapshot written before these tables
+  existed is thrown away and the journal is read (tested).
+1. Lane registry, full lifecycle                                                                          DONE
+  Registration, observation, final end, idempotent re-registration; adoption from the three kinds of surviving
+  evidence, now including every agent folder however old (review fix 3).
+2. Work items with steps                                                                                 DONE
+  Statuses, evidence rules, four lanes per item, one open item per lane (review fix 1), an agent's done is
+  "verifying".
+3. Step wiring                                                                                           DONE
+  plan_steps `lanes` and `unwire`; one item.owner event per lane; the step's lanes on the card and in lane_status.
+4. Exactly-once notifications                                                                            DONE
+  For every end kind: finished, failed, quota-limited, and stopped unless the operator made the stop themselves
+  (review fix 4; the operator's ruling).
+5. Probes                                                                                                DONE on Windows; see below
+  Agents manager, agent folders, AgentOps runs folder, Claude Code session files, and process identity by number
+  and start time (review fix 2). Measured on Windows. macOS and Linux: implemented, tested against samples, not
+  run on such a machine. Codex / Devin app adapters: deferred, as the spec allows.
+6. Wiring in sidekick.mjs                                                                                DONE
+  One ledger shared by projects and lanes; lane_status; reconcile with the projects at launch (2 s) and every 15
+  minutes; hooks; one live-state line; news; the to-do. Behind config.ledger !== false, every call wrapped.
+Tests                                                                                                    DONE
+  The six groups of the spec are the six numbered blocks of test/ledger-lanes.test.mjs, in that order.
+
+
+4. DEVIATIONS FROM THE SPEC, AND WHY
+------------------------------------
+D1. Three assertions in an existing test were changed (test/ledger-schema.test.mjs).
+    They pinned exactly what the spec changes: TYPES had to equal the five project types; "item.opened" and
+    "lane.registered" were its examples of a kind of event this version does not write. They now check that the
+    first five types are unchanged and use "decision.made" as the unknown kind.
+D2. item.* events may carry a null project too (the spec names lane.* and notify.* only).
+    The visible to-do's steps become items, and a to-do need not belong to a tracked project. To undo: one
+    condition in validateEvent. (The review asks for this to be ratified; it has not been.)
+D3. WITHDRAWN. It was "a stop is not news". Replaced by the operator's ruling (review fix 4): only the operator's
+    own stop is not news.
+D4. createLanes takes no newsDesk.
+    The desk pulls (news) and marks (markTold); lanes.mjs has nothing to call on it. So the registry offers
+    notifyPending({covered}) and delivered(ids), and sidekick.mjs adds them to the desk's two callbacks.
+D5. Also returned by createLanes, beyond the spec's list: delivered, stepSettled, stepLanes, status.
+D6. Evidence and detail are coded labels, never text.
+    lane.ended.evidence, item evidence and adoptedFrom must match [a-z0-9][a-z0-9=:._+-]{0,79}. detail holds only
+    alive, identity and why. A log line or a path does not fit the pattern.
+D7. The suite was not run with `node --test`.
+    `npm test` (test/run.mjs) gives each test file its own temp HOME; `node --test` does not, and would also run
+    test/run.mjs itself as a test. On this machine that would let tests read the real ~/Jarvis of the installed
+    app. Every run here used the same isolation as run.mjs.
+D8. A continued agent run is its own lane ("jarvis-agent:acvt.2", parent = the first). An end is final.
+D9. Adoption is wider than "the first scan": on later scans a lane first seen already ended is adopted when it
+    ended before the ledger's first lane record, and announced when it ended after. An agent only its folder
+    knows of is always adopted (review fix 3).
+D10. The item table of moves is mine: the spec names the statuses, not which moves are allowed.
+D11. An item moves because of its lanes only once every lane wired to it has ended: verifying if one finished,
+    failed if one failed, blocked if they only stopped. Re-checked after fix 1, as the review asked: with one open
+    item per lane, the item a lane names is the only one its end can settle, and the rule is now also applied
+    when the set of wired lanes changes.
+D12. (new) plan_steps has a parameter the spec does not name: `unwire`. It is the "explicit unwire" of the ruling
+    on fix 1.
+D13. (new) agents.mjs writes one new field into an agent's own .agent.json: stoppedBy. It is how the operator's
+    own stop is told apart without reading the reason's wording.
+
+
+5. REMAINING (not done, or not specified and left out)
+------------------------------------------------------
+  - No tool to register a "manual:<name>" lane. The id form and the schema accept it; nothing writes one.
+  - Codex and Devin app adapters: deferred, as the spec says. lane_status says "not measured".
+  - A Claude Code run started by Jarvis shows as two lanes (the Jarvis agent, and its session): not linked.
+  - Earlier runs of a continued agent are not lanes of their own.
+  - A to-do that is replaced leaves its steps open on record (with their lanes, until unwired).
+  - An agent's ask and its answer (running <-> waiting-input) are not hooked: seen at the next reconcile.
+  - lanes -> project: a lane's folder is matched to a tracked project when it is registered, not later.
+  - No pruning: lanes, items and notifications stay in the state and the snapshot.
+  - No plain-words line for lane_status in activity.mjs; no AGENTS.md line about the ledger.
+  - A failed AgentOps run whose process vanished is recorded with evidence "status=running" (the run's own stale
+    status field): correct but poorly worded. Not changed (outside the four fixes).
+  - The decision flow (master design section 7): not in this slice, as the spec says.
+
+
+6. NOT MEASURED
+---------------
+  - The real app: no build of the app, no release build, no restart, no deploy.
+  - A model calling lane_status, or plan_steps with lanes or unwire; the to-do card with a lane suffix in the overlay.
+  - The news turn through a signed-in model (the tests have no model: the desk says its plain line).
+  - macOS and Linux, including the process start-time readings there. Journal growth over days with real lanes.
+  - Whether a Claude Code run started by Jarvis leaves a session file (see the noise cost of fix 4).
+  - How often process numbers are really reused on this machine.
+  - An older build reading a journal or snapshot written by this one: read from the code only, not run.
+
+Measured beyond the tests:
+  - The sidecar bundle builds (bundle.sh, into the git-ignored dist/), and ledger-lanes-sidecar passes against
+    dist/sidekick.mjs on the app's own Node (jarvis-node v24.22.2). Re-measured after the fixes.
+  - With 300 lanes in a temp ledger, after the fixes, on Node v22.23.3: first scan 898 ms (600 events, 344 KB
+    journal), second scan with 100 of them ending 641 ms, snapshot 219 KB, and the news desk's once-a-second look
+    (notifyPending, 100 untold items) 0.21 ms each. As first reported, on Node v26.8.1: 542 ms, 360 ms, 0.096 ms.
+    Not the same Node, so those two sets are not a before and after of the fixes.
+  - The start-time question on Windows: 387 to 432 ms (three runs). Asked once per look for the recorded
+    processes that are there, and once more per source that shows a process not asked about yet; not asked at
+    all when no recorded process is there.
+
+
+7. HOW TO CHECK IT
+------------------
+  cd showcase\tauri\sidecar
+  npm test                                   the whole suite with each file in its own temp home, stopping at the first failure
+For one file with the same isolation, set HOME and USERPROFILE to an empty temp folder first, then:
+  node test\ledger-lanes.test.mjs            the spec's six groups, and 4b (one open item per lane)
+  node test\lanes.test.mjs                   E2 = fix 1, D2 = fix 2, B2 = fix 3, H = fix 4
+  node test\procident.test.mjs               fix 2: the rule, the readings, the real question to this machine
+  node test\agenthooks.test.mjs              fix 3 with the real manager; fix 4's stoppedBy
+  node test\ledger-lanes-sidecar.test.mjs    starts the real sidecar three times in a temp home (about 30 s)
+
+
+8. ROLLBACK
+-----------
+Nothing is committed: `git checkout -- .` on the changed files and deleting the new ones restores cb19320.
+At run time: "ledger": false in settings.json switches projects and lanes off together (tested in the real sidecar).
+Data: the new events go to ~/Jarvis/Data/ledger. A build without this slice counts them as "unknown" and ignores
+them (read from the code, not run). stoppedBy in an agent's .agent.json is ignored by a build without it.

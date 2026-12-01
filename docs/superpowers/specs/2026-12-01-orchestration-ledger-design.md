@@ -385,3 +385,4 @@ own branch. It is not merged.
 12. *No independent review.* Ruling: see "before any merge" above.
 13. *What was not measured stays said*: no run in the real app, no release build, no Jarvis restart, nothing on
     macOS or Linux, nothing about journal growth over time, and the "Watch …" agents and jobs are not replaced.
+
