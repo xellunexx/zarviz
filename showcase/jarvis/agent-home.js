@@ -254,6 +254,7 @@
   let monitor = null; // the monitor's latest picture (host.js hands it to the box and to this corner)
   const fromRow = (a) => ({
     id: a.id, source: 'internal', name: a.title, state: a.state === 'working' ? 'running' : a.state, active: a.state === 'working' || a.state === 'waiting',
+    provider: a.model?.provider ?? null, route: a.model?.route ?? null, model: a.model?.model ?? null,
     askQuestion: a.state === 'waiting' ? a.ask?.question : undefined,
     latestActivity: a.state === 'failed' ? undefined : a.step, evidence: a.state === 'failed' ? a.reason : undefined,
   });

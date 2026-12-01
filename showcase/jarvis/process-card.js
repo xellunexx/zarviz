@@ -62,6 +62,11 @@
     const chips = [];
     if (a.lane) chips.push({ text: String(a.lane) });
     chips.push({ text: `id: ${a.id}` });
+    if (a.provider || a.route) {
+      const routeText = a.provider && a.route ? `${a.provider} via ${a.route}` : String(a.provider || a.route);
+      const misroute = String(a.provider || '').toLowerCase() === 'anthropic' && String(a.route || '').toLowerCase() === 'api';
+      chips.push({ text: `route: ${routeText}`, ...(misroute ? { warn: true, title: 'Forbidden metered Anthropic API route' } : {}) });
+    }
     if (a.model) chips.push({ text: `model: ${a.model}${a.effort ? ` ${a.effort}` : ''}` });
     if (a.exitCode != null) chips.push({ text: `exit: ${a.exitCode}` });
     if (a.projectDir) chips.push({ text: String(a.projectDir), title: String(a.projectDir) });
@@ -103,6 +108,7 @@
     if (!a) return '';
     const lines = [
       `${a.name} (${a.lane}) — ${stateLabel(a)} · ${formatElapsed(elapsedMs)}`,
+      a.provider || a.route ? `Route: ${[a.provider, a.route].filter(Boolean).join(' via ')}` : '',
       a.model ? `Model: ${a.model}${a.effort ? ` (${a.effort})` : ''}` : '',
       a.projectDir ? `Project: ${a.projectDir}` : '',
       a.evidence ? `Evidence: ${a.evidence}` : a.latestActivity ? `Activity: ${a.latestActivity}` : '',
@@ -157,6 +163,7 @@
 .pcard-elapsed { font-size: 10px; color: var(--ink-3); flex: none; font-variant-numeric: tabular-nums; }
 .pcard-meta { display: flex; flex-wrap: wrap; gap: 5px; }
 .pcard-chip { font-size: 10px; color: var(--ink-2); background: rgba(120, 255, 226, .06); border: 1px solid rgba(120, 255, 226, .16); border-radius: 5px; padding: 2px 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pcard-chip.warn { color: var(--err); background: var(--err-bg); border-color: var(--err-line); font-weight: 700; }
 /* The lines box: the first eight lines, and no scrollbar of its own. A click (or Enter / Space) opens it to every
    line and folds it again; a mark in its corner says there is more, or that it can be folded. */
 .pcard-evidence {
@@ -241,7 +248,7 @@
 
     const meta = mk('div', 'pcard-meta');
     for (const c of m.chips) {
-      const chip = mk('span', 'pcard-chip', c.text);
+      const chip = mk('span', c.warn ? 'pcard-chip warn' : 'pcard-chip', c.text);
       if (c.title) chip.title = c.title;
       meta.append(chip);
     }

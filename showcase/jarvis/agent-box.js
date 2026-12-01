@@ -587,7 +587,8 @@
         const name = mk('span', 'agb-name', a.name);
         name.title = `${a.name} (${a.id})`;
         const lane = mk('span', 'agb-lane', a.lane);
-        lane.title = a.lane;
+        const routeHint = [a.provider, a.model, a.route].filter(Boolean).join(' · ');
+        lane.title = routeHint ? `${a.lane} — ${routeHint}` : a.lane;
         const pill = mk('span', pillClassFor(a), stateLabel(a));
         const elap = mk('span', 'agb-elapsed', formatElapsed(liveElapsedFor(a)));
         elap.dataset.elapsedId = a.id;

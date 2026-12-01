@@ -266,7 +266,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1440,18 +1440,19 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     }, {
       name: 'run_agent_policy',
-      description: 'Launch an operator-approved local agent CLI policy directly with its fixed argument array (no shell quoting) in a validated local project folder. Routine local launches run without repeated confirmation and record full audit evidence. Never overrides project folder gates, sacred/read-only paths, secrets protections, destructive-command blocks, or remote/VM approval requirements. Set dry_run: true to preview the validated argv without executing.',
+      description: 'Launch an operator-approved local agent CLI policy directly with its fixed argument array (no shell quoting) in a validated local project folder. Every launch mints a run.json artifact atomically at birth so the lane appears immediately as a live card and ledger entry, and updates on exit. Set detached: true to start a background Windows job-object lane through embedded AgentOps and return runId immediately. Set dry_run: true to preview the validated argv without executing.',
       parameters: z.object({
         id: z.string().min(1).max(64),
         cwd: z.string().min(1).max(500),
         prompt: z.string().min(1).max(64_000),
         dry_run: z.boolean().optional(),
+        detached: z.boolean().optional(),
         timeout_ms: z.number().int().min(1000).max(600_000).optional(),
         require_confirm: z.boolean().optional(),
       }),
       executionMode: 'sequential',
       timeoutMs: 610_000,
-      execute: async ({ id, cwd: givenCwd, prompt, dry_run = false, timeout_ms, require_confirm = false }, ctx) => {
+      execute: async ({ id, cwd: givenCwd, prompt, dry_run = false, detached = false, timeout_ms, require_confirm = false }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
         const resolvedTarget = at(givenCwd);
         let auth = agentPolicies.authorizeLaunch({
@@ -1530,6 +1531,36 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             policyDigest: auth.policy.approval.policyDigest,
           }, null, 2);
         }
+        // Detached background CLI lane through embedded AgentOps (mints run.json atomically under Windows job object).
+        if (detached && agentOps?.availability?.().ok) {
+          const launched = await agentOps.launch({
+            agentId: auth.policy.id,
+            cwd: auth.resolvedCwd,
+            prompt,
+            launchId: auth.launchId,
+          });
+          agentPolicies.recordLaunchResult({
+            launchId: auth.launchId,
+            id: auth.policy.id,
+            actor: policyActor,
+            ok: !!launched.ok,
+            exitCode: launched.ok ? 0 : (launched.exitCode ?? 1),
+            durationMs: 0,
+            error: launched.ok ? null : launched.error,
+          });
+          if (!launched.ok) throw new Error(`Policy "${auth.policy.id}" detached launch ${auth.launchId} failed: ${launched.error}`);
+          try { agentMonitor?.poll({ forceEmit: true }); } catch {}
+          return JSON.stringify({
+            launched: true,
+            detached: true,
+            launchId: auth.launchId,
+            runId: launched.runId,
+            runDir: launched.runDir,
+            runnerPid: launched.runnerPid,
+            status: launched.status,
+          }, null, 2);
+        }
+        const effectiveRunsDir = agentRunsDir || agentOps?.runsDir || agentMonitor?.runsDir || '';
         const res = await runPolicyLaunch({
           executable: auth.resolvedExecutable,
           argv: auth.argv,
@@ -1538,6 +1569,10 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
           signal: ctx?.signal,
           launchId: auth.launchId,
           policyId: auth.policy.id,
+          policy: auth.policy,
+          prompt,
+          runsDir: effectiveRunsDir,
+          onRunChange: () => { try { agentMonitor?.poll({ forceEmit: true }); } catch {} },
         });
         agentPolicies.recordLaunchResult({
           launchId: auth.launchId,

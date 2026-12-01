@@ -10,11 +10,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isQuota, limitFrom } from './limits.mjs';
+import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
 
 export const DEFAULT_STALE_NO_OUTPUT_MS = 5 * 60_000;
 export const DEFAULT_STALE_IDLE_MS = 10 * 60_000;
 export const DEFAULT_START_GRACE_MS = 20_000;
 export const DEFAULT_RECENT_WINDOW_MS = 24 * 3600_000;
+export const DEFAULT_RECENT_FINISH_GRACE_MS = 10 * 60_000;
 const MAX_TAIL_BYTES = 32 * 1024;
 const MAX_MARKER_BYTES = 8 * 1024;
 const MAX_STORED_ACKS = 200;
@@ -222,12 +224,44 @@ function markerSummary(marker) {
   return oneLine(useful.replace(/^[-*#>\s]+/, ''), 160);
 }
 
+/** Infers canonical provider + route for an external CLI run record. */
+export function inferExternalRouting(agent, meta = null) {
+  const id = String(agent || meta?.agent || 'cli').trim().toLowerCase();
+  let provider = typeof meta?.provider === 'string' && meta.provider.trim() ? meta.provider.trim().toLowerCase() : '';
+  let route = typeof meta?.route === 'string' && meta.route.trim() ? meta.route.trim().toLowerCase() : '';
+  if (!provider || !route) {
+    if (/^(agy|gemini)/.test(id)) { provider ||= 'google'; route ||= 'agy-cli'; }
+    else if (/^devin/.test(id)) { provider ||= 'devin'; route ||= 'devin-cli'; }
+    else if (/^claude/.test(id)) { provider ||= 'anthropic'; route ||= 'claude-cli'; }
+    else if (/^codex/.test(id)) { provider ||= 'openai'; route ||= 'codex-cli'; }
+    else if (/^agentops-test/.test(id)) { provider ||= 'local'; route ||= 'agentops-test'; }
+    else { provider ||= id || 'cli'; route ||= 'cli'; }
+  }
+  return { provider, route };
+}
+
+function checkPidWithIdentity(pid, startTicks, isPidAlive, startsMap, notAfterMs) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return { alive: false, reused: false, identity: 'gone' };
+  if (!isPidAlive(n)) return { alive: false, reused: false, identity: 'gone' };
+  if (!startsMap || typeof startsMap.get !== 'function' || !startsMap.has(n)) {
+    return { alive: true, reused: false, identity: 'unverified' };
+  }
+  const osStart = startsMap.get(n);
+  const recorded = filetimeToMs(startTicks);
+  const id = identityOf(osStart, recorded != null ? { startedAt: recorded } : { notAfter: Number.isFinite(notAfterMs) && notAfterMs > 0 ? notAfterMs : null });
+  if (id === 'mismatch') return { alive: false, reused: true, identity: 'mismatch' };
+  return { alive: true, reused: false, identity: id };
+}
+
 /**
  * Inspects a single external AgentOps run folder (strictly read-only) and classifies its measured state.
  */
 export function inspectExternalRun(runDir, meta, {
   now = Date.now(),
   isPidAlive = defaultIsPidAlive,
+  processStarts = null,
+  stoppable = false,
   staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
   staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
@@ -247,9 +281,14 @@ export function inspectExternalRun(runDir, meta, {
   let runJsonMtime = 0;
   try { runJsonMtime = Math.trunc(fs.statSync(path.join(runDir, 'run.json')).mtimeMs); } catch {}
 
-  const childRunning = meta.processId ? !!isPidAlive(meta.processId) : false;
-  const runnerRunning = meta.runnerPid ? !!isPidAlive(meta.runnerPid) : false;
+  const childCheck = checkPidWithIdentity(meta.processId, meta.processStartTicks, isPidAlive, processStarts, runJsonMtime);
+  const runnerCheck = checkPidWithIdentity(meta.runnerPid, meta.runnerStartTicks, isPidAlive, processStarts, runJsonMtime);
+  const childRunning = childCheck.alive;
+  const runnerRunning = runnerCheck.alive;
   const pidAlive = childRunning || runnerRunning;
+  const pidReused = !pidAlive && (childCheck.reused || runnerCheck.reused);
+  const pidIdentity = childCheck.alive ? childCheck.identity : runnerCheck.alive ? runnerCheck.identity : (pidReused ? 'mismatch' : 'gone');
+  const routing = inferExternalRouting(agent, meta);
 
   const createdAt = parseTimestamp(meta.createdAt) ?? runJsonMtime ?? now;
   const startedAt = parseTimestamp(meta.startedAt) ?? createdAt;
@@ -347,7 +386,7 @@ export function inspectExternalRun(runDir, meta, {
     attentionKind = null;
     latestActivity = oneLine(meta.reason || latestLogLine || 'Stopped', 140);
     evidence = latestActivity;
-  } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'runner-error' || rawStatus === 'crashed' || (exitCode != null && exitCode !== 0)) {
+  } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'runner-error' || rawStatus === 'runner-lost' || rawStatus === 'launch-error' || rawStatus === 'crashed' || (exitCode != null && exitCode !== 0)) {
     active = false;
     needsAttention = true;
     effectiveStatus = 'failed';
@@ -417,8 +456,8 @@ export function inspectExternalRun(runDir, meta, {
         state = 'failed';
         attentionKind = 'failed';
         attentionSeverity = SEVERITY_FOR.failed;
-        evidence = oneLine(stderr.lines.at(-1) || stdout.lines.at(-1) || 'Process exited without completion marker', 180);
-        dedupeDetail = 'failed';
+        evidence = oneLine(stderr.lines.at(-1) || stdout.lines.at(-1) || (pidReused ? 'Process exited (PID reused by a newer process)' : 'Process exited without completion marker'), 180);
+        dedupeDetail = pidReused ? 'pid-reused' : 'failed';
       }
       latestActivity = evidence;
     } else {
@@ -505,18 +544,23 @@ export function inspectExternalRun(runDir, meta, {
     stderrBytes: stderr.bytes,
     hasDoneMarker: doneMarker.exists,
     hasBlockedMarker: blockedMarker.exists,
+    provider: routing.provider,
+    route: routing.route,
     model: meta.model ?? null,
     effort: meta.effort ?? null,
     permissionProfile: meta.permissionProfile ?? null,
     projectDir: meta.projectDir ?? null,
     runDir,
+    runJsonMtime,
     processId: meta.processId ?? null,
     runnerPid: meta.runnerPid ?? null,
     childRunning,
     runnerRunning,
     pidAlive,
+    pidReused,
+    pidIdentity,
     exitCode,
-    canStop: false,
+    canStop: !!stoppable && active,
     canAnswer: false,
     askQuestion: null,
     canOpenFolder: true,
@@ -647,8 +691,10 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
     stderrBytes: 0,
     hasDoneMarker: rawState === 'done',
     hasBlockedMarker: rawState === 'waiting',
+    provider: a.model?.provider ?? null,
+    route: a.model?.route ?? null,
     model: a.model?.model ?? null,
-    effort: null,
+    effort: a.model?.effort ?? null,
     permissionProfile: null,
     projectDir: a.project ?? a.dir ?? null,
     runDir: a.dir ?? null,
@@ -774,29 +820,55 @@ function buildCompactSummary({ activeCount, unreadCount, attentionCount, agents 
  */
 export function createAgentMonitor({
   runsDir = '',
+  extraRunsDirs = [],
   agentOpsRoot = '',
+  canStopRuns = () => false,
   internalAgents = () => [],
   stateFile = '',
   onUpdate = () => {},
   onNotification = () => {},
   log = () => {},
   isPidAlive = defaultIsPidAlive,
+  processStarts = undefined,
   now = () => Date.now(),
   staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
   staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
   recentWindowMs = DEFAULT_RECENT_WINDOW_MS,
+  recentFinishGraceMs = DEFAULT_RECENT_FINISH_GRACE_MS,
   alertOnBaselineTerminal = false,
 } = {}) {
   const launchAt = now();
   const rootDir = agentOpsRoot || (runsDir ? path.dirname(runsDir) : '');
+  const scanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const ackedKeys = new Set();
   const reportedKeys = new Set();
   const eventsByKey = new Map(); // dedupeKey -> event
+  // Non-blocking OS process start-time cache for PID-reuse protection (Map(pid -> startMs)).
+  // Deterministic tests can pass a Map directly or a sync/async function via `processStarts`.
+  const resolvedStartsSource = processStarts !== undefined ? processStarts : (isPidAlive === defaultIsPidAlive ? systemStarts : null);
+  let cachedStarts = resolvedStartsSource instanceof Map ? resolvedStartsSource : new Map();
+  let startsRefreshing = false;
   let initialized = false;
   let lastAgents = [];
   let lastDashboard = { available: false, mode: null, liveRunning: false, dataUpdatedAt: null, liveUrl: null, staticHtmlPath: null };
   let lastEmitSig = '';
+
+  function refreshProcessStarts(pids) {
+    if (typeof resolvedStartsSource !== 'function' || startsRefreshing) return;
+    const ask = [...new Set(pids)].filter((p) => Number.isInteger(p) && p > 0 && isPidAlive(p));
+    if (!ask.length) return;
+    startsRefreshing = true;
+    Promise.resolve().then(() => resolvedStartsSource(ask)).then((got) => {
+      if (got instanceof Map) {
+        let changed = false;
+        for (const [k, v] of got.entries()) {
+          if (cachedStarts.get(k) !== v) { cachedStarts.set(k, v); changed = true; }
+        }
+        if (changed) { try { poll({ forceEmit: false }); } catch {} }
+      }
+    }).catch(() => {}).finally(() => { startsRefreshing = false; });
+  }
 
   // Load persisted acknowledgement keys from Jarvis's own Data dir (never touches external runsDir).
   if (stateFile) {
@@ -818,32 +890,48 @@ export function createAgentMonitor({
   }
 
   function scanExternalRuns(t) {
-    if (!runsDir) return [];
-    let entries;
-    try {
-      entries = fs.readdirSync(runsDir, { withFileTypes: true });
-    } catch {
-      return [];
-    }
+    if (!scanDirs.length) return [];
+    const seen = new Set();
     const out = [];
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const runDir = path.join(runsDir, ent.name);
-      const meta = readJsonSafe(path.join(runDir, 'run.json'));
-      if (!meta) continue;
-      const inspected = inspectExternalRun(runDir, meta, {
-        now: t,
-        isPidAlive,
-        staleNoOutputMs,
-        staleIdleMs,
-        startGraceMs,
-      });
-      if (!inspected) continue;
-      // Keep all active runs and terminal runs within the recent window.
-      const ref = inspected.endedAt ?? inspected.lastActivityAt ?? inspected.startedAt ?? t;
-      if (!inspected.active && t - ref > recentWindowMs) continue;
-      out.push(inspected);
+    const livePids = [];
+    const startsMap = resolvedStartsSource instanceof Map ? resolvedStartsSource : cachedStarts;
+    for (const dir of scanDirs) {
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const runDir = path.join(dir, ent.name);
+        const meta = readJsonSafe(path.join(runDir, 'run.json'));
+        if (!meta) continue;
+        const runKey = String(meta.runId || ent.name);
+        if (seen.has(runKey)) continue;
+        seen.add(runKey);
+        const inspected = inspectExternalRun(runDir, meta, {
+          now: t,
+          isPidAlive,
+          processStarts: startsMap,
+          stoppable: !!canStopRuns(runDir),
+          staleNoOutputMs,
+          staleIdleMs,
+          startGraceMs,
+        });
+        if (!inspected) continue;
+        if (inspected.active) {
+          for (const p of [Number(meta.processId), Number(meta.runnerPid)]) {
+            if (Number.isInteger(p) && p > 0) livePids.push(p);
+          }
+        }
+        // Keep all active runs and terminal runs within the recent window.
+        const ref = inspected.endedAt ?? inspected.lastActivityAt ?? inspected.startedAt ?? t;
+        if (!inspected.active && t - ref > recentWindowMs) continue;
+        out.push(inspected);
+      }
     }
+    if (livePids.length) refreshProcessStarts(livePids);
     return out;
   }
 
@@ -876,9 +964,14 @@ export function createAgentMonitor({
       }
 
       const terminalTime = ag.endedAt ?? ag.lastActivityAt ?? ag.startedAt ?? t;
-      const isHistoricalBaseline = isInitial && !alertOnBaselineTerminal && !ag.active && terminalTime < launchAt;
+      // Recently finished (or freshly retro-registered) external runs within recentFinishGraceMs of boot stay visible
+      // in the monitor UI until acknowledged, without re-announcing historical completions aloud in chat.
+      const freshExternalFinishAtBoot = isInitial && !alertOnBaselineTerminal && !ag.active && ag.source === 'external'
+        && ag.state === 'finished' && recentFinishGraceMs > 0
+        && Math.max(0, launchAt - Math.max(terminalTime, ag.runJsonMtime || 0)) <= recentFinishGraceMs;
+      const isHistoricalBaseline = isInitial && !alertOnBaselineTerminal && !ag.active && terminalTime < launchAt && !freshExternalFinishAtBoot;
       const alreadyAcked = isHistoricalBaseline || ackedKeys.has(dedupeKey);
-      const alreadyReported = isHistoricalBaseline || reportedKeys.has(dedupeKey);
+      const alreadyReported = isHistoricalBaseline || freshExternalFinishAtBoot || reportedKeys.has(dedupeKey);
 
       const evt = {
         id: dedupeKey,
@@ -966,12 +1059,16 @@ export function createAgentMonitor({
         evidence: ag.evidence,
         stdoutTail: ag.stdoutTail,
         stderrTail: ag.stderrTail,
+        provider: ag.provider ?? null,
+        route: ag.route ?? null,
         model: ag.model,
         effort: ag.effort,
         projectDir: ag.projectDir,
         runDir: ag.runDir,
         exitCode: ag.exitCode,
         pidAlive: ag.pidAlive,
+        pidReused: !!ag.pidReused,
+        pidIdentity: ag.pidIdentity ?? null,
         canStop: ag.canStop,
         canAnswer: ag.canAnswer,
         askQuestion: ag.askQuestion,
@@ -1019,7 +1116,7 @@ export function createAgentMonitor({
     return JSON.stringify({
       summary: snap.summary,
       dashboard: snap.dashboard,
-      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
+      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.provider ?? '', a.route ?? '', a.model ?? '', a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
       notifications: snap.notifications.map((n) => [n.id, n.acknowledged, n.summary]),
     });
   }
@@ -1119,14 +1216,16 @@ export function createAgentMonitor({
    * until an agent or notification genuinely changes.
    */
   function liveText() {
+    const t = now();
     const ext = lastAgents.filter((a) => a.source === 'external');
     const unread = [...eventsByKey.values()].filter((e) => !e.acknowledged);
     if (!ext.length && !unread.length) return '';
     const lines = [];
-    const shownExt = ext.filter((a) => a.active || a.needsAttention || unread.some((u) => u.agentId === a.id)).slice(0, 8);
+    const shownExt = ext.filter((a) => a.active || a.needsAttention || unread.some((u) => u.agentId === a.id) || (a.state === 'finished' && t - (a.endedAt ?? a.lastActivityAt ?? 0) < 2 * 3600_000)).slice(0, 8);
     for (const a of shownExt) {
       const start = a.startedAt ? ` started ${clockHHMM(a.startedAt)}` : '';
-      const model = a.model ? ` [${a.model}]` : '';
+      const routeTag = a.provider || a.route ? `${a.provider || ''}${a.provider && a.route ? '/' : ''}${a.route || ''}` : '';
+      const model = a.model || routeTag ? ` [${[a.model, routeTag].filter(Boolean).join(' · ')}]` : '';
       const attn = a.attentionKind ? ` (attention: ${a.attentionKind})` : '';
       lines.push(`- ${a.id} "${a.name}" (${a.lane}${model}${start}): ${a.state}${attn} — ${oneLine(a.latestActivity || a.evidence || a.state, 120)}`);
     }
@@ -1163,6 +1262,8 @@ export function createAgentMonitor({
         runnerRunning: r.runnerRunning,
         exitCode: r.exitCode,
         projectDir: r.projectDir,
+        provider: r.provider ?? null,
+        route: r.route ?? null,
         model: r.model,
         effort: r.effort,
         permissionProfile: r.permissionProfile,

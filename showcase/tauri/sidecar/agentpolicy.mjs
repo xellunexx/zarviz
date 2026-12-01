@@ -66,9 +66,13 @@ const TRAVERSAL_RE = /(^|[\\/])\.\.([\\/]|$)/;
 const CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const MULTILINE_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
+export const PROMPT_TRANSPORTS = Object.freeze(['prompt-file', 'single-argument', 'stdin']);
+const TRANSPORT_SET = new Set(PROMPT_TRANSPORTS);
+export const AGENTOPS_ROOT_TOKEN = '{{AGENTOPS_ROOT}}';
+
 const ALLOWED_INPUT_KEYS = new Set([
-  'id', 'displayName', 'executable', 'model', 'fallbackModel', 'effort',
-  'permissionProfile', 'prefixArgs', 'fixedArgs', 'scopeNote', 'notes', 'testOnly', 'importedFrom',
+  'id', 'displayName', 'executable', 'provider', 'route', 'model', 'fallbackModel', 'effort',
+  'permissionProfile', 'promptTransport', 'versionMeasured', 'prefixArgs', 'fixedArgs', 'scopeNote', 'notes', 'testOnly', 'importedFrom',
 ]);
 const ALLOWED_STORED_KEYS = new Set([...ALLOWED_INPUT_KEYS, 'approval', 'createdAt', 'updatedAt']);
 
@@ -120,12 +124,56 @@ function isPlainObject(v) {
     && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 }
 
+/** True for a runnable file, including Windows Store app-execution aliases (e.g. WindowsApps\pwsh.exe). */
+export function isRunnableFile(file, { platform = process.platform, fsImpl = fs } = {}) {
+  try {
+    return fsImpl.statSync(file).isFile();
+  } catch (e) {
+    if (!isWin(platform) || (e?.code !== 'EACCES' && e?.code !== 'EPERM') || !/\.exe$/i.test(String(file))) return false;
+    try { return fsImpl.lstatSync(file).isSymbolicLink(); } catch { return false; }
+  }
+}
+
+/** Resolves `{{AGENTOPS_ROOT}}\<rel>` inside the embedded AgentOps code directory. */
+export function resolveAgentOpsRootToken(arg, agentOpsRoot) {
+  const a = String(arg ?? '');
+  if (!a.includes(AGENTOPS_ROOT_TOKEN)) return { used: false, value: a, problem: null };
+  if (!a.startsWith(AGENTOPS_ROOT_TOKEN) || a.split(AGENTOPS_ROOT_TOKEN).length - 1 !== 1) {
+    return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} must be the start of the argument and appear once.` };
+  }
+  const rest = a.slice(AGENTOPS_ROOT_TOKEN.length);
+  if (!/^[\\/][^\\/]/.test(rest)) return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} must be followed by a relative path.` };
+  if (rest.includes('{{') || TRAVERSAL_RE.test(rest)) return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} path is invalid.` };
+  const root = String(agentOpsRoot ?? '').trim();
+  if (!root || !isAbsPath(root)) return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} requires embedded AgentOps.` };
+  return { used: true, value: nodePath.join(root, rest.slice(1)), problem: null };
+}
+
+/** Canonical provider + route for a CLI policy; strictly forbids metered Anthropic API (`anthropic` + `api`). */
+export function canonicalRouteForPolicy(policy) {
+  const id = String(policy?.id ?? policy?.agent ?? 'cli').trim().toLowerCase();
+  let provider = typeof policy?.provider === 'string' ? policy.provider.trim().toLowerCase() : '';
+  let route = typeof policy?.route === 'string' ? policy.route.trim().toLowerCase() : '';
+  if (!provider || !route) {
+    if (/^(agy|gemini)/.test(id)) { provider ||= 'google'; route ||= 'agy-cli'; }
+    else if (/^devin/.test(id)) { provider ||= 'devin'; route ||= 'devin-cli'; }
+    else if (/^claude/.test(id)) { provider ||= 'anthropic'; route ||= 'claude-cli'; }
+    else if (/^codex/.test(id)) { provider ||= 'openai'; route ||= 'codex-cli'; }
+    else if (/^agentops-test/.test(id)) { provider ||= 'local'; route ||= 'agentops-test'; }
+    else { provider ||= id || 'cli'; route ||= 'cli'; }
+  }
+  if (provider === 'anthropic' && route === 'api') {
+    throw new Error('Metered Anthropic API route (provider=anthropic, route=api) is forbidden in all launcher paths.');
+  }
+  return { provider, route };
+}
+
 /** Resolves an executable (absolute path or bare command on PATH) to a verified file path, or null. */
-export function resolvePolicyExecutable(executable, { env = process.env, platform = process.platform } = {}) {
+export function resolvePolicyExecutable(executable, { env = process.env, platform = process.platform, fsImpl = fs } = {}) {
   const s = String(executable ?? '').trim();
   if (!s || SHELL_META_RE.test(s) || TRAVERSAL_RE.test(s)) return null;
   if (isAbsPath(s)) {
-    try { return fs.statSync(s).isFile() ? nodePath.resolve(s) : null; } catch { return null; }
+    return isRunnableFile(s, { platform, fsImpl }) ? nodePath.resolve(s) : null;
   }
   if (!BARE_EXE_RE.test(s)) return null;
   const pathVal = String(env.PATH ?? env.Path ?? '');
@@ -137,7 +185,7 @@ export function resolvePolicyExecutable(executable, { env = process.env, platfor
   for (const dir of dirs) {
     for (const ext of exts) {
       const full = nodePath.join(dir, s + ext);
-      try { if (fs.statSync(full).isFile()) return nodePath.resolve(full); } catch {}
+      if (isRunnableFile(full, { platform, fsImpl })) return nodePath.resolve(full);
     }
   }
   return null;
@@ -185,10 +233,14 @@ export function computePolicyDigest(policy) {
     id: policy.id,
     displayName: policy.displayName,
     executable: policy.executable,
+    ...(policy.provider ? { provider: policy.provider } : {}),
+    ...(policy.route ? { route: policy.route } : {}),
     model: policy.model ?? null,
     fallbackModel: policy.fallbackModel ?? null,
     effort: policy.effort ?? null,
     permissionProfile: policy.permissionProfile,
+    ...(policy.promptTransport ? { promptTransport: policy.promptTransport } : {}),
+    ...(policy.versionMeasured ? { versionMeasured: policy.versionMeasured } : {}),
     prefixArgs: Array.isArray(policy.prefixArgs) ? policy.prefixArgs : [],
     fixedArgs: Array.isArray(policy.fixedArgs) ? policy.fixedArgs : [],
     scopeNote: policy.scopeNote,
@@ -214,6 +266,7 @@ function extractShellScript(exeBase, allArgs) {
  */
 export function validatePolicyInput(raw, {
   home = os.homedir(),
+  agentOpsRoot = null,
   checkExecutableExists = false,
   resolveExecutable = resolvePolicyExecutable,
   allowExtraStoredFields = false,
@@ -272,6 +325,33 @@ export function validatePolicyInput(raw, {
         errors.push(`executable not found on disk or PATH: ${exeTrim}`);
       }
     }
+  }
+
+  // provider / route / promptTransport / versionMeasured (optional)
+  let provider = undefined;
+  if (raw.provider !== undefined && raw.provider !== null) {
+    if (typeof raw.provider !== 'string' || !EFFORT_RE.test(raw.provider.trim())) errors.push('provider must be 1-32 letters, digits, dashes, or underscores (or null).');
+    else provider = raw.provider.trim().toLowerCase();
+  }
+  let route = undefined;
+  if (raw.route !== undefined && raw.route !== null) {
+    if (typeof raw.route !== 'string' || !EFFORT_RE.test(raw.route.trim())) errors.push('route must be 1-32 letters, digits, dashes, or underscores (or null).');
+    else route = raw.route.trim().toLowerCase();
+  }
+  if (provider === 'anthropic' && route === 'api') {
+    errors.push('Metered Anthropic API route (provider=anthropic, route=api) is forbidden in all launcher paths.');
+  }
+  let promptTransport = undefined;
+  if (raw.promptTransport !== undefined && raw.promptTransport !== null) {
+    if (typeof raw.promptTransport !== 'string' || !TRANSPORT_SET.has(raw.promptTransport)) {
+      errors.push(`promptTransport must be one of: ${PROMPT_TRANSPORTS.join(', ')}.`);
+    } else promptTransport = raw.promptTransport;
+  }
+  let versionMeasured = undefined;
+  if (raw.versionMeasured !== undefined && raw.versionMeasured !== null) {
+    if (typeof raw.versionMeasured !== 'string' || !raw.versionMeasured.trim() || raw.versionMeasured.length > 80 || MULTILINE_CONTROL_RE.test(raw.versionMeasured)) {
+      errors.push('versionMeasured must be a non-empty single-line string (max 80 chars) or null.');
+    } else versionMeasured = raw.versionMeasured.trim();
   }
 
   // model / fallbackModel / effort
@@ -357,7 +437,9 @@ export function validatePolicyInput(raw, {
     if (neverWhy) errors.push(neverWhy);
 
     if (exeBase && SHELLS.has(exeBase)) {
-      const { scriptPath, scriptIndex } = extractShellScript(exeBase, allArgs);
+      const { scriptPath: rawScriptPath, scriptIndex } = extractShellScript(exeBase, allArgs);
+      const tokenRes = rawScriptPath ? resolveAgentOpsRootToken(rawScriptPath, agentOpsRoot) : { used: false, value: '', problem: null };
+      const scriptPath = tokenRes.used ? tokenRes.value : rawScriptPath;
       const shellOwnArgs = scriptIndex >= 0 ? allArgs.slice(0, scriptIndex) : allArgs;
       const isNodeLike = exeBase === 'node' || exeBase === 'perl' || exeBase === 'ruby';
       const hasInlineFlag = shellOwnArgs.some((a) => {
@@ -367,7 +449,9 @@ export function validatePolicyInput(raw, {
       if (hasInlineFlag) {
         errors.push(`Shell wrapper "${exeBase}" cannot use inline-code or encoded-command execution flags; use an explicit -File script path.`);
       }
-      if (!scriptPath || !isAbsPath(scriptPath)) {
+      if (tokenRes.used && tokenRes.problem) {
+        errors.push(tokenRes.problem);
+      } else if (!scriptPath || !isAbsPath(scriptPath)) {
         errors.push(`Shell wrapper "${exeBase}" requires an explicit absolute script path (e.g. -File <abs-path>).`);
       } else if (TRAVERSAL_RE.test(scriptPath)) {
         errors.push('Shell wrapper script path must not contain path traversal (..).');
@@ -427,10 +511,14 @@ export function validatePolicyInput(raw, {
     id: raw.id.trim(),
     displayName: raw.displayName.trim(),
     executable: exeTrim,
+    ...(provider !== undefined ? { provider } : {}),
+    ...(route !== undefined ? { route } : {}),
     model,
     fallbackModel,
     effort,
     permissionProfile: raw.permissionProfile,
+    ...(promptTransport !== undefined ? { promptTransport } : {}),
+    ...(versionMeasured !== undefined ? { versionMeasured } : {}),
     prefixArgs,
     fixedArgs,
     scopeNote: raw.scopeNote.trim().replace(/\s+/g, ' '),
@@ -444,8 +532,8 @@ export function validatePolicyInput(raw, {
 /**
  * Validates a persisted policy entry from disk, including approval metadata, timestamps, and tamper-evident digest.
  */
-export function validateStoredPolicy(raw, { home = os.homedir() } = {}) {
-  const base = validatePolicyInput(raw, { home, checkExecutableExists: false, allowExtraStoredFields: true });
+export function validateStoredPolicy(raw, { home = os.homedir(), agentOpsRoot = null } = {}) {
+  const base = validatePolicyInput(raw, { home, agentOpsRoot, checkExecutableExists: false, allowExtraStoredFields: true });
   if (!base.ok) return base;
   const errors = [];
 
@@ -496,7 +584,7 @@ export function validateStoredPolicy(raw, { home = os.homedir() } = {}) {
  * NEVER treats the external file's approval block as Jarvis operator approval: every candidate still
  * requires Jarvis's own strict validation and trusted operator approval before being persisted.
  */
-export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedir() } = {}) {
+export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedir(), agentOpsRoot = null } = {}) {
   if (!isPlainObject(raw)) return { ok: false, error: 'AgentOps registry must be a JSON object.' };
   if (raw.schemaVersion !== 1) return { ok: false, error: `Unsupported AgentOps schemaVersion: ${String(raw.schemaVersion)}.` };
   if (!isPlainObject(raw.agents)) return { ok: false, error: 'AgentOps registry is missing an "agents" object.' };
@@ -516,10 +604,14 @@ export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedi
       id,
       displayName: spec.displayName,
       executable: spec.executable,
+      ...(spec.provider !== undefined ? { provider: spec.provider } : {}),
+      ...(spec.route !== undefined ? { route: spec.route } : {}),
       model: spec.model ?? null,
       fallbackModel: spec.fallbackModel ?? null,
       effort: spec.effort ?? null,
       permissionProfile: spec.permissionProfile,
+      ...(spec.promptTransport !== undefined ? { promptTransport: spec.promptTransport } : {}),
+      ...(spec.versionMeasured !== undefined ? { versionMeasured: spec.versionMeasured } : {}),
       prefixArgs: spec.prefixArgs ?? [],
       fixedArgs: spec.fixedArgs,
       scopeNote: typeof spec.scopeNote === 'string' && spec.scopeNote.trim() ? spec.scopeNote : registryScope,
@@ -527,7 +619,7 @@ export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedi
       testOnly: spec.testOnly ?? false,
       importedFrom: sourcePath ? String(sourcePath) : null,
     };
-    const v = validatePolicyInput(candidateInput, { home, checkExecutableExists: false });
+    const v = validatePolicyInput(candidateInput, { home, agentOpsRoot, checkExecutableExists: false });
     if (v.ok) candidates.push({ ...v.policy, highAutomation: v.highAutomation });
     else invalid.push({ id, errors: v.errors });
   }
@@ -535,12 +627,16 @@ export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedi
 }
 
 /** Builds the exact process argument array from an approved policy and prompt (never shell-concatenated). */
-export function buildPolicyArgv(policy, prompt) {
+export function buildPolicyArgv(policy, prompt, { agentOpsRoot = null, promptFile = '' } = {}) {
   const p = String(prompt ?? '');
-  const prefix = Array.isArray(policy.prefixArgs) ? policy.prefixArgs.map(String) : [];
-  const fixed = Array.isArray(policy.fixedArgs) ? policy.fixedArgs.map(String) : [];
+  const pf = String(promptFile ?? '');
+  const resolveToken = (arg) => resolveAgentOpsRootToken(arg, agentOpsRoot).value;
+  const prefix = Array.isArray(policy.prefixArgs) ? policy.prefixArgs.map((a) => resolveToken(String(a))) : [];
+  const fixed = Array.isArray(policy.fixedArgs) ? policy.fixedArgs.map((a) => resolveToken(String(a))) : [];
   let replaced = false;
   const expanded = fixed.map((arg) => {
+    if (arg === '{{PROMPT_FILE}}' && pf) { replaced = true; return pf; }
+    if (arg.includes('{{PROMPT_FILE}}') && pf) { replaced = true; return arg.split('{{PROMPT_FILE}}').join(pf); }
     if (arg === '{{PROMPT}}') { replaced = true; return p; }
     if (arg.includes('{{PROMPT}}')) { replaced = true; return arg.split('{{PROMPT}}').join(p); }
     return arg;
@@ -558,15 +654,17 @@ export function checkPolicyLaunch({
   cwd,
   prompt,
   home = os.homedir(),
+  agentOpsRoot = null,
   readOnly = [],
   resolveExecutable = resolvePolicyExecutable,
   requireConfirm = false,
 } = {}) {
-  const stored = validateStoredPolicy(policy, { home });
+  const stored = validateStoredPolicy(policy, { home, agentOpsRoot });
   if (!stored.ok) {
     return { level: BLOCK, reason: `Policy failed validation or integrity check: ${stored.errors.join(' ')}` };
   }
   const pol = stored.policy;
+  try { canonicalRouteForPolicy(pol); } catch (e) { return { level: BLOCK, reason: String(e?.message ?? e) }; }
 
   if (typeof cwd !== 'string' || !cwd.trim()) {
     return { level: BLOCK, reason: 'A local project folder (cwd) is required for a policy launch.' };
@@ -607,7 +705,8 @@ export function checkPolicyLaunch({
   }
   const exeBase = exeBaseName(pol.executable);
   if (SHELLS.has(exeBase)) {
-    const { scriptPath } = extractShellScript(exeBase, [...pol.prefixArgs, ...pol.fixedArgs]);
+    const { scriptPath: rawScriptPath } = extractShellScript(exeBase, [...pol.prefixArgs, ...pol.fixedArgs]);
+    const scriptPath = rawScriptPath ? resolveAgentOpsRootToken(rawScriptPath, agentOpsRoot).value : null;
     if (!scriptPath) return { level: BLOCK, reason: `Shell wrapper policy "${pol.id}" is missing its script path.` };
     try {
       if (!fs.statSync(scriptPath).isFile()) return { level: BLOCK, reason: `Policy wrapper script not found: ${scriptPath}` };
@@ -616,7 +715,7 @@ export function checkPolicyLaunch({
     }
   }
 
-  const argv = buildPolicyArgv(pol, prompt);
+  const argv = buildPolicyArgv(pol, prompt, { agentOpsRoot });
 
   if (requireConfirm) {
     return { level: 'confirm_required', reason: 'Explicit confirmation was requested for this launch.', resolvedCwd: folder.path, resolvedExecutable: resolvedExe, argv };
@@ -739,9 +838,36 @@ export function assertSanctionedDataPath(filePath, rootDir, label = 'policy stor
   return absFile;
 }
 
+/** Atomically writes a JSON artifact (`run.json`) via temp + fsync + rename so monitors never read partial JSON. */
+export function writeRunJsonAtomic(filePath, obj) {
+  fs.mkdirSync(nodePath.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  const payload = JSON.stringify(obj, null, 2) + '\n';
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+function makeLaneRunId(agentSlug) {
+  const clean = String(agentSlug || 'cli').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'cli';
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const rand = crypto.randomBytes(3).toString('hex').slice(0, 5);
+  return `${clean}-${stamp}-${rand}`;
+}
+
 /**
  * Spawns an approved policy CLI directly with `shell: false` and `stdin: 'ignore'` (never stalls waiting on stdin).
- * Returns `{ ok, exitCode, signal, stdout, stderr, durationMs, timedOut, aborted }`.
+ * When `runsDir` is supplied, atomically mints `<runsDir>/<runId>/run.json` at birth (with real `processId`,
+ * `stdoutPath`, `stderrPath`, `provider`, `route`, `model`, `effort`), streams logs in real time, and updates
+ * `status` / `exitCode` / `completedAt` atomically on exit.
+ * Returns `{ ok, exitCode, signal, stdout, stderr, durationMs, timedOut, aborted, runId?, runDir?, processId? }`.
  */
 export function executePolicyLaunch({
   executable,
@@ -752,6 +878,10 @@ export function executePolicyLaunch({
   signal = null,
   launchId = '',
   policyId = '',
+  policy = null,
+  prompt = '',
+  runsDir = '',
+  onRunChange = null,
   maxOutputChars = 64_000,
 } = {}) {
   const capTimeout = Math.max(1_000, Math.min(MAX_LAUNCH_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_LAUNCH_TIMEOUT_MS));
@@ -765,13 +895,98 @@ export function executePolicyLaunch({
     let aborted = false;
     let killTimer = null;
 
+    // Birth-time lane artifact registration when runsDir is configured.
+    let runId = null;
+    let runDir = null;
+    let runJsonPath = null;
+    let runMeta = null;
+    let outStream = null;
+    let errStream = null;
+    let effectiveArgv = Array.isArray(argv) ? [...argv] : [];
+    const routing = canonicalRouteForPolicy(policy ?? { id: policyId || 'cli' });
+
+    if (runsDir) {
+      runId = makeLaneRunId(policy?.id || policyId || 'cli');
+      runDir = nodePath.join(runsDir, runId);
+      runJsonPath = nodePath.join(runDir, 'run.json');
+      const stdoutPath = nodePath.join(runDir, 'stdout.log');
+      const stderrPath = nodePath.join(runDir, 'stderr.log');
+      const promptCopy = nodePath.join(runDir, 'prompt.txt');
+      try {
+        fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        if (prompt) fs.writeFileSync(promptCopy, String(prompt), { encoding: 'utf8', mode: 0o600 });
+        effectiveArgv = effectiveArgv.map((a) => (String(a).includes('{{PROMPT_FILE}}') ? String(a).split('{{PROMPT_FILE}}').join(promptCopy) : a));
+        fs.writeFileSync(nodePath.join(runDir, 'args.json'), JSON.stringify(effectiveArgv, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+        outStream = fs.createWriteStream(stdoutPath, { flags: 'w', mode: 0o600 });
+        errStream = fs.createWriteStream(stderrPath, { flags: 'w', mode: 0o600 });
+        const createdIso = new Date(t0).toISOString();
+        runMeta = {
+          runId,
+          agent: String(policy?.id || policyId || 'cli'),
+          displayName: String(policy?.displayName || policyId || 'CLI lane'),
+          status: 'created',
+          createdAt: createdIso,
+          startedAt: createdIso,
+          completedAt: null,
+          projectDir: cwd,
+          promptFile: prompt ? promptCopy : null,
+          executable,
+          runDir,
+          stdoutPath,
+          stderrPath,
+          runnerPid: process.pid,
+          processId: null,
+          exitCode: null,
+          permissionProfile: policy?.permissionProfile ?? null,
+          provider: routing.provider,
+          route: routing.route,
+          model: policy?.model ?? null,
+          effort: policy?.effort ?? null,
+          registeredVia: 'jarvis:run_agent_policy',
+        };
+        writeRunJsonAtomic(runJsonPath, runMeta);
+      } catch {
+        runMeta = null;
+      }
+    }
+
+    const updateRunMeta = (patch, phase) => {
+      if (!runMeta || !runJsonPath) return;
+      runMeta = { ...runMeta, ...patch };
+      try { writeRunJsonAtomic(runJsonPath, runMeta); } catch {}
+      try { onRunChange?.({ phase, runId, runDir, status: runMeta.status, processId: runMeta.processId, exitCode: runMeta.exitCode }); } catch {}
+    };
+
+    const closeStreams = () => {
+      try { outStream?.end(); } catch {}
+      try { errStream?.end(); } catch {}
+    };
+
     const finish = (res) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
       signal?.removeEventListener('abort', onAbort);
-      resolve({ ...res, stdout, stderr, durationMs: Date.now() - t0, timedOut, aborted });
+      closeStreams();
+      if (runMeta) {
+        const finalStatus = timedOut ? 'timeout' : aborted ? 'stopped' : res.ok ? 'completed' : 'failed';
+        updateRunMeta({
+          status: finalStatus,
+          exitCode: res.exitCode ?? null,
+          completedAt: new Date().toISOString(),
+          ...(res.error ? { error: res.error } : {}),
+        }, 'ended');
+      }
+      resolve({
+        ...res,
+        stdout,
+        stderr,
+        durationMs: Date.now() - t0,
+        timedOut,
+        aborted,
+        ...(runId ? { runId, runDir, processId: child?.pid ?? null } : {}),
+      });
     };
 
     const terminate = () => {
@@ -794,7 +1009,7 @@ export function executePolicyLaunch({
     };
 
     try {
-      child = spawn(executable, argv, {
+      child = spawn(executable, effectiveArgv, {
         cwd,
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -803,16 +1018,21 @@ export function executePolicyLaunch({
           ...env,
           ...(policyId ? { JARVIS_AGENT_POLICY_ID: policyId } : {}),
           ...(launchId ? { JARVIS_POLICY_LAUNCH_ID: launchId } : {}),
+          ...(runId ? { AGENTOPS_RUN_ID: runId, AGENTOPS_RUN_DIR: runDir } : {}),
         },
       });
     } catch (e) {
       return finish({ ok: false, exitCode: null, signal: null, error: String(e?.message ?? e) });
     }
 
+    if (runMeta) {
+      updateRunMeta({ status: 'running', processId: child.pid ?? null, startedAt: new Date().toISOString() }, 'started');
+    }
+
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (d) => { stdout = appendClipped(stdout, d); });
-    child.stderr?.on('data', (d) => { stderr = appendClipped(stderr, d); });
+    child.stdout?.on('data', (d) => { stdout = appendClipped(stdout, d); try { outStream?.write(d); } catch {} });
+    child.stderr?.on('data', (d) => { stderr = appendClipped(stderr, d); try { errStream?.write(d); } catch {} });
     child.on('error', (e) => finish({ ok: false, exitCode: null, signal: null, error: String(e?.message ?? e) }));
     child.on('close', (code, sig) => {
       const ok = !timedOut && !aborted && code === 0;
@@ -834,6 +1054,7 @@ export function createAgentPolicyStore({
   storeFile = null,
   auditFile = null,
   home = os.homedir(),
+  agentOpsRoot = null,
   operatorName = os.userInfo().username || 'operator',
   now = () => Date.now(),
   requestTtlMs = POLICY_REQUEST_TTL_MS,
@@ -923,7 +1144,7 @@ export function createAgentPolicyStore({
     const valid = [];
     const invalid = [];
     for (const [id, entry] of Object.entries(raw.policies)) {
-      const v = validateStoredPolicy(entry, { home });
+      const v = validateStoredPolicy(entry, { home, agentOpsRoot });
       if (v.ok && v.policy.id === id) {
         valid.push(v.policy);
       } else {
@@ -943,7 +1164,7 @@ export function createAgentPolicyStore({
     const raw = readStoreRaw();
     const entry = raw.policies[key];
     if (!entry) return null;
-    const v = validateStoredPolicy(entry, { home });
+    const v = validateStoredPolicy(entry, { home, agentOpsRoot });
     if (!v.ok || v.policy.id !== key) {
       const errs = v.ok ? [`Key "${key}" does not match policy.id "${v.policy.id}".`] : v.errors;
       writeAudit('policy_integrity_failed', { policyId: key, errors: errs });
@@ -958,7 +1179,7 @@ export function createAgentPolicyStore({
     const candidate = isPlainObject(policy) && importedFrom && !policy.importedFrom
       ? { ...policy, importedFrom }
       : policy;
-    const v = validatePolicyInput(candidate, { home, checkExecutableExists, resolveExecutable });
+    const v = validatePolicyInput(candidate, { home, agentOpsRoot, checkExecutableExists, resolveExecutable });
     if (!v.ok) {
       writeAudit('policy_validation_failed', {
         policyId: typeof policy?.id === 'string' ? policy.id : '(invalid)',
@@ -1061,7 +1282,7 @@ export function createAgentPolicyStore({
     try { parsed = JSON.parse(fs.readFileSync(readVerdict.path, 'utf8')); } catch (e) {
       return { ok: false, error: `Failed to parse registry JSON: ${e.message}` };
     }
-    const res = parseAgentOpsRegistry(parsed, { sourcePath: readVerdict.path, home });
+    const res = parseAgentOpsRegistry(parsed, { sourcePath: readVerdict.path, home, agentOpsRoot });
     if (!res.ok) return res;
     return { ok: true, sourcePath: readVerdict.path, ...res };
   }
@@ -1226,7 +1447,7 @@ export function createAgentPolicyStore({
       return { ok: false, blocked: true, reason };
     }
 
-    const v = checkPolicyLaunch({ policy: entry, cwd, prompt, home, readOnly, resolveExecutable, requireConfirm });
+    const v = checkPolicyLaunch({ policy: entry, cwd, prompt, home, agentOpsRoot, readOnly, resolveExecutable, requireConfirm });
     if (v.level === BLOCK) {
       writeAudit('use_blocked', {
         policyId: key,
@@ -1285,7 +1506,7 @@ export function createAgentPolicyStore({
       });
     }
 
-    const validated = validateStoredPolicy(entry, { home }).policy;
+    const validated = validateStoredPolicy(entry, { home, agentOpsRoot }).policy;
     const launchId = `pl_${crypto.randomBytes(6).toString('hex')}`;
     writeAudit('use_authorized', {
       launchId,

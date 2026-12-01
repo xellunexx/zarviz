@@ -16,7 +16,7 @@ import { createTools } from './tools.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
-import { agentSystem, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
+import { agentSystem, assertLauncherRoute, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
 import { preToolUseHook } from './ccguard.mjs';
 import os from 'node:os';
 
@@ -110,6 +110,7 @@ async function run({ agent: a, model: md, content }) {
     dataDir: a.agentPolicies.dataDir,
     storeFile: a.agentPolicies.storeFile,
     auditFile: a.agentPolicies.auditFile,
+    agentOpsRoot: a.agentPolicies.agentOpsRoot ?? null,
     home: os.homedir(),
     operatorName: a.userName || 'operator',
   }) : null;
@@ -117,7 +118,7 @@ async function run({ agent: a, model: md, content }) {
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
-    ...(agentPolicies ? { agentPolicies, allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
+    ...(agentPolicies ? { agentPolicies, agentRunsDir: a.agentPolicies.runsDir || '', allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
@@ -168,6 +169,7 @@ async function run({ agent: a, model: md, content }) {
   // our tools, so writes go through write_file and safety.mjs for every type.
   else if (route === 'devin') agent = new DevinAgent({ ...common, devin: md.devin, cwd: a.dir });
   else {
+    assertLauncherRoute({ provider: md.provider, model: md.model, route });
     agent = new Agent({
       ...common, provider: md.provider, maxTurnExtensions: 0, baseUrl: md.baseUrl, transportSessionId: a.id ? `jarvis-agent-${a.id}` : undefined,
       resolveCredentials: async () => {

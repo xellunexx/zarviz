@@ -185,9 +185,10 @@ export function sessionView(j, { isPidAlive = defaultIsPidAlive, platform = proc
  */
 export function createLanes({
   ledger, agentsManager = null, agentsDir = null, enabled = () => true, now = () => Date.now(), log = () => {}, userName = 'the user',
-  home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), sessionsDir = path.join(home, '.claude', 'sessions'),
+  home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), extraRunsDirs = [], sessionsDir = path.join(home, '.claude', 'sessions'),
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
 } = {}) {
+  const agentopsScanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const say = (kind, data) => { try { log(kind, data); } catch { /* the log never breaks a request */ } };
   const failed = (what, e) => say('ledger_error', { what, error: one(e?.message ?? e, 160) });
   // The record as it is now, or null when it can not be read. Never changed here: every change is an event.
@@ -247,32 +248,49 @@ export function createLanes({
     return { ok: true, views };
   }
   async function agentopsProbe(st, t0) {
-    let entries;
-    try { entries = fs.readdirSync(runsDir, { withFileTypes: true }); }
-    catch (e) { return e?.code === 'ENOENT' ? { ok: true, views: [] } : { ok: false, error: 'the AgentOps runs folder could not be read' }; }
     const found = [];
+    const seenNames = new Set();
     let partial = false;
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const id = laneId('agentops', ent.name);
-      if (st.lanes[id]?.ended) continue; // over and on record: its files are not read again
-      if (Date.now() - t0 > cycleBudgetMs) { partial = true; break; }
-      const runDir = path.join(runsDir, ent.name), file = path.join(runDir, 'run.json');
-      let meta, writtenAt = null;
-      try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); writtenAt = Math.trunc(fs.statSync(file).mtimeMs); } catch { continue; }
-      if (meta && typeof meta === 'object') found.push({ id, runDir, meta, writtenAt });
+    let unreadable = 0;
+    let readable = 0;
+    for (const dir of agentopsScanDirs) {
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); readable++; }
+      catch (e) { if (e?.code !== 'ENOENT') unreadable++; continue; }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (seenNames.has(ent.name)) continue;
+        seenNames.add(ent.name);
+        const id = laneId('agentops', ent.name);
+        if (st.lanes[id]?.ended) continue; // over and on record: its files are not read again
+        if (Date.now() - t0 > cycleBudgetMs) { partial = true; break; }
+        const runDir = path.join(dir, ent.name), file = path.join(runDir, 'run.json');
+        let meta, writtenAt = null;
+        try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); writtenAt = Math.trunc(fs.statSync(file).mtimeMs); } catch { continue; }
+        if (meta && typeof meta === 'object') found.push({ id, runDir, meta, writtenAt });
+      }
+      if (partial) break;
     }
+    if (!readable && unreadable) return { ok: false, error: 'the AgentOps runs folder could not be read' };
     await learn(found.flatMap(({ meta }) => [Number(meta.processId), Number(meta.runnerPid)]));
     const views = [];
     for (const { id, runDir, meta, writtenAt } of found) {
-      // A run's process is the one on record when it has the recorded number and start. A number seen for the first
-      // time has no start on record: it must at least not have started after the record naming it was written.
+      // A run's process is the one on record when it has the recorded number and start (from run.json ticks or
+      // the ledger's recorded process start). Otherwise it must not have started after the record naming it was written.
       const rec = st.lanes[id]?.process ?? null;
-      const as = (pid) => who(pid, rec && rec.pid === pid && Number.isFinite(rec.startedAt) ? { startedAt: rec.startedAt } : { notAfter: writtenAt });
+      const ticksFor = (pid) => {
+        if (Number(meta.processId) === pid && meta.processStartTicks) return filetimeToMs(meta.processStartTicks);
+        if (Number(meta.runnerPid) === pid && meta.runnerStartTicks) return filetimeToMs(meta.runnerStartTicks);
+        return null;
+      };
+      const as = (pid) => {
+        const knownStart = ticksFor(pid) ?? (rec && rec.pid === pid && Number.isFinite(rec.startedAt) ? rec.startedAt : null);
+        return who(pid, Number.isFinite(knownStart) ? { startedAt: knownStart } : { notAfter: writtenAt });
+      };
       const r = inspectExternalRun(runDir, meta, { now: now(), isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))) });
       if (!r) continue;
       const pid = Number(r.processId ?? r.runnerPid), w = Number.isInteger(pid) && pid > 0 ? as(pid) : null;
-      views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: starts.get(pid) ?? null, identity: w } : {}));
+      views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: ticksFor(pid) ?? starts.get(pid) ?? null, identity: w } : {}));
     }
     return { ok: true, views, partial };
   }

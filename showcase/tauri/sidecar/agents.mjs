@@ -34,6 +34,35 @@ export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', '
 /** The tools an agent of this type gets, from the full set createTools made. */
 export const toolsFor = (type, all) => all.filter((t) => (TYPE_TOOLS[type] ?? []).includes(t.name) && (type === 'operator' || !SCREEN_TOOLS.includes(t.name)));
 
+/** Hard guardrail: metered Anthropic API (`provider === 'anthropic'` with `route === 'api'` or unset) is forbidden
+ *  in every agent launcher path. Claude may only run via signed-in Claude Code desktop/CLI sessions (`claude-code` /
+ *  `claude-own` / `claude-cli`). Throws if violated. */
+export function assertLauncherRoute(md) {
+  const provider = String(md?.provider ?? '').trim().toLowerCase();
+  const route = String(md?.route ?? 'api').trim().toLowerCase();
+  if (provider === 'anthropic' && (!route || route === 'api')) {
+    throw new Error('Metered Anthropic API (provider=anthropic, route=api) is forbidden in agent launcher paths. Use a signed-in Claude Code session or a non-metered CLI lane (Devin / Gemini agy).');
+  }
+  return md;
+}
+
+/** Preserves a continued/resumed lane's CLI provider/model intent so a continuation never silently degrades onto a
+ *  stand-in provider (for example when a CLI probe is still starting or a specialist fell out of crewNow). */
+export function pickContinuationSpec({ sub = null, priorModel = null, inheritedSub = null, rawCrewSpec = null } = {}) {
+  if (sub?.spec) return { spec: sub.spec, slot: sub.slot ?? null, strictCli: /^(devin|codex):/i.test(sub.spec) };
+  if (inheritedSub && typeof rawCrewSpec === 'string' && rawCrewSpec.trim()) {
+    return { spec: rawCrewSpec.trim(), slot: `sub_${inheritedSub}`, strictCli: /^(devin|codex):/i.test(rawCrewSpec.trim()) };
+  }
+  if (priorModel?.provider === 'devin' && priorModel?.model) {
+    const modelId = String(priorModel.model).startsWith('devin/') ? priorModel.model : `devin/${priorModel.model}`;
+    return { spec: `devin:${modelId}`, slot: 'agents', strictCli: true };
+  }
+  if (priorModel?.provider === 'codex' && priorModel?.model) {
+    return { spec: `codex:${priorModel.model}`, slot: 'agents', strictCli: true };
+  }
+  return null;
+}
+
 /** The route for an agent whose model runs on a CLI with its own sign-in (Codex, Devin), however it got that model:
  *  picked for it, or the default it fell back to. Neither is an API the agent worker can call. null: an ordinary model
  *  (Claude Code or the API). pick: { provider, model, slot? }. devinModel(model, slot): the Devin id to run at that
@@ -312,6 +341,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const pub = (a) => ({
     id: a.id, title: a.title, type: a.type, sub: a.subLabel ?? null, state: a.state, step: a.step ?? '', tool: a.tool ?? null, started: a.started, ended: a.ended ?? null,
     workMs: a.workMs + (a.state === 'working' && a.workFrom ? now() - a.workFrom : 0), live: a.state === 'working',
+    model: a.model ? { provider: a.model.provider ?? null, model: a.model.model ?? null, route: a.model.route ?? null } : null,
     ask: a.ask ? { question: a.ask.question } : null, reason: a.reason ?? null,
     result: a.result ? { outcome: a.result.outcome, needs_you: a.result.needs_you, files: a.result.files.map((f) => ({ name: f.name, rel: f.rel, what: f.what, dir: !!f.dir })),
       place: a.result.place ? { kind: a.result.place.kind, name: a.result.place.name } : null } : null,
@@ -357,9 +387,11 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const actionsOff = `File edits and commands are switched off, and agents need them. Tell the user to turn on ${ACTIONS_WHERE} if they want one.`;
 
   async function start({ type, title, brief, inputs = [], deliver_to: deliverTo, continue: cont, returns, model: modelName, subagent, scheduled = false, folder, access } = {}) {
+    await config.ready?.();
     await loaded;
     // A specialist from the crew: its type, its role in front of the brief, and the model picked for it.
-    const inherited = !subagent && cont ? agents.get(String(cont))?.sub : null; // a continued run stays with its specialist (if still on the crew)
+    const prevAgent = cont ? agents.get(String(cont)) : null;
+    const inherited = !subagent && prevAgent?.sub ? prevAgent.sub : null; // a continued run stays with its specialist (if still on the crew)
     if (inherited) subagent = inherited;
     const sub = subagent ? config.subagent?.(String(subagent)) : null;
     // A type's name given as subagent ({subagent: "operator"}, as Gemini Live sent it): that type of agent.
@@ -371,7 +403,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (returns != null && !RETURNS.includes(returns)) throw new Error(`returns must be one of ${RETURNS.join(', ')}.`);
     if (!String(brief ?? '').trim()) throw new Error('The brief is empty: say everything the agent needs, it sees none of this conversation.');
     if (type === 'claude_code') return askClaudeCode({ title, brief: String(brief), folder, access, modelName, cont, returns, scheduled });
-    const md = await config.model(sub ? { spec: sub.spec, slot: sub.slot } : modelName ? String(modelName) : undefined); // a model they named for it, else the usual
+    const modelArg = sub ? { spec: sub.spec, slot: sub.slot } : modelName ? String(modelName) : undefined;
+    const md = await config.model(modelArg, cont ? { continue: true, priorModel: prevAgent?.model ?? null, inheritedSub: inherited ?? null } : undefined); // a model they named for it, else the usual
     // What they said this turn, verbatim (sidekick.mjs); a scheduled run belongs to no turn.
     const words = scheduled ? '' : String(config.userWords?.() ?? '').trim();
     if (type === 'operator' && running().some((x) => x.type === 'operator')) throw new Error(`An operator is already working on the screen, and two would fight over the mouse and keys. Tell ${userName}: wait for it, or stop it and ask again.`);

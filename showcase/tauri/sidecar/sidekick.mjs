@@ -14,11 +14,12 @@ import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createSelfEditGate, scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
+import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
 import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
-import { agentsRoot, cliRoute, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
+import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
@@ -681,15 +682,21 @@ let retryInfo = null; // a request being retried on the next model after a limit
 let retryNext = null;
 // The subagents that can be handed work now: the models picked for them, else hybrid's for their kind of job.
 const crewNow = () => (config.subagents ? activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null) : []);
+// Startup readiness gate: offerResume and agentModel await this so CLI probes (Devin/Codex) and auth finish before
+// any resumed or delegated lane picks its provider/model.
+let startupDone;
+const startupReady = new Promise((r) => { startupDone = r; });
 // Codex (headless) is an engine for subagents only, never the chat's model: checked once per panel open.
 let codexState = { ok: false, reason: 'Checking for the Codex CLI…' };
-const refreshCodex = () => probeCodex(resolveCodex()).then((st) => { const was = JSON.stringify(codexState); codexState = st; if (JSON.stringify(st) !== was) panel(); }, () => {});
+let codexProbe = null;
+const refreshCodex = () => (codexProbe ??= probeCodex(resolveCodex()).then((st) => { const was = JSON.stringify(codexState); codexState = st; if (JSON.stringify(st) !== was) panel(); }, () => {}).finally(() => { codexProbe = null; }));
 // Devin (the local Devin CLI, headless) is the same: subagents only, its own sign-in (devin auth login), checked like Codex.
 let devinState = { ok: false, reason: 'Checking for the Devin CLI…' };
+let devinProbe = null;
 // When it can run, its models are also the chat's: registered with gg-core as provider 'devin' (ids "devin/<id>"),
 // so the Model page, hybrid models and backups list them like any provider's. When it can't, they leave the menu and
 // a chat on Devin falls back to another signed-in model.
-const refreshDevin = () => probeDevin(resolveDevin()).then((st) => {
+const refreshDevin = () => (devinProbe ??= probeDevin(resolveDevin()).then((st) => {
   const was = JSON.stringify(devinState); devinState = st;
   if (JSON.stringify(st) === was) return;
   clearRuntimeModels((m) => m.provider === DEVIN_PROVIDER);
@@ -707,7 +714,7 @@ const refreshDevin = () => probeDevin(resolveDevin()).then((st) => {
   if (config.provider === DEVIN_PROVIDER && !ensureModel()) { chosen ??= { provider: config.provider, model: config.model }; setMain({ provider: null, model: null }, 'nothing can run'); }
   if (config.provider !== DEVIN_PROVIDER) closeDevinChat();
   agentStale = true; panel(); if (onboarding) obState();
-}, () => {});
+}, () => {}).finally(() => { devinProbe = null; }));
 const crewRunnable = (p, id) => (p === 'codex' ? codexState.ok && codexModels(codexState).some((m) => m.id === id)
   : p === 'devin' ? devinState.ok && devinFamilyOf(devinModels(devinState), id) != null : runnableSpec(p, id));
 const hybridActive = () => !!config.hybrid && hybridOn(config.heavy);
@@ -817,24 +824,43 @@ const userName = (() => {
 })();
 
 // Structured, operator-approved local agent CLI policy store (~/Jarvis/Data/agent-policies.json; separate from learned skills).
+// Embedded AgentOps code ships read-only beside this file (./agentops); mutable state lives in ~/Jarvis/Data/agentops.
+const AGENTOPS_CODE_ROOT = embeddedAgentOpsRoot();
 const agentPolicies = createAgentPolicyStore({
   dataDir: DATA_DIR,
   home: HOME,
+  agentOpsRoot: AGENTOPS_CODE_ROOT,
   operatorName: userName,
   onChange: () => { if (typeof panel === 'function' && panelOpen) panel(); },
 });
+const agentOps = createEmbeddedAgentOps({
+  codeRoot: AGENTOPS_CODE_ROOT,
+  dataDir: DATA_DIR,
+  policyStore: agentPolicies,
+  log: (kind, data) => logLine(kind, data),
+});
 
-// Unified running-agents monitor & notification lane: tracks internal Jarvis agents + read-only external AgentOps runs.
+// Unified running-agents monitor & notification lane: tracks internal Jarvis agents + embedded AgentOps runs
+// (~/Jarvis/Data/agentops/runs) + legacy read-only AgentOps runs (~/agentops/runs, deduped by runId).
 let internalAgentsList = () => [];
-const AGENTOPS_ROOT = process.env.AGENTOPS_ROOT || path.join(HOME, 'agentops');
-const AGENTOPS_RUNS_DIR = process.env.AGENTOPS_RUNS_DIR || path.join(AGENTOPS_ROOT, 'runs');
+const LEGACY_AGENTOPS_ROOT = process.env.AGENTOPS_ROOT || path.join(HOME, 'agentops');
+const LEGACY_AGENTOPS_RUNS_DIR = process.env.AGENTOPS_RUNS_DIR || path.join(LEGACY_AGENTOPS_ROOT, 'runs');
+const AGENTOPS_RUNS_DIR = process.env.JARVIS_AGENTOPS_RUNS_DIR || agentOps.runsDir;
+const AGENTOPS_EXTRA_RUNS_DIRS = LEGACY_AGENTOPS_RUNS_DIR && path.resolve(LEGACY_AGENTOPS_RUNS_DIR) !== path.resolve(AGENTOPS_RUNS_DIR)
+  ? [LEGACY_AGENTOPS_RUNS_DIR]
+  : [];
 let agentMonitorTimer = null;
 const agentMonitor = createAgentMonitor({
   runsDir: AGENTOPS_RUNS_DIR,
-  agentOpsRoot: AGENTOPS_ROOT,
+  extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS,
+  agentOpsRoot: LEGACY_AGENTOPS_ROOT,
+  canStopRuns: (runDir) => agentOps.availability().ok && agentOps.ownsRunDir(runDir),
   internalAgents: () => internalAgentsList(),
   stateFile: path.join(DATA_DIR, 'agent-monitor-state.json'),
-  onUpdate: (snap) => ui({ kind: 'agent_monitor', ...snap }),
+  onUpdate: (snap) => {
+    ui({ kind: 'agent_monitor', ...snap });
+    if (lanes && !onboarding) lanes.reconcile().catch((e) => logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) }));
+  },
   log: (kind, data) => logLine(kind, data),
 });
 
@@ -873,7 +899,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
-  agentPolicies, agentMonitor, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, agentOps, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -905,11 +931,12 @@ const agents = createAgents({
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
+    ready: () => startupReady,
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
-    agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile },
+    agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile, agentOpsRoot: AGENTOPS_CODE_ROOT, runsDir: AGENTOPS_RUNS_DIR },
     // { ok, error }: the box that asked shows how it went (agents.mjs answerOpen). A failure used to be dropped here.
     open: (p) => (process.platform === 'win32'
       ? winOpen(p).then((r) => ({ ok: !r.err, error: r.err ? (r.stderr.trim() || String(r.err.message ?? r.err)).slice(0, 200) : null }))
@@ -939,7 +966,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.
@@ -1236,42 +1263,70 @@ async function claudeCodeRoute(provider = config.provider) {
   return { executable: claudeCode.binary(), env: claudeCodeEnv() };
 }
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
-async function agentModel(override) {
+// Never routes an agent onto the metered Anthropic API (provider=anthropic, route=api); Claude lanes require a
+// signed-in Claude Code session, and continued/resumed CLI lanes preserve their intended CLI provider.
+async function agentModel(override, meta = null) {
+  await startupReady;
   await refreshAuth();
-  if (!ensureModel()) throw new Error(`No AI model is signed in. Tell ${userName} to sign in on the Model page in ${PANEL}.`);
   // The model for an agent: one they named for it, the one they named this turn, the one set for background agents,
   // else the default; the first of those whose platform isn't at its limit (then the backups).
   // A subagent's model (an object: its pick and its effort slot) is used as it is; a name in words needs hybrid models on.
-  const given = override && typeof override === 'object' ? override : null;
+  const contSpec = !override && meta?.continue
+    ? pickContinuationSpec({ priorModel: meta.priorModel, inheritedSub: meta.inheritedSub, rawCrewSpec: meta.inheritedSub ? config.crew?.[meta.inheritedSub] : null })
+    : null;
+  const given = override && typeof override === 'object' ? override : contSpec;
   const named = !given && override && config.hybrid ? findModelByName(override, candidates(), defaultsByProvider()) : null;
   if (!given && override && config.hybrid && !named) throw new Error(`I can't use "${override}": it isn't signed in here, or I don't know it. Ask ${userName} which model to use.`);
-  const h = hybridActive() ? pickHeavy(['agents'], config.heavy, runnableSpec) : null;
   const gp = given ? parseSpec(given.spec) : null;
+  // If the target/saved provider is Devin or Codex and the probe hasn't succeeded yet, probe once before routing.
+  const wantsDevin = gp?.provider === 'devin' || chosen?.provider === 'devin' || config.provider === 'devin';
+  const wantsCodex = gp?.provider === 'codex';
+  if (wantsDevin && !devinState.ok) await refreshDevin();
+  if (wantsCodex && !codexState.ok) await refreshCodex();
+  if (!ensureModel()) throw new Error(`No AI model is signed in. Tell ${userName} to sign in on the Model page in ${PANEL}.`);
+  const h = hybridActive() ? pickHeavy(['agents'], config.heavy, runnableSpec) : null;
   // Their own words win: a model they named this turn beats the one picked for the specialist.
   const want = named ? pickOf(named.provider, named.model, null) : turnNamed ?? (gp ? pickOf(gp.provider, gp.model, given.slot) : null) ?? (h ? pickOf(h.provider, h.model, 'agents') : null);
   // Codex and Devin run on their own CLIs with their own sign-in (codex.mjs, devin.mjs), never as an API: an agent picked
   // onto one goes there with nothing to look up and no backups, and so does one that falls back to a default on one.
   const agentCli = { codexState, devinState, resolveCodex, resolveDevin, devinModel: (m, slot) => devinVariant(devinModels(devinState), m, devinLevelFor(slot, m)) };
-  const direct = cliRoute(want, { ...agentCli, where: `${want?.provider === 'codex' ? 'Codex' : 'Devin'} is picked for this subagent on the Subagents page in ${PANEL}` });
+  const direct = cliRoute(want, { ...agentCli, where: `${want?.provider === 'codex' ? 'Codex' : 'Devin'} is picked for this subagent on the Subagents page in ${PANEL}${meta?.continue ? ' (resumed lane)' : ''}` });
   if (direct) return direct;
+  // If the user's saved main model is Devin (currently on a temporary stand-in because Devin couldn't run), never
+  // silently route an agent onto another provider (especially metered Anthropic API) — fail clearly instead.
+  if (!want && chosen?.provider === DEVIN_PROVIDER) {
+    throw new Error(`${devinState.reason || 'Devin CLI is not ready'} (your main model is Devin; refusing to silently fall back to another provider for this lane).`);
+  }
   // The first model in line that can actually start: one whose route fails (Claude Code missing, say) is skipped, so a
-  // background agent still starts on the next model instead of failing the launch.
+  // background agent still starts on the next model instead of failing the launch. Metered Anthropic API is forbidden.
   const order = [want, ...chainOrder()];
   let use = null, slot = null, cc = null, failure = null;
-  for (let tries = 0; tries < 4 && !use; tries++) {
+  for (let tries = 0; tries < 6 && !use; tries++) {
     const { pick } = firstFree(order, limits), cand = pick ?? (tries === 0 || !failure ? defaultSpecPick() : null);
     if (!cand) break;
     const sl = want && cand.spec === want.spec ? (want.slot ?? slotOf(want.spec)) : cand.slot;
-    try { cc = await claudeCodeRoute(cand.provider); use = cand; slot = sl; }
-    catch (e) { failure = e; logLine('agent_route', { spec: cand.spec, error: String(e.message) }); const i = order.findIndex((p) => p?.spec === cand.spec); if (i >= 0) order.splice(i, 1); else break; }
+    try {
+      cc = await claudeCodeRoute(cand.provider);
+      if (cand.provider === 'anthropic' && !cc) {
+        throw new Error('Metered Anthropic API is forbidden in agent launcher paths; Claude requires a signed-in Claude Code desktop session.');
+      }
+      use = cand; slot = sl;
+    } catch (e) {
+      failure = e;
+      logLine('agent_route', { spec: cand.spec, error: String(e.message) });
+      const i = order.findIndex((p) => p?.spec === cand.spec);
+      if (i >= 0) order.splice(i, 1); else break;
+    }
   }
   if (!use) throw failure ?? new Error(`No AI model is ready for an agent. Tell ${userName} to check the Model page in ${PANEL}.`);
   const viaCli = cliRoute({ ...use, slot }, { ...agentCli, where: `it's your main model on the Model page in ${PANEL}` });
   if (viaCli) return viaCli;
   const provider = use.provider, model = use.model;
+  const route = cc ? 'claude-code' : 'api';
+  assertLauncherRoute({ provider, model, route });
   const m = getModel(model), c = cc ? {} : await credsFor(provider, model).catch(() => ({}));
   return {
-    provider, model, route: cc ? 'claude-code' : 'api', cc: cc ?? undefined,
+    provider, model, route, cc: cc ?? undefined,
     thinking: thinkingFor(slot, provider, model),
     baseUrl: c.baseUrl, modelInfo: provider === 'local' ? m : undefined, budget: Math.round(getContextWindow(model, { provider }) * 0.6),
   };
@@ -3287,6 +3342,8 @@ const sideLane = createSideLane({
 let resumeAsking = false, windowsWatched = false;
 async function offerResume(why) {
   if (resumeAsking || onboarding) return;
+  // Wait for startup auth & CLI probes (Devin/Codex) so a resumed lane never launches before its CLI is ready.
+  await startupReady;
   await agents.loaded;
   const turns = inflight.pending(), cut = agents.interrupted();
   if (!turns.length && !cut.length) return;
@@ -3605,7 +3662,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // An output box's Cancel and Copy, and the opacity and thought-process settings (uiwire.mjs).
   else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
-  else if (m.type === 'agent_stop') agents.stop(String(m.id));
+  else if (m.type === 'agent_stop') {
+    const id = String(m.id ?? '');
+    if (!agents.stop(id)) {
+      const row = agentMonitor.inspectAgent(id);
+      if (row && row.source === 'external' && row.runDir && agentOps.ownsRunDir(row.runDir)) {
+        agentOps.stop(row.id).then(() => agentMonitor.poll({ forceEmit: true })).catch((e) => console.error('agentops stop', e));
+      }
+    }
+  }
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true);
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
@@ -3651,17 +3716,27 @@ let retired = (async () => {
   for (const r of await auth.legacySignIns().catch(() => [])) if (await auth.takeLegacySignIn(r.provider).catch(() => false)) notes.push(r.message);
   return notes;
 })();
-await retired;
-await refreshAuth();
-// Signed in with Claude, but this version's Claude Code isn't there yet (#101): fetched before the first request.
-if (oauthOn.get('anthropic')) claudeCode.start();
-// Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).
-if (signedIn.get('local')) await syncLocal();
-// The same for Devin: its models are in the menu only once its check has run (about 2.5 s), so with Devin picked it
-// runs first; otherwise ensureModel sees the Devin model as not runnable and saves another provider's over it.
-if (config.provider === DEVIN_PROVIDER) await refreshDevin();
-await catalogs.load();
-ensureModel();
+try {
+  await retired;
+  await refreshAuth();
+  // Signed in with Claude, but this version's Claude Code isn't there yet (#101): fetched before the first request.
+  if (oauthOn.get('anthropic')) claudeCode.start();
+  // Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).
+  if (signedIn.get('local')) await syncLocal();
+  // The same for Devin & Codex: wait for probes before ensureModel / offerResume whenever main or crew uses them.
+  const crewSpecs = Object.values(config.crew ?? {}).map((s) => String(s ?? ''));
+  const heavySpecs = Object.values(config.heavy ?? {}).map((s) => String(s ?? ''));
+  const wantsDevinBoot = config.provider === DEVIN_PROVIDER || [...crewSpecs, ...heavySpecs].some((s) => /^devin:/i.test(s));
+  const wantsCodexBoot = [...crewSpecs, ...heavySpecs].some((s) => /^codex:/i.test(s));
+  await Promise.all([
+    wantsDevinBoot ? refreshDevin() : Promise.resolve(),
+    wantsCodexBoot ? refreshCodex() : Promise.resolve(),
+  ]);
+  await catalogs.load();
+  ensureModel();
+} finally {
+  startupDone();
+}
 refreshCatalogs();
 // The first request after launch gets a warm Claude Code too.
 if (config.onboarded) warmUp();
