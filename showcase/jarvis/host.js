@@ -10,8 +10,9 @@
   Jarvis.send = send;
   // Drawings (ink.js) talk to the sidecar (started, waits done, buttons, closed cards) and arm the shell's click watch.
   if (Jarvis.ink) { Jarvis.ink.send = send; Jarvis.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
-  // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
+  // The agents' corner (agent-home.js) and running-agents box (agent-box.js): controls talk to the sidecar.
   if (Jarvis.agentHome) Jarvis.agentHome.send = send;
+  if (Jarvis.agentBox) Jarvis.agentBox.send = send;
   // The holographic 3D stage (holo-stage.js): lifecycle, snapshots, node clicks and render errors go to the sidecar.
   if (Jarvis.holoStage) Jarvis.holoStage.onEvent = (ev) => send(ev);
   window.__jarvisClick = (x, y) => Jarvis.ink?.click(x, y);
@@ -82,6 +83,8 @@
       if (pins) grown(pins);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
+      const agentBox = Jarvis.agentBoxRect?.();
+      if (agentBox) grown(agentBox);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Jarvis.hitBox();
       if (box) rects.push(...Jarvis.hitRects(Jarvis.hitTest, [box[0] - 48, box[1] - 48, box[2] + 96, box[3] + 96]));
@@ -578,7 +581,7 @@
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
-    if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); } return; }
+    if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); Jarvis.agentBox?.sync?.(); } return; }
     if (m.kind === 'ui_prefs') {
       if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
       if (m.showThoughts != null) Jarvis.notch?.setThoughts?.(m.showThoughts);
@@ -598,6 +601,12 @@
     // Something said while a job runs, and its answer (the sidecar's side lane): shown with the pinned outputs, beside
     // the job, so the job's own box and state are not touched.
     if (m.kind === 'aside') { Jarvis.pins?.aside?.(m.heard, m.text); return; }
+    // Unified running-agents monitor & notifications lane (internal + external AgentOps runs).
+    if (m.kind === 'agent_monitor') {
+      Jarvis.notch?.setAgentMonitor?.(m);
+      Jarvis.agentBox?.setSnapshot?.(m);
+      return;
+    }
     // Background agents, whether or not a sidekick creature is on screen (their corner and the capsule need none).
     if (m.kind === 'agents') {
       // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins.
@@ -665,12 +674,13 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || Jarvis.agentBox?.isExpanded || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
+    if (Jarvis.agentBox?.isExpanded) { Jarvis.agentBox.collapse(); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
     if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }

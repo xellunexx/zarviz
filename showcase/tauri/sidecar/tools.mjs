@@ -266,7 +266,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1573,6 +1573,31 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
           parts.push(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
         }
         return clip(parts.filter(Boolean).join('\n\n') || 'No local registry data available.', 16_000);
+      },
+    }] : []),
+    ...(agentMonitor ? [{
+      name: 'agent_monitor',
+      description: 'Read-only status, evidence, and attention notifications for running internal Jarvis agents and external AgentOps CLI runs, plus acknowledging notifications. Actions: status (active runs + unread notifications), inspect (detailed evidence/log tail for one agent or run id), ack (acknowledge one notification event_id, one agent id, or all: true).',
+      parameters: z.object({
+        action: z.enum(['status', 'inspect', 'ack']),
+        id: z.string().max(120).optional(),
+        event_id: z.string().max(240).optional(),
+        all: z.boolean().optional(),
+        refresh: z.boolean().optional(),
+      }),
+      execute: async ({ action, id, event_id, all = false, refresh = false }) => {
+        if (action === 'ack') {
+          const res = agentMonitor.acknowledge({ id: event_id || null, agentId: id || null, all: !!all });
+          return JSON.stringify(res, null, 2);
+        }
+        if (refresh) agentMonitor.poll({ forceEmit: false });
+        if (action === 'inspect') {
+          if (!id) throw new Error('inspect requires id (the runId or internal agent id).');
+          const detail = agentMonitor.inspectAgent(id);
+          if (!detail) throw new Error(`No agent or run found with id "${id}".`);
+          return clip(JSON.stringify(detail, null, 2), 16_000);
+        }
+        return clip(JSON.stringify(agentMonitor.snapshot(), null, 2), 16_000);
       },
     }] : []),
     // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.

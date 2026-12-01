@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Running-agents visual control box and notifications lane (after 8e7a63a)
+Measured by the sidecar's automated tests (`agentmonitor.test.mjs`, `agentbox.test.mjs`, `agentmonitor-sidecar.test.mjs`,
+`surface.test.mjs`, `notch.test.mjs`, `capsule-dock.test.mjs`, `toolschema.test.mjs`, `uiwire-sidecar.test.mjs`,
+`safety.test.mjs`, `agentpolicy.test.mjs`), a full per-file sweep of all 141 test files (138 of 141 pass; the same 3
+pre-existing Windows-environment tests `brainsetup-sidecar.test.mjs`, `livebrain.test.mjs`, and `skipallow.test.mjs` fail
+as on the clean base), a read-only live scan against `~/agentops/runs`, the sidecar bundle build (`bundle.sh` + `node --check`),
+and `cargo check` on `showcase/tauri/src-tauri`. Not yet visually exercised in the running desktop binary (live Jarvis was
+intentionally left running and untouched).
+
+#### Added
+- **Visual running-agents box attached to the active-screen thought/status bar (`showcase/jarvis/agent-box.js`,
+  wired through `showcase/jarvis/notch.js`, `host.js`, `core.js`, `agent.js`, `desktop.html`).** Adds a collapsed/expanded,
+  selectable, movable control surface launched directly from the active-screen thought/status bar (`Jarvis.notch` capsule
+  pill `.nc-rbtn-agents`, capsule output header `.nc-btn-agents`, and Classic-mode Thought Process header `.jt-agents`).
+  Shows each active/recent agent's name, lane (`internal` or `external`), live state pill, ticking elapsed time, latest
+  meaningful activity/evidence, and an inspector pane with log tail and contextual actions (Allow/Deny, armed Stop,
+  Open folder / Run folder, Copy, Acknowledge, and one-click launch of the existing refreshing HTML AgentOps dashboard).
+  Drag clamps within screen safe bounds, persists position in `jarvis.agentBox.pos` (double-click re-attaches to the status
+  bar), obeys `surface.js` (`close`, `move`, `copy`, `--jarvis-opacity`), participates in click-through hit testing (including
+  Linux `set_hit_rects`), and stays completely hidden when zero agents are active and no unread alerts remain.
+- **Unified agent monitor & notifications lane (`showcase/tauri/sidecar/agentmonitor.mjs`, wired into `sidekick.mjs`,
+  `agents.mjs`, `tools.mjs`).** Combines internal Jarvis background agents with strictly read-only inspection of external
+  AgentOps runs under `~/agentops/runs` (`run.json`, bounded tail reads of `stdout.log`/`stderr.log`, `DONE.txt`,
+  `BLOCKED.txt`, and OS PID liveness). Classifies general event evidence across `finished`, `blocked`/needs-input, `failed`
+  (including `exited-unread`), `timeout`, `stale`/no-output, and `quota`/rate-limit signals; deduplicates unchanged events;
+  persists operator acknowledgement state in `~/Jarvis/Data/agent-monitor-state.json` (never writing into external run
+  folders); drives a blinking/pulsing operator attention indicator on the thought/status bar and running-agents box until
+  acknowledged (respecting `prefers-reduced-motion`); and delivers structured events internally to Jarvis via `<live-state>`,
+  `newsDesk`, and the read-only/ack `agent_monitor` tool.
+- **Refreshing HTML AgentOps dashboard integration.** Preserves the existing AgentOps HTML dashboard (`live.html` /
+  `dashboard.html` / `dashboard-data.json`) untouched, exposes a backward-compatible `toDashboardData()` snapshot shape, and
+  opens the live loopback dashboard URL or static `dashboard.html` through `safety.mjs` (`checkLink`/`checkOpen`) without
+  exposing local server tokens to the overlay DOM or logs.
+- **Automated fixture and end-to-end tests (`agentmonitor.test.mjs`, `agentbox.test.mjs`,
+  `agentmonitor-sidecar.test.mjs`).** Covers external fixture states (active, completed, failed, exited-unread, blocked,
+  stale/no-output, timeout, quota/rate-limit), strict read-only preservation on external run folders, notification deduping
+  and persisted acknowledgement, internal Jarvis signal delivery, UI state mapping, attachment to `notch.js`, selection,
+  dragging/bounds clamping, and real `sidekick.mjs` IPC round-trips.
+
 ### Capsule: upright at the side edges, and it remembers where it was left (after f12bcb6)
 Measured on an offline copy of the overlay page driven in a browser (1024 x 768), before and after, and by the
 sidecar's tests: `capsule-dock.test.mjs` (new) and `notch.test.mjs` pass on the final code; every test file run on its

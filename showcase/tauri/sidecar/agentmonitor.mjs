@@ -1,0 +1,1221 @@
+// Unified running-agents monitor and notification lane for Jarvis.
+// Reads internal Jarvis background agents (agents.mjs) and, read-only, external AgentOps runs
+// (e.g. ~/agentops/runs/*/run.json + stdout.log / stderr.log / DONE.txt / BLOCKED.txt).
+// Classifies active, finished, blocked/needs-input, failed, timeout, stale/no-output, and quota/rate-limit
+// evidence using general signals, deduplicates unchanged events, tracks operator acknowledgement state,
+// preserves integration with the existing refreshing HTML AgentOps dashboard, and feeds structured
+// internal notifications to Jarvis's chat/live-state layer.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { isQuota, limitFrom } from './limits.mjs';
+
+export const DEFAULT_STALE_NO_OUTPUT_MS = 5 * 60_000;
+export const DEFAULT_STALE_IDLE_MS = 10 * 60_000;
+export const DEFAULT_START_GRACE_MS = 20_000;
+export const DEFAULT_RECENT_WINDOW_MS = 24 * 3600_000;
+const MAX_TAIL_BYTES = 32 * 1024;
+const MAX_MARKER_BYTES = 8 * 1024;
+const MAX_STORED_ACKS = 200;
+const MAX_NOTIFICATIONS = 40;
+
+export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'stale', 'timeout', 'quota'];
+
+const SEVERITY_FOR = {
+  finished: 'info',
+  stale: 'warn',
+  blocked: 'warn',
+  quota: 'warn',
+  timeout: 'error',
+  failed: 'error',
+};
+const SEVERITY_RANK = { error: 3, warn: 2, info: 1 };
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+const NOISE_LINE_RE = /^[\s─━═\-=_*·•.|/\\]+$/;
+const TEST_PASS_RE = /^\s*(?:✓|✔|PASS\b|ok\s+\d+|.*\btests?\s*:\s*passed\b)/i;
+
+// General quota / rate-limit / capacity / credit exhaustion evidence patterns.
+const CREDIT_EVIDENCE_RE = /\b(?:insufficient[_ ]quota|credit\s+balance(?:\s+is)?\s+(?:too\s+low|exhausted|empty|insufficient)|out\s+of\s+credits?|billing\s+(?:limit|hard\s+limit|quota)|payment\s+required)\b|\b402\b.*(?:payment|billing|credit|quota)/i;
+const RATE_LIMIT_EVIDENCE_RE = /\b(?:http|status(?:\s+code)?|err(?:or)?)\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b|\brate[-_ ]?limit(?:ed|ing)?\s*(?:exceeded|reached|hit|error|throttl|retry|wait)|\b(?:exceeded|reached|hit)\s+(?:your|the|its)?\s*(?:current\s+)?(?:rate|usage|api|token|request|daily|hourly|weekly|plan)\s+limit\b|\b(?:usage|plan|daily|hourly|weekly)\s+limit\s+(?:has\s+been\s+|was\s+)?(?:reached|exceeded|hit)\b|\b(?:quota[_ ]exceeded|resource[_ ]exhausted|out\s+of\s+quota|exceeded\s+(?:your|the)\s+(?:current\s+)?quota)\b|\b(?:tokens?|requests?)\s+per\s+(?:minute|day|hour)\s+(?:limit|exceeded|quota)\b|\bretry[- ]after\s*[:=]?\s*\d+|\btry\s+again\s+in\s+\d+(?:\.\d+)?\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b|\b429\b.*(?:rate|limit|quota|throttl|retry)/i;
+const CAPACITY_EVIDENCE_RE = /\b(?:overloaded_error|server\s+overloaded|service\s+overloaded|at\s+capacity|temporarily\s+overloaded)\b|\b529\b.*overload/i;
+
+// General blocked / waiting-for-operator-input / auth-gate evidence patterns.
+const BLOCKED_PREFIX_RE = /^\s*(?:\[?BLOCKED\]?|NEEDS[_ ]INPUT|WAITING[_ ]FOR[_ ](?:USER|OPERATOR|APPROVAL|INPUT)|ACTION[_ ]REQUIRED|MANUAL[_ ]STEP)\s*[:\-]\s*(.+)/i;
+const BLOCKED_INTERACTIVE_RE = /\b(?:waiting\s+for\s+(?:your|user|operator|human|manual)\s+(?:input|approval|confirmation|ok|yes|response|decision)|needs?\s+(?:your|operator|user|manual)\s+(?:input|approval|action|intervention|confirmation)|manual\s+(?:action|approval|intervention)\s+required|please\s+(?:approve|confirm|enter|provide|authenticate|sign\s+in|log\s+in)|press\s+enter\s+to\s+continue|confirm\s*\(\s*y\/n\s*\)|(?:enter|input)\s+(?:your\s+)?(?:password|passphrase|otp|mfa|2fa|verification\s+code|api\s*key)\s*[:?]?)\b|\[(?:y\/n|Y\/n|y\/N)\]\s*[:?]?\s*$/i;
+const BLOCKED_AUTH_RE = /\b(?:authentication\s+required|login\s+required|not\s+(?:logged|signed)\s+in|re-?authenticate|session\s+(?:has\s+)?expired|token\s+(?:has\s+)?expired|oauth\s+consent\s+required|device\s+code.*(?:enter|open)|permission\s+denied.*(?:approval|interactive))\b/i;
+
+// General timeout / stall termination patterns.
+const TIMEOUT_EVIDENCE_RE = /\b(?:timed?\s*out|timeout(?:\s+(?:exceeded|reached|after|error|expired))?|ETIMEDOUT|deadline\s+exceeded|took\s+longer\s+than|froze\s*\(|got\s+stuck|no\s+heartbeat|execution\s+time\s+limit|watchdog\s+(?:killed|timeout))\b/i;
+
+/** Strips ANSI escape codes and normalizes carriage-return overwrites. */
+export function stripAnsi(text) {
+  return String(text ?? '')
+    .replace(ANSI_RE, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => (line.includes('\r') ? line.slice(line.lastIndexOf('\r') + 1) : line))
+    .join('\n');
+}
+
+/** Extracts up to `maxLines` meaningful non-noise lines from raw log text. */
+export function meaningfulLines(text, maxLines = 12) {
+  const clean = stripAnsi(text);
+  const out = [];
+  for (const raw of clean.split('\n')) {
+    const line = raw.trim();
+    if (!line || NOISE_LINE_RE.test(line)) continue;
+    out.push(line);
+  }
+  return out.slice(-maxLines);
+}
+
+/** Single concise summary line capped at `maxLen` characters. */
+export function oneLine(text, maxLen = 140) {
+  const s = stripAnsi(text).replace(/\s+/g, ' ').trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+/** Formats milliseconds into a compact human elapsed duration ("12s", "4m 18s", "1h 05m"). */
+export function formatDuration(ms) {
+  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+function clockHHMM(ms) {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function parseTimestamp(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return null;
+}
+
+/** Normalizes an evidence string into a short stable fingerprint (ignores timestamps/counters). */
+export function evidenceFingerprint(text) {
+  const norm = oneLine(text, 200)
+    .toLowerCase()
+    .replace(/\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b/g, '')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|bytes?|kb|mb)\b/g, '')
+    .replace(/\b\d+\b/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return createHash('sha256').update(norm || 'empty').digest('hex').slice(0, 10);
+}
+
+/** Classifies general quota / rate-limit / billing-credit evidence in log lines or reasons. */
+export function classifyQuotaEvidence(linesOrText) {
+  const lines = Array.isArray(linesOrText) ? linesOrText : meaningfulLines(linesOrText, 24);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = String(lines[i] ?? '').trim();
+    if (!line || TEST_PASS_RE.test(line)) continue;
+    if (CREDIT_EVIDENCE_RE.test(line)) return { matched: true, kind: 'quota', subtype: 'credit', line: oneLine(line, 180) };
+    if (RATE_LIMIT_EVIDENCE_RE.test(line)) return { matched: true, kind: 'quota', subtype: 'rate_limit', line: oneLine(line, 180) };
+    if (CAPACITY_EVIDENCE_RE.test(line)) return { matched: true, kind: 'quota', subtype: 'capacity', line: oneLine(line, 180) };
+    // Defer to limits.mjs canonical detector only when line carries an error/limit signal context
+    if (/\b(?:error|err|warn|failed|fail|http|status|429|402|limit|quota|exhausted|throttl)/i.test(line)) {
+      const lim = limitFrom(line);
+      if (lim && isQuota(lim.kind)) return { matched: true, kind: 'quota', subtype: lim.kind, line: oneLine(line, 180) };
+    }
+  }
+  return null;
+}
+
+/** Classifies general blocked / needs-operator-input / auth-required evidence. */
+export function classifyBlockedEvidence(linesOrText, { tailCount = 12 } = {}) {
+  const lines = (Array.isArray(linesOrText) ? linesOrText : meaningfulLines(linesOrText, 24)).slice(-tailCount);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = String(lines[i] ?? '').trim();
+    if (!line || TEST_PASS_RE.test(line)) continue;
+    const pref = BLOCKED_PREFIX_RE.exec(line);
+    if (pref) return { matched: true, kind: 'blocked', line: oneLine(pref[1] || line, 180) };
+    if (BLOCKED_INTERACTIVE_RE.test(line)) return { matched: true, kind: 'blocked', line: oneLine(line, 180) };
+    if (BLOCKED_AUTH_RE.test(line)) return { matched: true, kind: 'blocked', line: oneLine(line, 180) };
+  }
+  return null;
+}
+
+/** Classifies general timeout / stalled-kill evidence. */
+export function classifyTimeoutEvidence(linesOrText) {
+  const lines = Array.isArray(linesOrText) ? linesOrText : meaningfulLines(linesOrText, 20);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = String(lines[i] ?? '').trim();
+    if (!line || TEST_PASS_RE.test(line)) continue;
+    if (TIMEOUT_EVIDENCE_RE.test(line)) return { matched: true, kind: 'timeout', line: oneLine(line, 180) };
+  }
+  return null;
+}
+
+/** Default OS process liveness check via signal 0 (read-only, never kills). */
+export function defaultIsPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
+/** Bounded read-only tail of a file (reads at most `maxBytes` from the end). */
+export function readTailSafe(filePath, { maxBytes = MAX_TAIL_BYTES, maxLines = 12 } = {}) {
+  if (!filePath) return { exists: false, bytes: 0, mtimeMs: 0, lines: [], raw: '' };
+  let st;
+  try {
+    st = fs.statSync(filePath);
+    if (!st.isFile()) return { exists: false, bytes: 0, mtimeMs: 0, lines: [], raw: '' };
+  } catch {
+    return { exists: false, bytes: 0, mtimeMs: 0, lines: [], raw: '' };
+  }
+  const bytes = st.size;
+  const mtimeMs = Math.trunc(st.mtimeMs);
+  if (bytes === 0) return { exists: true, bytes: 0, mtimeMs, lines: [], raw: '' };
+  let fd;
+  try {
+    const start = Math.max(0, bytes - maxBytes);
+    const len = bytes - start;
+    const buf = Buffer.alloc(len);
+    fd = fs.openSync(filePath, 'r');
+    const read = fs.readSync(fd, buf, 0, len, start);
+    const raw = buf.subarray(0, read).toString('utf8');
+    return { exists: true, bytes, mtimeMs, lines: meaningfulLines(raw, maxLines), raw };
+  } catch {
+    return { exists: true, bytes, mtimeMs, lines: [], raw: '' };
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function resolveLogFile(metaPath, fallbackPath) {
+  if (metaPath && typeof metaPath === 'string') {
+    try { if (fs.existsSync(metaPath)) return metaPath; } catch {}
+  }
+  return fallbackPath;
+}
+
+function markerSummary(marker) {
+  if (!marker.exists) return '';
+  const lines = meaningfulLines(marker.raw, 6);
+  // Skip markdown headers like "# DONE" if there is a real summary line right below it.
+  const useful = lines.find((l) => !/^#+\s*(?:done|blocked|summary|status)\s*$/i.test(l)) ?? lines[0] ?? '';
+  return oneLine(useful.replace(/^[-*#>\s]+/, ''), 160);
+}
+
+/**
+ * Inspects a single external AgentOps run folder (strictly read-only) and classifies its measured state.
+ */
+export function inspectExternalRun(runDir, meta, {
+  now = Date.now(),
+  isPidAlive = defaultIsPidAlive,
+  staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
+  staleIdleMs = DEFAULT_STALE_IDLE_MS,
+  startGraceMs = DEFAULT_START_GRACE_MS,
+} = {}) {
+  if (!meta || typeof meta !== 'object') return null;
+  const runId = String(meta.runId || path.basename(runDir));
+  const agent = String(meta.agent || 'agent');
+  const displayName = String(meta.displayName || agent);
+  const rawStatus = String(meta.status || 'unknown').toLowerCase();
+  const stdoutFile = resolveLogFile(meta.stdoutPath, path.join(runDir, 'stdout.log'));
+  const stderrFile = resolveLogFile(meta.stderrPath, path.join(runDir, 'stderr.log'));
+  const stdout = readTailSafe(stdoutFile, { maxBytes: MAX_TAIL_BYTES, maxLines: 14 });
+  const stderr = readTailSafe(stderrFile, { maxBytes: MAX_TAIL_BYTES, maxLines: 14 });
+  const doneMarker = readTailSafe(path.join(runDir, 'DONE.txt'), { maxBytes: MAX_MARKER_BYTES, maxLines: 8 });
+  const blockedMarker = readTailSafe(path.join(runDir, 'BLOCKED.txt'), { maxBytes: MAX_MARKER_BYTES, maxLines: 8 });
+
+  let runJsonMtime = 0;
+  try { runJsonMtime = Math.trunc(fs.statSync(path.join(runDir, 'run.json')).mtimeMs); } catch {}
+
+  const childRunning = meta.processId ? !!isPidAlive(meta.processId) : false;
+  const runnerRunning = meta.runnerPid ? !!isPidAlive(meta.runnerPid) : false;
+  const pidAlive = childRunning || runnerRunning;
+
+  const createdAt = parseTimestamp(meta.createdAt) ?? runJsonMtime ?? now;
+  const startedAt = parseTimestamp(meta.startedAt) ?? createdAt;
+  const completedAt = parseTimestamp(meta.completedAt);
+  const lastLogMtime = Math.max(stdout.mtimeMs || 0, stderr.mtimeMs || 0);
+  const lastActivityAt = Math.max(
+    lastLogMtime,
+    doneMarker.mtimeMs || 0,
+    blockedMarker.mtimeMs || 0,
+    startedAt || 0,
+  );
+
+  const combinedLines = [...stderr.lines, ...stdout.lines];
+  const latestLogLine = stdout.lines.at(-1) || stderr.lines.at(-1) || '';
+  const exitCode = meta.exitCode === undefined ? null : meta.exitCode;
+  const activeRaw = rawStatus === 'created' || rawStatus === 'starting' || rawStatus === 'running';
+
+  let state = 'running';
+  let effectiveStatus = rawStatus;
+  let active = false;
+  let needsAttention = false;
+  let attentionKind = null;
+  let attentionSeverity = null;
+  let evidence = '';
+  let latestActivity = oneLine(latestLogLine, 140);
+  let dedupeDetail = '';
+
+  if (blockedMarker.exists) {
+    state = 'blocked';
+    effectiveStatus = 'blocked';
+    active = pidAlive;
+    needsAttention = true;
+    attentionKind = 'blocked';
+    attentionSeverity = SEVERITY_FOR.blocked;
+    evidence = markerSummary(blockedMarker) || 'BLOCKED.txt reported a blocker';
+    latestActivity = evidence;
+    dedupeDetail = `blocked:${evidenceFingerprint(evidence)}`;
+  } else if (doneMarker.exists) {
+    state = 'finished';
+    effectiveStatus = 'completed';
+    active = false;
+    needsAttention = false;
+    attentionKind = 'finished';
+    attentionSeverity = SEVERITY_FOR.finished;
+    evidence = markerSummary(doneMarker) || oneLine(latestLogLine, 160) || 'Completed (DONE.txt)';
+    latestActivity = evidence;
+    dedupeDetail = 'finished';
+  } else if (rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'succeeded') {
+    if (exitCode != null && exitCode !== 0) {
+      state = 'failed';
+      effectiveStatus = 'failed';
+      active = false;
+      needsAttention = true;
+      attentionKind = 'failed';
+      attentionSeverity = SEVERITY_FOR.failed;
+      evidence = oneLine(stderr.lines.at(-1) || stdout.lines.at(-1) || `Exited with code ${exitCode}`, 180);
+      latestActivity = evidence;
+      dedupeDetail = 'failed';
+    } else {
+      state = 'finished';
+      effectiveStatus = 'completed';
+      active = false;
+      needsAttention = false;
+      attentionKind = 'finished';
+      attentionSeverity = SEVERITY_FOR.finished;
+      evidence = oneLine(stdout.lines.at(-1) || 'Run completed', 160);
+      latestActivity = evidence;
+      dedupeDetail = 'finished';
+    }
+  } else if (rawStatus === 'timeout' || rawStatus === 'timed_out') {
+    state = 'failed';
+    effectiveStatus = 'timeout';
+    active = false;
+    needsAttention = true;
+    attentionKind = 'timeout';
+    attentionSeverity = SEVERITY_FOR.timeout;
+    evidence = oneLine(meta.error || meta.reason || stderr.lines.at(-1) || stdout.lines.at(-1) || 'Run timed out', 180);
+    latestActivity = evidence;
+    dedupeDetail = 'timeout';
+  } else if (rawStatus === 'blocked' || rawStatus === 'waiting' || rawStatus === 'needs-input') {
+    state = 'blocked';
+    effectiveStatus = 'blocked';
+    active = pidAlive;
+    needsAttention = true;
+    attentionKind = 'blocked';
+    attentionSeverity = SEVERITY_FOR.blocked;
+    evidence = oneLine(meta.reason || meta.question || stderr.lines.at(-1) || stdout.lines.at(-1) || 'Waiting for operator input', 180);
+    latestActivity = evidence;
+    dedupeDetail = `status:${evidenceFingerprint(evidence)}`;
+  } else if (rawStatus === 'stopped' || rawStatus === 'cancelled' || rawStatus === 'canceled') {
+    state = 'stopped';
+    effectiveStatus = 'stopped';
+    active = false;
+    needsAttention = false;
+    attentionKind = null;
+    latestActivity = oneLine(meta.reason || latestLogLine || 'Stopped', 140);
+    evidence = latestActivity;
+  } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'runner-error' || rawStatus === 'crashed' || (exitCode != null && exitCode !== 0)) {
+    active = false;
+    needsAttention = true;
+    effectiveStatus = 'failed';
+    const extraText = [meta.error, meta.reason, ...combinedLines].filter(Boolean);
+    const quotaHit = classifyQuotaEvidence(extraText);
+    const timeoutHit = !quotaHit ? classifyTimeoutEvidence(extraText) : null;
+    const blockedHit = !quotaHit && !timeoutHit ? classifyBlockedEvidence(extraText) : null;
+    if (quotaHit) {
+      state = 'quota';
+      effectiveStatus = 'quota';
+      attentionKind = 'quota';
+      attentionSeverity = SEVERITY_FOR.quota;
+      evidence = quotaHit.line;
+      dedupeDetail = `quota:${quotaHit.subtype}`;
+    } else if (timeoutHit) {
+      state = 'failed';
+      effectiveStatus = 'timeout';
+      attentionKind = 'timeout';
+      attentionSeverity = SEVERITY_FOR.timeout;
+      evidence = timeoutHit.line;
+      dedupeDetail = 'timeout';
+    } else if (blockedHit) {
+      state = 'blocked';
+      effectiveStatus = 'blocked';
+      attentionKind = 'blocked';
+      attentionSeverity = SEVERITY_FOR.blocked;
+      evidence = blockedHit.line;
+      dedupeDetail = `blocked:${evidenceFingerprint(blockedHit.line)}`;
+    } else {
+      state = 'failed';
+      attentionKind = 'failed';
+      attentionSeverity = SEVERITY_FOR.failed;
+      evidence = oneLine(meta.error || meta.reason || stderr.lines.at(-1) || stdout.lines.at(-1) || (exitCode != null ? `Exited with code ${exitCode}` : 'Run failed'), 180);
+      dedupeDetail = 'failed';
+    }
+    latestActivity = evidence;
+  } else if (activeRaw) {
+    const hasPid = !!(meta.processId || meta.runnerPid);
+    const pastGrace = now - startedAt > startGraceMs;
+    if (!pidAlive && (hasPid || pastGrace)) {
+      // Process vanished without writing DONE.txt or updating run.json -> exited-unread failure.
+      active = false;
+      needsAttention = true;
+      effectiveStatus = 'exited-unread';
+      const quotaHit = classifyQuotaEvidence(combinedLines);
+      const timeoutHit = !quotaHit ? classifyTimeoutEvidence(combinedLines) : null;
+      const blockedHit = !quotaHit && !timeoutHit ? classifyBlockedEvidence(combinedLines) : null;
+      if (quotaHit) {
+        state = 'quota';
+        attentionKind = 'quota';
+        attentionSeverity = SEVERITY_FOR.quota;
+        evidence = quotaHit.line;
+        dedupeDetail = `quota:${quotaHit.subtype}`;
+      } else if (timeoutHit) {
+        state = 'failed';
+        attentionKind = 'timeout';
+        attentionSeverity = SEVERITY_FOR.timeout;
+        evidence = timeoutHit.line;
+        dedupeDetail = 'timeout';
+      } else if (blockedHit) {
+        state = 'blocked';
+        attentionKind = 'blocked';
+        attentionSeverity = SEVERITY_FOR.blocked;
+        evidence = blockedHit.line;
+        dedupeDetail = `blocked:${evidenceFingerprint(blockedHit.line)}`;
+      } else {
+        state = 'failed';
+        attentionKind = 'failed';
+        attentionSeverity = SEVERITY_FOR.failed;
+        evidence = oneLine(stderr.lines.at(-1) || stdout.lines.at(-1) || 'Process exited without completion marker', 180);
+        dedupeDetail = 'failed';
+      }
+      latestActivity = evidence;
+    } else {
+      // Live running process: classify active evidence (quota / blocked / stale / healthy running).
+      active = true;
+      effectiveStatus = rawStatus;
+      const recentCombined = [...stderr.lines.slice(-6), ...stdout.lines.slice(-6)];
+      const quotaHit = classifyQuotaEvidence(recentCombined);
+      const blockedHit = !quotaHit ? classifyBlockedEvidence(recentCombined, { tailCount: 6 }) : null;
+      const noOutput = stdout.bytes === 0 && stderr.bytes === 0;
+      const refTime = noOutput ? startedAt : Math.max(lastLogMtime || 0, startedAt || 0);
+      const silentMs = Math.max(0, now - refTime);
+      const isStale = (noOutput && silentMs >= staleNoOutputMs) || (!noOutput && silentMs >= staleIdleMs);
+
+      if (quotaHit) {
+        state = 'quota';
+        needsAttention = true;
+        attentionKind = 'quota';
+        attentionSeverity = SEVERITY_FOR.quota;
+        evidence = quotaHit.line;
+        latestActivity = quotaHit.line;
+        dedupeDetail = `quota:${quotaHit.subtype}`;
+      } else if (blockedHit) {
+        state = 'blocked';
+        needsAttention = true;
+        attentionKind = 'blocked';
+        attentionSeverity = SEVERITY_FOR.blocked;
+        evidence = blockedHit.line;
+        latestActivity = blockedHit.line;
+        dedupeDetail = `blocked:${evidenceFingerprint(blockedHit.line)}`;
+      } else if (isStale) {
+        state = 'stale';
+        needsAttention = true;
+        attentionKind = 'stale';
+        attentionSeverity = SEVERITY_FOR.stale;
+        evidence = noOutput
+          ? `No output for ${formatDuration(silentMs)} (stdout 0 B, stderr 0 B)`
+          : `No log activity for ${formatDuration(silentMs)}${latestLogLine ? ` · last: ${oneLine(latestLogLine, 80)}` : ''}`;
+        latestActivity = evidence;
+        // Stable dedupe detail (ignores ticking duration) so stale does not re-alert every poll.
+        dedupeDetail = noOutput ? 'stale:no-output' : `stale:idle:${lastLogMtime}`;
+      } else {
+        state = 'running';
+        needsAttention = false;
+        attentionKind = null;
+        latestActivity = oneLine(latestLogLine, 140) || (rawStatus === 'starting' ? 'Starting…' : 'Running…');
+        evidence = latestActivity;
+      }
+    }
+  } else {
+    state = 'stopped';
+    effectiveStatus = rawStatus;
+    active = false;
+    latestActivity = oneLine(latestLogLine || rawStatus, 140);
+    evidence = latestActivity;
+  }
+
+  const endRef = active ? now : (completedAt ?? (lastActivityAt || now));
+  const elapsedMs = Math.max(0, endRef - startedAt);
+  const projectBase = meta.projectDir ? path.basename(String(meta.projectDir)) : '';
+
+  return {
+    id: runId,
+    source: 'external',
+    name: displayName,
+    worker: agent,
+    lane: projectBase ? `external · ${agent} (${projectBase})` : `external · ${agent}`,
+    state,
+    rawStatus,
+    effectiveStatus,
+    active,
+    needsAttention,
+    attentionKind,
+    attentionSeverity,
+    startedAt,
+    endedAt: active ? null : (completedAt ?? (lastActivityAt || null)),
+    elapsedMs,
+    lastActivityAt,
+    latestActivity,
+    evidence,
+    stdoutTail: stdout.lines,
+    stderrTail: stderr.lines,
+    stdoutBytes: stdout.bytes,
+    stderrBytes: stderr.bytes,
+    hasDoneMarker: doneMarker.exists,
+    hasBlockedMarker: blockedMarker.exists,
+    model: meta.model ?? null,
+    effort: meta.effort ?? null,
+    permissionProfile: meta.permissionProfile ?? null,
+    projectDir: meta.projectDir ?? null,
+    runDir,
+    processId: meta.processId ?? null,
+    runnerPid: meta.runnerPid ?? null,
+    childRunning,
+    runnerRunning,
+    pidAlive,
+    exitCode,
+    canStop: false,
+    canAnswer: false,
+    askQuestion: null,
+    canOpenFolder: true,
+    dedupeDetail,
+  };
+}
+
+/** Normalizes an internal Jarvis background agent (from agents.mjs) into the unified monitor shape. */
+export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFAULT_STALE_IDLE_MS } = {}) {
+  if (!a || !a.id) return null;
+  const startedAt = Number(a.started) || now;
+  const endedAt = Number(a.ended) || null;
+  const typeLabel = a.subLabel || a.type || 'agent';
+  const rawState = String(a.state || 'working');
+
+  let state = 'running';
+  let active = false;
+  let needsAttention = false;
+  let attentionKind = null;
+  let attentionSeverity = null;
+  let latestActivity = '';
+  let evidence = '';
+  let dedupeDetail = '';
+
+  if (rawState === 'working') {
+    active = true;
+    const stepText = oneLine(a.step || 'Working…', 140);
+    const quotaHit = classifyQuotaEvidence([stepText]);
+    if (quotaHit) {
+      state = 'quota';
+      needsAttention = true;
+      attentionKind = 'quota';
+      attentionSeverity = SEVERITY_FOR.quota;
+      evidence = quotaHit.line;
+      latestActivity = quotaHit.line;
+      dedupeDetail = `quota:${quotaHit.subtype}`;
+    } else if (a.lastEventAt && now - a.lastEventAt >= staleIdleMs) {
+      state = 'stale';
+      needsAttention = true;
+      attentionKind = 'stale';
+      attentionSeverity = SEVERITY_FOR.stale;
+      evidence = `No progress for ${formatDuration(now - a.lastEventAt)}`;
+      latestActivity = evidence;
+      dedupeDetail = `stale:${a.lastEventAt}`;
+    } else {
+      state = 'running';
+      latestActivity = stepText;
+      evidence = stepText;
+    }
+  } else if (rawState === 'waiting') {
+    active = true;
+    state = 'waiting';
+    needsAttention = true;
+    attentionKind = 'blocked';
+    attentionSeverity = SEVERITY_FOR.blocked;
+    evidence = oneLine(a.ask?.question || 'Waiting for operator approval', 180);
+    latestActivity = evidence;
+    dedupeDetail = `ask:${a.ask?.id ?? evidenceFingerprint(evidence)}`;
+  } else if (rawState === 'done') {
+    active = false;
+    state = 'finished';
+    attentionKind = 'finished';
+    attentionSeverity = SEVERITY_FOR.finished;
+    const outcome = oneLine(a.result?.outcome || 'Finished', 140);
+    const needsYou = a.result?.needs_you ? oneLine(a.result.needs_you, 100) : '';
+    latestActivity = outcome;
+    evidence = needsYou ? `${outcome} · Needs you: ${needsYou}` : outcome;
+    needsAttention = !!needsYou;
+    dedupeDetail = `done:${endedAt || a.runs || 1}`;
+  } else if (rawState === 'failed') {
+    active = false;
+    needsAttention = true;
+    const reason = oneLine(a.reason || 'Agent failed', 180);
+    const quotaHit = classifyQuotaEvidence([reason]);
+    const timeoutHit = !quotaHit ? classifyTimeoutEvidence([reason]) : null;
+    if (quotaHit) {
+      state = 'quota';
+      attentionKind = 'quota';
+      attentionSeverity = SEVERITY_FOR.quota;
+      dedupeDetail = `quota:${quotaHit.subtype}`;
+    } else if (timeoutHit) {
+      state = 'failed';
+      attentionKind = 'timeout';
+      attentionSeverity = SEVERITY_FOR.timeout;
+      dedupeDetail = 'timeout';
+    } else {
+      state = 'failed';
+      attentionKind = 'failed';
+      attentionSeverity = SEVERITY_FOR.failed;
+      dedupeDetail = `failed:${endedAt || 0}:${evidenceFingerprint(reason)}`;
+    }
+    latestActivity = reason;
+    evidence = reason;
+  } else {
+    active = false;
+    state = 'stopped';
+    latestActivity = oneLine(a.reason || 'Stopped', 140);
+    evidence = latestActivity;
+  }
+
+  const liveWorkMs = Number(a.workMs ?? 0) + (rawState === 'working' && Number(a.workFrom) ? Math.max(0, now - Number(a.workFrom)) : 0);
+  const elapsedMs = active
+    ? Math.max(0, liveWorkMs || (now - startedAt))
+    : Math.max(0, liveWorkMs || ((endedAt ?? now) - startedAt));
+
+  return {
+    id: String(a.id),
+    source: 'internal',
+    name: String(a.title || 'Agent'),
+    worker: String(typeLabel),
+    lane: `internal · ${typeLabel}`,
+    state,
+    rawStatus: rawState,
+    effectiveStatus: state,
+    active,
+    needsAttention,
+    attentionKind,
+    attentionSeverity,
+    startedAt,
+    endedAt: active ? null : endedAt,
+    elapsedMs,
+    lastActivityAt: active ? now : (endedAt ?? startedAt),
+    latestActivity,
+    evidence,
+    stdoutTail: a.result?.report ? meaningfulLines(a.result.report, 8) : [],
+    stderrTail: rawState === 'failed' && a.reason ? [String(a.reason)] : [],
+    stdoutBytes: 0,
+    stderrBytes: 0,
+    hasDoneMarker: rawState === 'done',
+    hasBlockedMarker: rawState === 'waiting',
+    model: a.model?.model ?? null,
+    effort: null,
+    permissionProfile: null,
+    projectDir: a.project ?? a.dir ?? null,
+    runDir: a.dir ?? null,
+    processId: null,
+    runnerPid: null,
+    childRunning: active,
+    runnerRunning: active,
+    pidAlive: active,
+    exitCode: rawState === 'done' ? 0 : rawState === 'failed' ? 1 : null,
+    canStop: active,
+    canAnswer: rawState === 'waiting' && !!a.ask,
+    askQuestion: a.ask?.question ?? null,
+    canOpenFolder: !!a.dir,
+    dedupeDetail,
+  };
+}
+
+/**
+ * Inspects the existing AgentOps HTML dashboard files (read-only) without exposing secrets/tokens to the DOM.
+ */
+export function inspectDashboard(agentOpsRoot, { isPidAlive = defaultIsPidAlive } = {}) {
+  const empty = { available: false, mode: null, liveRunning: false, dataUpdatedAt: null, liveUrl: null, staticHtmlPath: null };
+  if (!agentOpsRoot) return empty;
+  let rootExists = false;
+  try { rootExists = fs.statSync(agentOpsRoot).isDirectory(); } catch { return empty; }
+  if (!rootExists) return empty;
+
+  let liveRunning = false;
+  let liveUrl = null;
+  const pidFile = path.join(agentOpsRoot, 'live-server.pid');
+  const urlFile = path.join(agentOpsRoot, 'live-server.url');
+  try {
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    if (isPidAlive(pid)) {
+      const candidate = fs.readFileSync(urlFile, 'utf8').trim();
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+        liveRunning = true;
+        liveUrl = parsed.href;
+      }
+    }
+  } catch {}
+
+  let staticHtmlPath = null;
+  const htmlCandidate = path.join(agentOpsRoot, 'dashboard.html');
+  try {
+    if (fs.statSync(htmlCandidate).isFile()) staticHtmlPath = htmlCandidate;
+  } catch {}
+
+  let dataUpdatedAt = null;
+  for (const name of ['dashboard-data.json', 'dashboard-data.js']) {
+    try {
+      const st = fs.statSync(path.join(agentOpsRoot, name));
+      if (st.isFile()) dataUpdatedAt = Math.max(dataUpdatedAt || 0, Math.trunc(st.mtimeMs));
+    } catch {}
+  }
+
+  const available = !!(liveUrl || staticHtmlPath);
+  const mode = liveUrl ? 'live' : staticHtmlPath ? 'static' : null;
+  return { available, mode, liveRunning, dataUpdatedAt, liveUrl, staticHtmlPath };
+}
+
+function eventSummaryFor(agent) {
+  const who = agent.name || agent.worker || agent.id;
+  switch (agent.attentionKind) {
+    case 'finished': return `${who} finished: ${oneLine(agent.evidence || 'completed', 96)}`;
+    case 'blocked': return `${who} needs input: ${oneLine(agent.evidence || 'blocked', 96)}`;
+    case 'failed': return `${who} failed: ${oneLine(agent.evidence || 'error', 96)}`;
+    case 'timeout': return `${who} timed out: ${oneLine(agent.evidence || 'timeout', 96)}`;
+    case 'stale': return `${who} appears stale: ${oneLine(agent.evidence || 'no recent output', 96)}`;
+    case 'quota': return `${who} hit quota/rate limit: ${oneLine(agent.evidence || 'rate limited', 96)}`;
+    default: return `${who}: ${oneLine(agent.evidence || agent.state, 96)}`;
+  }
+}
+
+const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, stale: 2, failed: 3, running: 4, finished: 5, stopped: 6 };
+
+function sortAgents(list) {
+  return [...list].sort((a, b) => {
+    const aUnread = a.unreadEventIds.length > 0 ? 0 : 1;
+    const bUnread = b.unreadEventIds.length > 0 ? 0 : 1;
+    if (aUnread !== bUnread) return aUnread - bUnread;
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    const pa = STATE_PRIORITY[a.state] ?? 9;
+    const pb = STATE_PRIORITY[b.state] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return (b.startedAt || 0) - (a.startedAt || 0);
+  });
+}
+
+function buildCompactSummary({ activeCount, unreadCount, attentionCount, agents }) {
+  if (unreadCount > 0 && activeCount > 0) {
+    return `${activeCount} active · ${unreadCount} alert${unreadCount === 1 ? '' : 's'}`;
+  }
+  if (unreadCount > 0) {
+    return `${unreadCount} agent alert${unreadCount === 1 ? '' : 's'}`;
+  }
+  if (activeCount > 0) {
+    if (activeCount === 1) {
+      const a = agents.find((x) => x.active);
+      return a ? `${a.name} · ${a.state}` : '1 agent active';
+    }
+    return `${activeCount} agents active`;
+  }
+  if (attentionCount > 0) return `${attentionCount} needing attention`;
+  return 'No active agents';
+}
+
+/**
+ * Creates the unified agent monitor + notification lane.
+ *
+ * Options:
+ * - runsDir: external AgentOps runs directory (read-only; e.g. C:\Users\<user>\agentops\runs).
+ * - agentOpsRoot: root folder of AgentOps dashboard (defaults to parent of runsDir).
+ * - internalAgents: () => array of internal agents from agents.mjs.
+ * - stateFile: optional Jarvis-owned JSON file for persisting acknowledged event keys (~/Jarvis/Data/...).
+ * - onUpdate: (publicSnapshot) => void — called whenever visible state or alerts change.
+ * - onNotification: (event) => void — called once for each newly emitted unacknowledged event.
+ * - isPidAlive: (pid) => boolean — injectable for deterministic tests.
+ * - now: () => epochMs — injectable clock for deterministic tests.
+ * - staleNoOutputMs / staleIdleMs / startGraceMs / recentWindowMs
+ * - alertOnBaselineTerminal: boolean (default false: historical runs already finished before startup start acknowledged).
+ */
+export function createAgentMonitor({
+  runsDir = '',
+  agentOpsRoot = '',
+  internalAgents = () => [],
+  stateFile = '',
+  onUpdate = () => {},
+  onNotification = () => {},
+  log = () => {},
+  isPidAlive = defaultIsPidAlive,
+  now = () => Date.now(),
+  staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
+  staleIdleMs = DEFAULT_STALE_IDLE_MS,
+  startGraceMs = DEFAULT_START_GRACE_MS,
+  recentWindowMs = DEFAULT_RECENT_WINDOW_MS,
+  alertOnBaselineTerminal = false,
+} = {}) {
+  const launchAt = now();
+  const rootDir = agentOpsRoot || (runsDir ? path.dirname(runsDir) : '');
+  const ackedKeys = new Set();
+  const reportedKeys = new Set();
+  const eventsByKey = new Map(); // dedupeKey -> event
+  let initialized = false;
+  let lastAgents = [];
+  let lastDashboard = { available: false, mode: null, liveRunning: false, dataUpdatedAt: null, liveUrl: null, staticHtmlPath: null };
+  let lastEmitSig = '';
+
+  // Load persisted acknowledgement keys from Jarvis's own Data dir (never touches external runsDir).
+  if (stateFile) {
+    const saved = readJsonSafe(stateFile);
+    if (Array.isArray(saved?.ackedKeys)) {
+      for (const k of saved.ackedKeys.slice(-MAX_STORED_ACKS)) ackedKeys.add(String(k));
+    }
+  }
+
+  function persistState() {
+    if (!stateFile) return;
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      const arr = [...ackedKeys].slice(-MAX_STORED_ACKS);
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, ackedKeys: arr }, null, 2));
+    } catch (e) {
+      log('agent_monitor_save', { error: String(e?.message ?? e).slice(0, 120) });
+    }
+  }
+
+  function scanExternalRuns(t) {
+    if (!runsDir) return [];
+    let entries;
+    try {
+      entries = fs.readdirSync(runsDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const runDir = path.join(runsDir, ent.name);
+      const meta = readJsonSafe(path.join(runDir, 'run.json'));
+      if (!meta) continue;
+      const inspected = inspectExternalRun(runDir, meta, {
+        now: t,
+        isPidAlive,
+        staleNoOutputMs,
+        staleIdleMs,
+        startGraceMs,
+      });
+      if (!inspected) continue;
+      // Keep all active runs and terminal runs within the recent window.
+      const ref = inspected.endedAt ?? inspected.lastActivityAt ?? inspected.startedAt ?? t;
+      if (!inspected.active && t - ref > recentWindowMs) continue;
+      out.push(inspected);
+    }
+    return out;
+  }
+
+  function scanInternalAgents(t) {
+    const list = Array.isArray(internalAgents?.()) ? internalAgents() : [];
+    const out = [];
+    for (const a of list) {
+      const norm = normalizeInternalAgent(a, { now: t, staleIdleMs });
+      if (!norm) continue;
+      const ref = norm.endedAt ?? norm.startedAt ?? t;
+      if (!norm.active && t - ref > recentWindowMs) continue;
+      out.push(norm);
+    }
+    return out;
+  }
+
+  function reconcileNotifications(allAgents, t, isInitial) {
+    const fresh = [];
+    for (const ag of allAgents) {
+      if (!ag.attentionKind || !EVENT_KINDS.includes(ag.attentionKind)) continue;
+      const dedupeKey = `${ag.source}:${ag.id}:${ag.attentionKind}:${ag.dedupeDetail || ag.state}`;
+      const existing = eventsByKey.get(dedupeKey);
+      if (existing) {
+        existing.updatedAt = t;
+        existing.summary = eventSummaryFor(ag);
+        existing.evidence = ag.evidence;
+        if (ackedKeys.has(dedupeKey)) existing.acknowledged = true;
+        if (reportedKeys.has(dedupeKey)) existing.reportedToJarvis = true;
+        continue;
+      }
+
+      const terminalTime = ag.endedAt ?? ag.lastActivityAt ?? ag.startedAt ?? t;
+      const isHistoricalBaseline = isInitial && !alertOnBaselineTerminal && !ag.active && terminalTime < launchAt;
+      const alreadyAcked = isHistoricalBaseline || ackedKeys.has(dedupeKey);
+      const alreadyReported = isHistoricalBaseline || reportedKeys.has(dedupeKey);
+
+      const evt = {
+        id: dedupeKey,
+        dedupeKey,
+        agentId: ag.id,
+        source: ag.source,
+        agentName: ag.name,
+        worker: ag.worker,
+        lane: ag.lane,
+        kind: ag.attentionKind,
+        severity: ag.attentionSeverity || SEVERITY_FOR[ag.attentionKind] || 'info',
+        summary: eventSummaryFor(ag),
+        evidence: ag.evidence,
+        projectDir: ag.projectDir,
+        runDir: ag.runDir,
+        createdAt: t,
+        updatedAt: t,
+        acknowledged: alreadyAcked,
+        acknowledgedAt: alreadyAcked ? t : null,
+        reportedToJarvis: alreadyReported,
+        baseline: isHistoricalBaseline,
+      };
+      eventsByKey.set(dedupeKey, evt);
+      if (!alreadyAcked) fresh.push(evt);
+    }
+
+    // Keep bounded history (preserve unacknowledged first, then newest).
+    if (eventsByKey.size > MAX_NOTIFICATIONS * 2) {
+      const sorted = [...eventsByKey.values()].sort((a, b) => Number(a.acknowledged) - Number(b.acknowledged) || b.updatedAt - a.updatedAt);
+      const keep = new Set(sorted.slice(0, MAX_NOTIFICATIONS).map((e) => e.dedupeKey));
+      for (const k of eventsByKey.keys()) if (!keep.has(k)) eventsByKey.delete(k);
+    }
+
+    for (const evt of fresh) {
+      log('agent_monitor_event', { id: evt.agentId, source: evt.source, kind: evt.kind, severity: evt.severity });
+      try { onNotification(evt); } catch {}
+    }
+  }
+
+  function buildSnapshot(t) {
+    const unreadByAgent = new Map();
+    const visibleNotifs = [];
+    for (const evt of eventsByKey.values()) {
+      if (evt.baseline && evt.acknowledged) continue;
+      visibleNotifs.push({
+        id: evt.id,
+        agentId: evt.agentId,
+        agentName: evt.agentName,
+        source: evt.source,
+        lane: evt.lane,
+        kind: evt.kind,
+        severity: evt.severity,
+        summary: evt.summary,
+        evidence: evt.evidence,
+        createdAt: evt.createdAt,
+        acknowledged: evt.acknowledged,
+        acknowledgedAt: evt.acknowledgedAt,
+      });
+      if (!evt.acknowledged) {
+        const key = `${evt.source}:${evt.agentId}`;
+        if (!unreadByAgent.has(key)) unreadByAgent.set(key, []);
+        unreadByAgent.get(key).push(evt.id);
+      }
+    }
+    visibleNotifs.sort((a, b) => Number(a.acknowledged) - Number(b.acknowledged) || (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0) || b.createdAt - a.createdAt);
+
+    const enriched = sortAgents(lastAgents.map((ag) => {
+      const unreadEventIds = unreadByAgent.get(`${ag.source}:${ag.id}`) ?? [];
+      return {
+        id: ag.id,
+        source: ag.source,
+        name: ag.name,
+        worker: ag.worker,
+        lane: ag.lane,
+        state: ag.state,
+        active: ag.active,
+        needsAttention: ag.needsAttention || unreadEventIds.length > 0,
+        attentionKind: ag.attentionKind,
+        attentionSeverity: ag.attentionSeverity,
+        startedAt: ag.startedAt,
+        endedAt: ag.endedAt,
+        elapsedMs: ag.elapsedMs,
+        lastActivityAt: ag.lastActivityAt,
+        latestActivity: ag.latestActivity,
+        evidence: ag.evidence,
+        stdoutTail: ag.stdoutTail,
+        stderrTail: ag.stderrTail,
+        model: ag.model,
+        effort: ag.effort,
+        projectDir: ag.projectDir,
+        runDir: ag.runDir,
+        exitCode: ag.exitCode,
+        pidAlive: ag.pidAlive,
+        canStop: ag.canStop,
+        canAnswer: ag.canAnswer,
+        askQuestion: ag.askQuestion,
+        canOpenFolder: ag.canOpenFolder,
+        unreadEventIds,
+      };
+    }));
+
+    const activeCount = enriched.filter((a) => a.active).length;
+    const unreadNotifs = visibleNotifs.filter((n) => !n.acknowledged);
+    const unreadCount = unreadNotifs.length;
+    const attentionCount = enriched.filter((a) => a.needsAttention).length;
+    let highestSeverity = null;
+    for (const n of unreadNotifs) {
+      if (!highestSeverity || (SEVERITY_RANK[n.severity] ?? 0) > (SEVERITY_RANK[highestSeverity] ?? 0)) {
+        highestSeverity = n.severity;
+      }
+    }
+
+    return {
+      generatedAt: new Date(t).toISOString(),
+      now: t,
+      summary: {
+        activeCount,
+        attentionCount,
+        unreadCount,
+        totalCount: enriched.length,
+        highestSeverity,
+        compactText: buildCompactSummary({ activeCount, unreadCount, attentionCount, agents: enriched }),
+      },
+      // Token-safe dashboard metadata for the overlay DOM (actual URL resolved on-demand in sidecar).
+      dashboard: {
+        available: lastDashboard.available,
+        mode: lastDashboard.mode,
+        liveRunning: lastDashboard.liveRunning,
+        dataUpdatedAt: lastDashboard.dataUpdatedAt,
+      },
+      agents: enriched.slice(0, 24),
+      notifications: visibleNotifs.slice(0, MAX_NOTIFICATIONS),
+    };
+  }
+
+  function snapshotSignature(snap) {
+    // Excludes ticking timestamps/elapsedMs so steady running agents don't flood IPC every poll.
+    return JSON.stringify({
+      summary: snap.summary,
+      dashboard: snap.dashboard,
+      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
+      notifications: snap.notifications.map((n) => [n.id, n.acknowledged, n.summary]),
+    });
+  }
+
+  function poll({ forceEmit = false } = {}) {
+    const t = now();
+    const isInitial = !initialized;
+    initialized = true;
+    const external = scanExternalRuns(t);
+    const internal = scanInternalAgents(t);
+    lastAgents = [...external, ...internal];
+    lastDashboard = inspectDashboard(rootDir, { isPidAlive });
+    reconcileNotifications(lastAgents, t, isInitial);
+
+    const snap = buildSnapshot(t);
+    const sig = snapshotSignature(snap);
+    if (forceEmit || sig !== lastEmitSig) {
+      lastEmitSig = sig;
+      try { onUpdate(snap); } catch {}
+    }
+    return snap;
+  }
+
+  function acknowledge({ id = null, agentId = null, all = false } = {}) {
+    const t = now();
+    let changed = 0;
+    for (const evt of eventsByKey.values()) {
+      const hit = all || (id && evt.id === id) || (agentId && evt.agentId === agentId);
+      if (!hit || evt.acknowledged) continue;
+      evt.acknowledged = true;
+      evt.acknowledgedAt = t;
+      ackedKeys.add(evt.dedupeKey);
+      changed++;
+    }
+    if (changed > 0) {
+      persistState();
+      log('agent_monitor_ack', { count: changed, all: !!all, ...(agentId ? { agentId } : {}) });
+    }
+    const snap = buildSnapshot(t);
+    lastEmitSig = snapshotSignature(snap);
+    try { onUpdate(snap); } catch {}
+    return { ok: true, acknowledged: changed, unreadCount: snap.summary.unreadCount };
+  }
+
+  /**
+   * Structured internal news items for Jarvis's chat layer (newsDesk in sidekick.mjs).
+   * Returns unreported events that agents.news() does not already cover (all external runs,
+   * plus internal quota/stale/timeout signals), without repeating unchanged events.
+   */
+  function pendingNews() {
+    const out = [];
+    for (const evt of eventsByKey.values()) {
+      if (evt.reportedToJarvis || evt.baseline) continue;
+      // agents.mjs already announces internal ask/done/failed through agents.news(); avoid double-reporting those.
+      if (evt.source === 'internal' && (evt.kind === 'finished' || evt.kind === 'blocked' || evt.kind === 'failed')) continue;
+      out.push({
+        id: evt.id,
+        monitorEvent: true,
+        title: evt.agentName,
+        type: evt.lane,
+        kind: evt.kind,
+        old: false,
+        outcome: evt.kind === 'finished' ? evt.evidence : null,
+        report: null,
+        needs_you: evt.kind === 'blocked' ? evt.evidence : null,
+        files: [],
+        place: evt.projectDir || evt.runDir || null,
+        question: evt.kind === 'blocked' ? evt.evidence : null,
+        reason: evt.evidence,
+        asked: null,
+        summary: evt.summary,
+        evidence: evt.evidence,
+        agentId: evt.agentId,
+        source: evt.source,
+      });
+    }
+    out.sort((a, b) => (SEVERITY_RANK[SEVERITY_FOR[b.kind]] ?? 0) - (SEVERITY_RANK[SEVERITY_FOR[a.kind]] ?? 0));
+    return out;
+  }
+
+  function markReported(ids) {
+    let n = 0;
+    for (const id of ids ?? []) {
+      const evt = eventsByKey.get(String(id));
+      if (evt && !evt.reportedToJarvis) {
+        evt.reportedToJarvis = true;
+        reportedKeys.add(evt.dedupeKey);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /**
+   * Stable prompt-cache-friendly summary for Jarvis's <live-state> block.
+   * Uses start clock (HH:MM) rather than live-ticking seconds so the prompt prefix stays cached
+   * until an agent or notification genuinely changes.
+   */
+  function liveText() {
+    const ext = lastAgents.filter((a) => a.source === 'external');
+    const unread = [...eventsByKey.values()].filter((e) => !e.acknowledged);
+    if (!ext.length && !unread.length) return '';
+    const lines = [];
+    const shownExt = ext.filter((a) => a.active || a.needsAttention || unread.some((u) => u.agentId === a.id)).slice(0, 8);
+    for (const a of shownExt) {
+      const start = a.startedAt ? ` started ${clockHHMM(a.startedAt)}` : '';
+      const model = a.model ? ` [${a.model}]` : '';
+      const attn = a.attentionKind ? ` (attention: ${a.attentionKind})` : '';
+      lines.push(`- ${a.id} "${a.name}" (${a.lane}${model}${start}): ${a.state}${attn} — ${oneLine(a.latestActivity || a.evidence || a.state, 120)}`);
+    }
+    if (unread.length) {
+      lines.push('Unacknowledged agent notifications:');
+      for (const u of unread.slice(0, 8)) {
+        lines.push(`- [${u.kind.toUpperCase()}] ${u.agentId} (${u.lane}): ${oneLine(u.evidence || u.summary, 140)} (event id: ${u.id})`);
+      }
+    }
+    if (!lines.length) return '';
+    return `External AgentOps runs & attention alerts (read-only; use agent_monitor to inspect or ack):\n${lines.join('\n')}`;
+  }
+
+  /** Backward-compatible AgentOps dashboard-data.json shape with additive Jarvis fields. */
+  function toDashboardData() {
+    const t = now();
+    const snap = buildSnapshot(t);
+    const ext = lastAgents.filter((a) => a.source === 'external');
+    return {
+      generatedAt: snap.generatedAt,
+      activeCount: ext.filter((r) => r.active).length,
+      attentionCount: snap.summary.attentionCount,
+      unreadCount: snap.summary.unreadCount,
+      runs: ext.map((r) => ({
+        runId: r.id,
+        agent: r.worker,
+        displayName: r.name,
+        status: r.rawStatus,
+        effectiveStatus: r.effectiveStatus,
+        active: r.active,
+        processId: r.processId,
+        runnerPid: r.runnerPid,
+        childRunning: r.childRunning,
+        runnerRunning: r.runnerRunning,
+        exitCode: r.exitCode,
+        projectDir: r.projectDir,
+        model: r.model,
+        effort: r.effort,
+        permissionProfile: r.permissionProfile,
+        done: r.hasDoneMarker,
+        blocked: r.hasBlockedMarker,
+        stdoutTail: r.stdoutTail,
+        stderrTail: r.stderrTail,
+        state: r.state,
+        attentionKind: r.attentionKind,
+        needsAttention: r.needsAttention,
+        elapsedMs: r.elapsedMs,
+        latestActivity: r.latestActivity,
+        evidence: r.evidence,
+      })),
+      notifications: snap.notifications,
+    };
+  }
+
+  /** Resolves a safe open target (dashboard live URL / static HTML or a known scanned runDir). */
+  function resolveOpenTarget({ kind, id } = {}) {
+    if (kind === 'dashboard') {
+      const d = inspectDashboard(rootDir, { isPidAlive });
+      if (d.liveUrl) return { kind: 'url', target: d.liveUrl };
+      if (d.staticHtmlPath) return { kind: 'file', target: d.staticHtmlPath };
+      return { error: 'No AgentOps HTML dashboard was found.' };
+    }
+    if (kind === 'run_dir' && id) {
+      const ag = lastAgents.find((a) => a.id === String(id));
+      if (!ag?.runDir) return { error: `No folder recorded for agent ${id}.` };
+      return { kind: 'folder', target: ag.runDir };
+    }
+    return { error: 'Unknown monitor open request.' };
+  }
+
+  function inspectAgent(id) {
+    const ag = lastAgents.find((a) => a.id === String(id));
+    if (!ag) return null;
+    const notifs = [...eventsByKey.values()].filter((e) => e.agentId === ag.id && !(e.baseline && e.acknowledged));
+    return { ...ag, notifications: notifs };
+  }
+
+  return {
+    poll,
+    syncInternal: () => poll({ forceEmit: false }),
+    snapshot: () => buildSnapshot(now()),
+    acknowledge,
+    pendingNews,
+    markReported,
+    liveText,
+    toDashboardData,
+    resolveOpenTarget,
+    inspectAgent,
+    get runsDir() { return runsDir; },
+    get agentOpsRoot() { return rootDir; },
+  };
+}

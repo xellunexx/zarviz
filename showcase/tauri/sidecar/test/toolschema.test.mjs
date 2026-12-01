@@ -4,13 +4,13 @@ import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { createTools, shellFor } from '../tools.mjs';
 
 const noop = async () => {};
-const { tools } = createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test', focus: { start: () => 'ok', stop: () => 'ok' }, jobs: { changed: () => {}, run: async () => ({ id: 'a1' }) }, skills: { changed: () => {} }, selfEditGate: { hasPending: () => false }, agentPolicies: { hasPending: () => false, listPolicies: () => [] }, capabilityRegistry: { lookup: () => ({}) }, projectMap: { lookup: () => ({}) } });
+const { tools } = createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test', focus: { start: () => 'ok', stop: () => 'ok' }, jobs: { changed: () => {}, run: async () => ({ id: 'a1' }) }, skills: { changed: () => {} }, selfEditGate: { hasPending: () => false }, agentPolicies: { hasPending: () => false, listPolicies: () => [] }, agentMonitor: { snapshot: () => ({}), inspectAgent: () => null, acknowledge: () => ({ ok: true }), poll: () => ({}) }, capabilityRegistry: { lookup: () => ({}) }, projectMap: { lookup: () => ({}) } });
 // Focus mode's tools are there where the window in front can be read (focus given), and checked below with the rest.
 assert.ok(tools.some((t) => t.name === 'start_focus') && tools.some((t) => t.name === 'stop_focus'), 'focus tools');
 
-// Scheduled jobs', skills', and agent-policy tools are there when configured, and checked below with the rest.
-for (const n of ['schedule_job', 'update_job', 'list_jobs', 'use_skill', 'save_skill', 'forget_skill', 'install_skill', 'agent_policy', 'run_agent_policy']) assert.ok(tools.some((t) => t.name === n), n);
-assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' }).tools.some((t) => t.name === 'schedule_job' || t.name === 'agent_policy' || t.name === 'run_agent_policy'), 'no job or policy tools when unconfigured');
+// Scheduled jobs', skills', agent-policy, and agent-monitor tools are there when configured, and checked below with the rest.
+for (const n of ['schedule_job', 'update_job', 'list_jobs', 'use_skill', 'save_skill', 'forget_skill', 'install_skill', 'agent_policy', 'run_agent_policy', 'agent_monitor']) assert.ok(tools.some((t) => t.name === n), n);
+assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' }).tools.some((t) => t.name === 'schedule_job' || t.name === 'agent_policy' || t.name === 'run_agent_policy' || t.name === 'agent_monitor'), 'no job, policy, or monitor tools when unconfigured');
 
 // Connections' tools (mcp.mjs) are checked with the rest.
 {

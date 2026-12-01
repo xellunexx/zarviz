@@ -14,6 +14,7 @@ import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createSelfEditGate } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
+import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
@@ -819,6 +820,20 @@ const agentPolicies = createAgentPolicyStore({
   onChange: () => { if (typeof panel === 'function' && panelOpen) panel(); },
 });
 
+// Unified running-agents monitor & notification lane: tracks internal Jarvis agents + read-only external AgentOps runs.
+let internalAgentsList = () => [];
+const AGENTOPS_ROOT = process.env.AGENTOPS_ROOT || path.join(HOME, 'agentops');
+const AGENTOPS_RUNS_DIR = process.env.AGENTOPS_RUNS_DIR || path.join(AGENTOPS_ROOT, 'runs');
+let agentMonitorTimer = null;
+const agentMonitor = createAgentMonitor({
+  runsDir: AGENTOPS_RUNS_DIR,
+  agentOpsRoot: AGENTOPS_ROOT,
+  internalAgents: () => internalAgentsList(),
+  stateFile: path.join(DATA_DIR, 'agent-monitor-state.json'),
+  onUpdate: (snap) => ui({ kind: 'agent_monitor', ...snap }),
+  log: (kind, data) => logLine(kind, data),
+});
+
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
@@ -854,7 +869,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
-  agentPolicies, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -879,7 +894,7 @@ tools.push({
 let turnImage = null; // the picture sent with the request being answered, for send_agent's "snap"
 const skillsUsed = new Set(); // skills followed during the request being answered (the learning pass may improve one)
 const agents = createAgents({
-  fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
+  fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
@@ -894,6 +909,8 @@ const agents = createAgents({
     reveal: async (p) => reveal(p),
   },
 });
+internalAgentsList = () => agents.list();
+agents.loaded.then(() => agentMonitor.poll({ forceEmit: false })).catch(() => {});
 tools.push(...agents.tools);
 // Claude Code's and Antigravity's management commands, and an agent chat opened in Antigravity (codetools.mjs): each
 // change asked every time, Skip Allow prompts or not; folders checked like a Claude Code run's.
@@ -981,6 +998,7 @@ function anim(name, args = {}) {
     case 'request_self_edit_approval': return { tool: 'write', variant: 'edit', label: 'requesting approval', detail: 'in-house edit' };
     case 'agent_policy': return { tool: args.action === 'list' || args.action === 'get' ? 'read' : 'write', variant: args.action === 'list' || args.action === 'get' ? 'search' : 'edit', label: args.action === 'list' || args.action === 'get' ? 'checking' : 'updating', detail: args.id ? `policy ${String(args.id).slice(0, 24)}` : 'agent policies' };
     case 'run_agent_policy': return { tool: 'run', variant: 'progress', label: args.dry_run ? 'checking' : 'running', detail: `policy ${String(args.id ?? '').slice(0, 28)}` };
+    case 'agent_monitor': return { tool: 'read', variant: 'search', label: args.action === 'ack' ? 'acknowledging' : 'checking', detail: args.id ? String(args.id).slice(0, 24) : 'running agents' };
     case 'local_lookup': return { tool: 'read', variant: 'search', label: 'checking', detail: String(args.query || args.section || 'local tools').slice(0, 24) };
     case 'run_command': return { tool: 'run', variant: 'progress', label: 'running', detail: String(args.command).slice(0, 40) };
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
@@ -1061,7 +1079,7 @@ const LIVE_VOICE_LINE = () => `- Voice: this is a Live call: ${userName} just ta
 const livePrompt = (context = '', { live = false } = {}) => {
   const facts = pickFacts(context, 40), total = listFacts().length;
   if (!live) lastFactIds = facts.map((f) => f.id);
-  const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText(), linkedTools = mcp.toolIndexText();
+  const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), monitored = agentMonitor.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText(), linkedTools = mcp.toolIndexText();
   const approvedPolicies = agentPolicies.promptSummary();
   const se = selfEditGate.status();
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
@@ -1072,7 +1090,7 @@ ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
-${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}`;
+${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}${monitored ? `\n${monitored}` : ''}`;
   return { turn, memory };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
@@ -1706,7 +1724,8 @@ const autoListenOn = () => VOICE_OK && !!config.voice && !!config.autoListen && 
 let voiceBusy = false, saidPending = false, saidCap = null;
 const desk = newsDesk({
   gates: () => ({ busy, queued, barOpen: !!barAsk, voice: voiceBusy || liveCall.busy(), saidPending, autoListen: !!autoTurn, asking: pending.size > 0, onboarding, intro: !!intro, loggingIn: !!loggingIn }),
-  news: () => agents.news(), markTold: (ids) => agents.markTold(ids), userName,
+  news: () => [...agents.news(), ...agentMonitor.pendingNews()],
+  markTold: (ids) => { agents.markTold(ids); agentMonitor.markReported(ids); }, userName,
   // An open Live call takes the news itself (at its next quiet moment); otherwise it's a Classic system turn.
   enqueue: (text, ids) => { if (liveCall.news(text)) desk.started(ids); else enqueue(text, { news: ids }); }, say: (text, mood) => say(text, mood),
   signedIn: () => signedIn.size > 0 && [...signedIn.values()].some(Boolean),
@@ -3465,6 +3484,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (config.onboarded) ui({ kind: 'greet' });
     uiWire.hello();
     agents.sync();
+    agentMonitor.poll({ forceEmit: true });
     offerResume('launch').catch((e) => console.error('resume', e));
     if (!windowsWatched) { windowsWatched = true; watchWindows(); }
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
@@ -3538,10 +3558,34 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
+  // Running-agents monitor & notification lane: ack alerts, refresh, and safely open HTML dashboard or run folder.
+  else if (m.type === 'agent_monitor_ack') {
+    agentMonitor.acknowledge({ id: m.id ? String(m.id) : null, agentId: m.agentId ? String(m.agentId) : null, all: m.all === true });
+  } else if (m.type === 'agent_monitor_refresh') {
+    agentMonitor.poll({ forceEmit: true });
+  } else if (m.type === 'agent_monitor_open') {
+    const reqKind = String(m.kind ?? '');
+    const resolved = agentMonitor.resolveOpenTarget({ kind: reqKind, id: m.id ? String(m.id) : null });
+    if (resolved?.error) {
+      logLine('agent_monitor_open', { kind: reqKind, ok: false, error: resolved.error });
+    } else if (resolved?.kind === 'url') {
+      const v = checkLink(resolved.target);
+      if (v.level === SAFE) { openUrl(resolved.target); logLine('agent_monitor_open', { kind: reqKind, mode: 'url', ok: true }); }
+      else logLine('agent_monitor_open', { kind: reqKind, mode: 'url', ok: false, blocked: true });
+    } else if (resolved?.target) {
+      const v = checkOpen(resolved.target, HOME);
+      if (v.level === SAFE) {
+        const p = resolved.target;
+        const done = process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], (err) => r({ err })));
+        done.then((r) => logLine('agent_monitor_open', { kind: reqKind, mode: resolved.kind, ok: !r?.err })).catch(() => {});
+      } else logLine('agent_monitor_open', { kind: reqKind, mode: resolved.kind, ok: false, blocked: true });
+    }
+  }
 }).on('close', () => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (busy) syncSession();
   liveCall.hangUp('quit');
+  clearInterval(agentMonitorTimer);
   agents.stopAll();
   mcp.dispose();
   closeSpare();
@@ -3653,6 +3697,12 @@ if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() =>
 // News from background agents (done, couldn't finish, waiting for a yes): one system turn for all of it, only when
 // the chat is free and it has been quiet a moment. Ended before this launch: kept for their next message instead.
 setInterval(() => desk.tick(), 1000).unref?.();
+// Read-only poll of external AgentOps runs + internal agent state for the running-agents box & notifications lane.
+try { agentMonitor.poll({ forceEmit: false }); } catch (e) { console.error('agent_monitor', e?.message ?? e); }
+agentMonitorTimer = setInterval(() => {
+  try { agentMonitor.poll(); } catch (e) { console.error('agent_monitor', e?.message ?? e); }
+}, 3000);
+agentMonitorTimer.unref?.();
 
 // Pick up where we left off.
 resumed.then(() => menu());

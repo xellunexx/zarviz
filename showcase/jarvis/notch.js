@@ -73,6 +73,20 @@
 .nc-bbtn[data-copied="true"] { background: var(--accent); color: #032722; border-color: var(--accent); }
 .nc-bbtn.danger, .nc-rbtn.danger { color: #ffb4a8; border-color: rgba(255, 138, 120, .38); background: rgba(255, 106, 47, .12); }
 .nc-bbtn.danger:hover, .nc-rbtn.danger:hover { background: rgba(255, 106, 47, .26); color: #fff; border-color: #ff8a78; }
+.nc-bbtn.has-alert, .nc-rbtn.has-alert { color: #ffcf86; border-color: rgba(255, 207, 134, .75); background: rgba(255, 184, 77, .22); animation: nc-alert-blink 1s ease-in-out infinite; }
+.nc-bbtn.has-alert[data-severity="error"], .nc-rbtn.has-alert[data-severity="error"] { color: #ffb4a8; border-color: rgba(255, 138, 120, .82); background: rgba(255, 106, 67, .26); }
+.nc-bbtn.has-alert[data-severity="info"], .nc-rbtn.has-alert[data-severity="info"] { color: #78ffe2; border-color: rgba(120, 255, 226, .8); background: rgba(94, 242, 168, .22); }
+.nc.has-alert { --glow-a: #ffcf86; --glow-b: #ff6a2f; box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(255, 207, 134, .65), 0 0 18px rgba(255, 184, 77, .38); animation: nc-alert-ring 1.15s ease-in-out infinite; }
+.nc.has-alert[data-alert-severity="error"] { --glow-a: #ff9c8a; --glow-b: #ff3b2f; }
+.nc.has-alert[data-alert-severity="info"] { --glow-a: #78ffe2; --glow-b: #28c4b8; }
+@keyframes nc-alert-blink {
+  0%, 100% { opacity: 1; filter: brightness(1.1); }
+  50% { opacity: .52; filter: brightness(.85); }
+}
+@keyframes nc-alert-ring {
+  0%, 100% { box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1px rgba(255, 207, 134, .45), 0 0 12px rgba(255, 184, 77, .22); }
+  50% { box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 2px rgba(255, 207, 134, .92), 0 0 24px rgba(255, 184, 77, .58); }
+}
 /* hidden means gone: the buttons and the agents strip set their own display, which otherwise beats the hidden
    attribute, so Cancel showed with nothing running and an empty agents bar sat in every output box. */
 .nc [hidden] { display: none !important; }
@@ -248,6 +262,7 @@
   .nc, .nc.closing { transition: opacity .18s ease; }
   .nc-goo { display: none !important; }
   .nc-row, .nc-body { transition: none; }
+  .nc.has-alert, .nc-bbtn.has-alert, .nc-rbtn.has-alert { animation: none; }
 }
 .nc-sr { position: fixed; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (forced-colors: active) { .nc { border: 2px solid CanvasText; } }
@@ -267,6 +282,7 @@
     + '<div class="nc-row" title="Drag to move anywhere · Click to fold or restore"><span class="nc-mark">JARVIS</span><canvas class="nc-globe" aria-hidden="true"></canvas>'
     + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span>'
     + '<span class="nc-rbtns">'
+    + '<button type="button" class="nc-rbtn nc-rbtn-agents" hidden title="Show running agents">Agents</button>'
     + '<button type="button" class="nc-rbtn nc-rbtn-thoughts" title="Toggle live thought process">Thoughts</button>'
     + '<button type="button" class="nc-rbtn danger nc-rbtn-stop" hidden title="Cancel active generation">Cancel</button>'
     + '<button type="button" class="nc-rbtn nc-rbtn-min" hidden title="Minimize or restore output">Restore</button>'
@@ -275,6 +291,7 @@
     + '<div class="nc-body">'
     + '<div class="nc-bhead">'
     + '<span class="nc-bdrag" title="Drag to move output box">⋮⋮ <span class="nc-btitle">Output</span></span>'
+    + '<button type="button" class="nc-bbtn nc-btn-agents" hidden title="Show running agents">Agents</button>'
     + '<button type="button" class="nc-bbtn nc-btn-thoughts" title="Show or hide live thought process">Thoughts</button>'
     + '<button type="button" class="nc-bbtn nc-btn-copy" title="Copy generated artifact">Copy</button>'
     + '<button type="button" class="nc-bbtn danger nc-btn-stop" hidden title="Cancel running response">Cancel</button>'
@@ -327,6 +344,7 @@
   const $ = (s) => el.querySelector(s);
   const globe = $('.nc-globe'), label = $('.nc-label'), textEl = $('.nc-text'), choicesEl = $('.nc-choices'), wave = $('.nc-wave');
   const bodyEl = $('.nc-body'), btitleEl = $('.nc-btitle'), thoughtsEl = $('.nc-thoughts'), thoughtsBodyEl = $('.nc-thoughts-body'), agentsEl = $('.nc-agents');
+  const btnAgents = $('.nc-btn-agents'), rbtnAgents = $('.nc-rbtn-agents');
   const btnThoughts = $('.nc-btn-thoughts'), rbtnThoughts = $('.nc-rbtn-thoughts'), btnCopy = $('.nc-btn-copy'), btnCopyThoughts = $('.nc-btn-copy-thoughts');
   const btnStop = $('.nc-btn-stop'), rbtnStop = $('.nc-rbtn-stop'), btnMin = $('.nc-btn-min'), rbtnMin = $('.nc-rbtn-min'), btnClose = $('.nc-btn-close'), rbtnClose = $('.nc-rbtn-close');
 
@@ -526,7 +544,9 @@
     mode: null, open: false, text: '', pinnedText: '', heard: '', mic: 0, lingerAt: 0, linger: 0, speech: null, prompt: null,
     hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true,
     pos: readPos(), bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
+    monitor: { activeCount: 0, unreadCount: 0, attentionCount: 0, totalCount: 0, highestSeverity: null, compactText: '' },
   };
+  const monitorBusy = () => (st.monitor?.activeCount || 0) > 0 || (st.monitor?.unreadCount || 0) > 0;
   let raf = 0, last = 0;
   const jst = { t: 0, dt: 0.016, mode: null, act: null, actA: 0, open: 1, look: [0, 0], sq: 0, wide: 0, dizzy: 0, happy: 0, sleepy: 0, voice: null, heard: 0 };
 
@@ -596,6 +616,7 @@
     pour('out');
     // Measured now it's open: text set while it was closed (a line said on its own, a prompt) wasn't.
     refit();
+    R.agentBox?.sync?.();
     if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
   };
   const close = () => {
@@ -613,6 +634,7 @@
     hot(false); el.classList.remove('hov');
     el.classList.add('closing');
     apply('rest');
+    R.agentBox?.sync?.();
     clearTimeout(st.closeT);
     st.closeT = setTimeout(() => {
       if (st.open) return;
@@ -877,7 +899,7 @@
     else if (st.mode === 'talk' && now - (st.talkAt ?? 0) > 400) setMode('done', '');
     if (st.mode === 'listen' || st.mode === 'talk') drawWave(now / 1000);
     // Persistence rule: when output text is displayed, never auto-dismiss on a timer; wait for deliberate Minimize or Close.
-    if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting')) {
+    if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting') && !monitorBusy()) {
       const speaking = st.speech ? !R.voiceOut?.finished?.(st.speech) : playing;
       if (speaking || st.hover) st.lingerAt = now;
       else if (now - st.lingerAt > st.linger) close();
@@ -1012,6 +1034,7 @@
       user-select: text; -webkit-user-select: text; scrollbar-width: thin;
     }
     .jt-box.min .jt-body { display: none; }
+    .jt-box.has-alert { border-color: rgba(255, 207, 134, 0.72); box-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 0 18px rgba(255, 184, 77, 0.34); }
   `;
   document.head.appendChild(jtCss);
   const jtBox = document.createElement('div');
@@ -1021,6 +1044,7 @@
     <div class="jt-head">
       <span class="jt-title">⋮⋮ Thought process</span>
       <div class="jt-acts">
+        <button type="button" class="nc-bbtn jt-agents" hidden title="Show running agents">Agents</button>
         <button type="button" class="nc-bbtn jt-copy" title="Copy thought process">Copy</button>
         <button type="button" class="nc-bbtn jt-min" title="Minimize">−</button>
         <button type="button" class="nc-bbtn jt-close" title="Hide thought process">×</button>
@@ -1031,6 +1055,7 @@
   document.body.appendChild(jtBox);
   const jtBody = jtBox.querySelector('.jt-body');
   const jtMinBtn = jtBox.querySelector('.jt-min');
+  const jtAgentsBtn = jtBox.querySelector('.jt-agents');
   const syncThoughtViews = () => {
     const lines = [];
     if (st.toolsLog.length) lines.push(...st.toolsLog.map((t) => `• ${t}`));
@@ -1125,7 +1150,7 @@
     st.folded = false; st.lingerAt = 0; st.speech = null; st.bodyOff = null;
     textEl.textContent = '';
     syncThoughtViews();
-    if (R.notch._busy?.() || st.agents.length > 0 || st.mode === 'listen') {
+    if (R.notch._busy?.() || st.agents.length > 0 || monitorBusy() || st.mode === 'listen') {
       apply(want());
     } else {
       close();
@@ -1143,6 +1168,60 @@
     if (st.open) apply(want());
     R.send?.({ type: 'set_thoughts', on: st.showThoughts });
   };
+
+  const syncMonitorUi = () => {
+    const m = st.monitor || {};
+    const active = Number(m.activeCount) || 0;
+    const unread = Number(m.unreadCount) || 0;
+    const expanded = !!R.agentBox?.isExpanded;
+    const showBtn = active > 0 || unread > 0 || expanded;
+    const text = active > 0 && unread > 0
+      ? `Agents ${active} · !${unread}`
+      : active > 0
+        ? `Agents ${active}`
+        : unread > 0
+          ? `Alert !${unread}`
+          : 'Agents';
+    const sev = m.highestSeverity || (unread > 0 ? 'warn' : '');
+    for (const b of [btnAgents, rbtnAgents, jtAgentsBtn]) {
+      if (!b) continue;
+      b.hidden = !showBtn;
+      b.textContent = text;
+      b.classList.toggle('has-alert', unread > 0);
+      b.dataset.active = String(expanded);
+      b.dataset.severity = sev;
+      b.title = m.compactText || 'Show running agents';
+    }
+    el.classList.toggle('has-alert', unread > 0);
+    el.dataset.alertSeverity = unread > 0 ? (sev || 'warn') : '';
+    jtBox.classList.toggle('has-alert', unread > 0);
+  };
+
+  const anchorRect = () => {
+    if (st.open) {
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height,
+        docked: sideNow(),
+        full: shape === 'full',
+        bodyRect: shape === 'full' ? bodyEl.getBoundingClientRect() : null,
+      };
+    }
+    if (!jtBox.hidden) {
+      const r = jtBox.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, kind: 'thoughts' };
+    }
+    return null;
+  };
+
+  const toggleAgentBox = () => {
+    R.agentBox?.toggle?.();
+    syncMonitorUi();
+  };
+
+  btnAgents?.addEventListener('click', (e) => { e.stopPropagation(); toggleAgentBox(); });
+  rbtnAgents?.addEventListener('click', (e) => { e.stopPropagation(); toggleAgentBox(); });
+  jtAgentsBtn?.addEventListener('click', (e) => { e.stopPropagation(); toggleAgentBox(); });
 
   btnThoughts.addEventListener('click', (e) => { e.stopPropagation(); toggleThoughts(); });
   rbtnThoughts.addEventListener('click', (e) => { e.stopPropagation(); toggleThoughts(); });
@@ -1305,7 +1384,7 @@
   let notchEnabled = false;
   R.notch = {
     get enabled() { return notchEnabled; },
-    set enabled(v) { notchEnabled = !!v; syncThoughtViews(); },
+    set enabled(v) { notchEnabled = !!v; syncThoughtViews(); R.agentBox?.sync?.(); },
     get style() { return st.baseStyle; },
     // The name on the capsule: the look's own (JARVIS, Sarah, …).
     set name(v) { $('.nc-mark').textContent = String(v || 'JARVIS'); if (st.open) apply(shape); },
@@ -1374,7 +1453,7 @@
       if (st.mode === 'listen' && st.open) return;
       st.speech = speech ?? null;
       syncThoughtViews();
-      if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0) { close(); return; }
+      if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0 && !monitorBusy()) { close(); return; }
       if (!st.prompt && !st.folded && st.mode !== 'talk' && st.mode !== 'error') setMode('done', '');
       if (st.text && !st.prompt && st.mode !== 'error') announce(st.text);
       linger();
@@ -1437,6 +1516,42 @@
         refit();
       }
     },
+    // Unified agent monitor & notifications state (internal Jarvis + external AgentOps runs):
+    // attaches a blinking attention/agents affordance directly to the active-screen thought/status bar.
+    setAgentMonitor(snap) {
+      const had = monitorBusy();
+      const sum = snap?.summary && typeof snap.summary === 'object' ? snap.summary : {};
+      st.monitor = {
+        activeCount: Number(sum.activeCount) || 0,
+        unreadCount: Number(sum.unreadCount) || 0,
+        attentionCount: Number(sum.attentionCount) || 0,
+        totalCount: Number(sum.totalCount) || 0,
+        highestSeverity: sum.highestSeverity ?? null,
+        compactText: String(sum.compactText ?? ''),
+      };
+      syncMonitorUi();
+      const nowBusy = monitorBusy();
+      const idle = !R.notch._busy?.() && !st.prompt && (st.mode == null || st.mode === 'done' || st.mode === 'agents');
+      if (nowBusy) {
+        if (idle) {
+          if (st.monitor.unreadCount > 0) {
+            const u = st.monitor.unreadCount;
+            setMode('agents', u === 1 ? '1 agent alert' : `${u} agent alerts`);
+          } else if (st.agents.length === 0) {
+            const a = st.monitor.activeCount;
+            setMode('agents', a === 1 ? '1 agent active' : `${a} agents active`);
+          }
+        }
+        if (st.open) refit(); else if (notchEnabled) show();
+      } else if (had && st.open) {
+        if (st.mode === 'agents' && st.agents.length === 0) setMode('done', '');
+        if (!st.text && !st.pinnedText && !st.prompt && !R.notch._busy?.() && st.agents.length === 0) linger();
+        refit();
+      }
+      R.agentBox?.sync?.();
+    },
+    anchorRect,
+    syncMonitorButtons: syncMonitorUi,
     resetPosition,
     // The side edge it is docked to ('left' | 'right'), or null; and the rule that decides it while it is dragged.
     get docked() { return sideNow(); },

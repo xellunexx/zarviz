@@ -249,7 +249,7 @@
       // Resting on it for a moment (not just passing over it after a fast flick).
       fol.rest = something && dz === 0 && sp < 200 ? fol.rest + env0.dt : 0;
       const onIt = fol.rest > 0.2;
-      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]) || R.homeHit?.(p[0], p[1]) || R.notchHit?.(p[0], p[1], false) || R.askBarHit?.(p[0], p[1]) || R.pinsHit?.(p[0], p[1]);
+      return fol.reach > 0.15 || onIt || typing || R.panelHit?.(p[0], p[1]) || R.homeHit?.(p[0], p[1]) || R.notchHit?.(p[0], p[1], false) || R.agentBoxHit?.(p[0], p[1]) || R.askBarHit?.(p[0], p[1]) || R.pinsHit?.(p[0], p[1]);
     };
     const env0 = { mouse: {}, dt: 0 };
     // From the tip to the body point: the cursor form's arrow tip sits up and left of it. The same offset in every form,
