@@ -41,7 +41,10 @@ const ctx = {
   window: {}, document, Math, performance, innerWidth: 1512, innerHeight: 982, devicePixelRatio: 2,
   matchMedia: () => ({ matches: true, addEventListener: noop }), addEventListener: noop,
   requestAnimationFrame: (f) => { rafs.push(f); return rafs.length; }, cancelAnimationFrame: noop, setTimeout: (f) => { timers.push(f); return 0; }, clearTimeout: noop,
-  getComputedStyle: () => ({}),
+  // The capsule here is the floating pill, as in the app (its look comes from the setting; this stand-in's class
+  // attribute never reached its class list, so these tests used to run on the notch shape by accident). The pill
+  // reads its card's height from the computed style.
+  getComputedStyle: () => ({ getPropertyValue: () => '' }),
 };
 ctx.window.Jarvis = { safe: { top: 38, notch: { x: 666, w: 180, h: 38 } }, wake: noop };
 vm.runInNewContext(fs.readFileSync(new URL('../../../jarvis/notch.js', import.meta.url), 'utf8'), ctx);

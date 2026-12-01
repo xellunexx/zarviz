@@ -11,6 +11,9 @@
 // The lens shows whichever look is picked (JARVIS's globe, a person, or Jarvis blob). While it speaks, a true
 // waveform of its own voice (voice-out.js samples) runs in the status slot; while it listens, one that follows the mic.
 // Screens without a notch get the same capsule hanging from the top edge, with nothing to hide in at rest.
+// It can be dragged anywhere by its pill. Its look follows where it is: the notch shape at the top edge (when that is
+// the style picked), the floating pill elsewhere, and against the left or right edge of the screen the pill stands
+// upright along that edge with its output card beside it. Where it was left is still there after a restart.
 // The overlay is click-through, so the host asks Jarvis.notchHit(x, y) whether the cursor is over it.
 // API: Jarvis.notch.enabled (set by the host from the setting) .active .listen() .level(v) .heard(text) .think(text)
 //      .tool(label) .text(chunk) .done({ speech }) .fail(message) .say(text) .prompt(question, choices, onChoose)
@@ -32,6 +35,12 @@
   // Drop: the pill's height, and how far below the notch it floats.
   // GAP is past the goo's reach, so the neck always breaks once the pill has settled.
   const DROP_ROW = 40, GAP = 15;
+  // Side: dragged against the left or right edge of the screen, the pill stands upright along it. It docks when the
+  // pointer dragging it comes within SNAP of an edge and lets go only past RELEASE, so it never flips back and forth
+  // at the boundary. EDGE is the gap it keeps from the edge.
+  const SNAP = 28, RELEASE = 96, EDGE = 6, SIDE_MIN = 180;
+  // Where it was left (dragged anywhere, or docked) is kept under this key, so a restart finds it there.
+  const POS_KEY = 'jarvis.capsule.pos';
 
   const css = `
 .nc { --ink: ${INK}; --ink-2: rgba(220,255,246,.62); --ink-3: rgba(220,255,246,.38); --accent: ${ACCENT};
@@ -217,6 +226,24 @@
 .nc-choices button.sel { outline: 2px solid var(--ink); outline-offset: 2px; }
 .nc-choices button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .nc-keys { align-self: center; margin-left: auto; color: var(--ink-3); }
+/* Side: docked to the left or right edge of the screen, the same floating pill standing upright along it. The row
+   runs top to bottom (the writing mode turns the grid and the words with it: the name at the top, the lens under
+   it, the status and its buttons at the bottom), the glows sit at its top and bottom ends, and the output card
+   opens beside it, toward the middle of the screen, with its words the usual way round. Last in the sheet, so it
+   wins over the flat pill's rules of the same weight. */
+.nc.side .nc-row { bottom: 0; height: auto; writing-mode: vertical-rl; padding: 18px 0; grid-template-columns: auto auto 1fr; }
+.nc.side .nc-status { max-width: none; max-height: 300px; min-height: 0; }
+.nc.side.full .nc-status { max-height: none; }
+.nc.side .nc-rbtns { margin: 6px 0 0; }
+.nc.side .nc-rbtn { height: auto; width: 22px; padding: 6px 0; }
+.nc.side .nc-wave { width: 24px; height: 64px; }
+@keyframes nc-in-side { from { opacity: 0; transform: scaleY(.3); } }
+.nc.side[data-mode="listen"] .nc-wave, .nc.side[data-mode="talk"] .nc-wave { animation-name: nc-in-side; }
+.nc.side .nc-glow { left: calc(var(--row) * -.55); right: auto; top: auto; bottom: auto; width: calc(var(--row) * 2.1); height: calc(var(--row) * 3.2); }
+.nc.side .nc-glow.l { top: calc(var(--row) * -1.5); }
+.nc.side .nc-glow.r { bottom: calc(var(--row) * -1.5); }
+.nc.side.full .nc-body { top: var(--by, 0px); left: calc(100% + 8px); right: auto; }
+.nc.side-r.full .nc-body { left: auto; right: calc(100% + 8px); }
 @media (prefers-reduced-motion: reduce) {
   .nc, .nc.closing { transition: opacity .18s ease; }
   .nc-goo { display: none !important; }
@@ -325,13 +352,49 @@
   // The shape it should have now: open for a prompt, reply, pinned output, thoughts, or active agents (unless folded), else the slim one.
   const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length)) || st.agents.length);
   const want = () => (!st.retractT && st.liq?.dir !== 'out' && hasBody() && !st.folded ? 'full' : 'compact');
-  const apply = (s) => {
-    // Adaptive shape: when dragged away from the top edge (y > 14), automatically adapt to floating capsule ('drop').
-    if (st.pos && st.pos.y > 14 && !drop()) el.classList.add('drop');
-    else if (st.pos && st.pos.y <= 14 && st.baseStyle === 'spread' && drop()) el.classList.remove('drop');
+  // Which side edge it is docked to ('left' | 'right'), or null.
+  const sideNow = () => st.pos?.side ?? null;
+  // The edge a pointer at x docks it to, given the edge it is docked to now (cur): within SNAP of an edge it docks
+  // there, and once docked it stays until the pointer is more than RELEASE away. The edges are those of the usable
+  // screen (what the shell reserves at a side is not counted).
+  const sideFor = (x, cur) => {
+    const S = R.safe ?? {}, l = x - (S.left ?? 0), r = innerWidth - (S.right ?? 0) - x;
+    if (cur === 'left' && l <= RELEASE) return 'left';
+    if (cur === 'right' && r <= RELEASE) return 'right';
+    return l <= SNAP ? 'left' : r <= SNAP ? 'right' : null;
+  };
+  // An element's size along the pill: its width while the pill lies flat, its height while it stands upright.
+  const along = (e) => (sideNow() ? e.scrollHeight : e.scrollWidth);
+  // The look follows the setting and the place, decided here and nowhere else: the floating pill when that is the
+  // style picked, when it has been dragged away from the top edge, or when it is docked to a side; the notch shape
+  // only at the top edge. (It used to be patched class by class: picking the notch style re-applied the look the
+  // capsule already had, so it never took effect, and a capsule sent back to the top centre kept the floating look.)
+  const syncLook = () => {
+    const side = sideNow();
+    // The pill only grows while a turn runs (st.minW): that length is measured along the pill, and a flat pill and an
+    // upright one are not the same length, so turning it starts the measure again. An output card that had been
+    // dragged off on its own goes back to the pill too: its offset was from under the pill, and it now opens beside it.
+    if (side !== st.sideWas) { st.sideWas = side; st.minW = 0; st.preFoldW = 0; st.bodyOff = null; }
+    el.classList.toggle('drop', st.baseStyle === 'drop' || !!side || !!(st.pos && st.pos.y > 14));
+    el.classList.toggle('side', !!side);
+    el.classList.toggle('side-l', side === 'left');
+    el.classList.toggle('side-r', side === 'right');
     el.classList.toggle('custom-pos', !!st.pos);
-    el.classList.toggle('flip-up', !!(st.pos && st.pos.y > innerHeight * 0.56));
-    if (drop()) return applyDrop(s);
+    // Low on the screen the output opens above a flat pill; beside an upright one there is nothing to flip.
+    el.classList.toggle('flip-up', !!(st.pos && !side && st.pos.y > innerHeight * 0.56));
+    return side;
+  };
+  const apply = (s) => {
+    const was = st.sideWas ?? null, side = syncLook();
+    // Turning is a cut, not a morph: half-way between lying flat and standing upright it is a square box with its
+    // contents on top of each other. (Important, for the reason given in show().)
+    const cut = side !== was && el.classList.contains('on');
+    if (cut) el.style.setProperty('transition', 'none', 'important');
+    if (side) applySide(s); else if (drop()) applyDrop(s); else applyNotch(s);
+    if (cut) { void el.offsetWidth; el.style.setProperty('transition', ''); }
+  };
+  // The notch shape: joined to the top edge, widening out of the notch.
+  const applyNotch = (s) => {
     const n = notch(), row = Math.max(n.h, 34);
     const cx = st.pos ? clamp(st.pos.cx, 110, innerWidth - 110) : (n.x + n.w / 2);
     const topY = st.pos ? clamp(st.pos.y, 0, Math.max(0, innerHeight - row - 8)) : 0;
@@ -356,7 +419,47 @@
     el.classList.toggle('compact', s === 'compact');
     el.classList.toggle('full', s === 'full');
     shape = s;
+    st.len = w;
     reserve(s === 'rest' || topY > 40 ? 0 : Math.round(topY + h + 10));
+  };
+  // Side: the floating pill standing upright against the left or right edge, its card beside it.
+  const applySide = (s) => {
+    const side = sideNow(), row = DROP_ROW, S = R.safe ?? {};
+    el.style.setProperty('--row', `${row}px`);
+    el.style.setProperty('--f', '0px');
+    // It stays on the usable screen: below the menu bar (as the shell reported it, before the capsule's own claim on
+    // the top) and above whatever the shell reserves at the bottom (the taskbar).
+    const top = (R.safeTop0 ?? S.top ?? 0) + 8, bottom = innerHeight - (S.bottom ?? 0) - 8;
+    // As long as its contents, one after the other: the name, the lens, the status (two gaps, a margin at each end),
+    // and never longer than the room it has. The flat pill keeps its lens dead centre, which makes it twice its
+    // longer half; turned upright as it is, that came to 566 px while thinking, most of a 768 px screen, so here the
+    // lens sits right under the name instead.
+    const len = Math.min(Math.max(SIDE_MIN, along($('.nc-mark')) + 30 + (st.statusW ?? along($('.nc-status'))) + 2 * 12 + 2 * 18, st.minW || 0), bottom - top);
+    if (s !== 'rest') st.minW = Math.max(st.minW || 0, len);
+    st.len = len;
+    const edge = side === 'left' ? (S.left ?? 0) + EDGE : innerWidth - (S.right ?? 0) - EDGE - row;
+    // At rest it waits just off its edge, as the flat pill waits above the top one.
+    const x = s === 'rest' ? (side === 'left' ? -row - 12 : innerWidth + 12) : edge;
+    const y = clamp(st.pos.y, top, Math.max(top, bottom - len));
+    el.style.left = `${Math.round(x)}px`;
+    el.style.setProperty('--w', `${row}px`);
+    el.style.setProperty('--h', `${Math.round(len)}px`);
+    el.style.setProperty('--r', `${row / 2}px`);
+    el.style.setProperty('--y', `${Math.round(y)}px`);
+    if (s === 'full') {
+      // The card: between the pill and the far edge, moved up as far as it needs to stay on the screen, plus
+      // wherever it has been dragged to on its own.
+      const bw = Math.round(Math.min(OPEN_W, innerWidth - (S.left ?? 0) - (S.right ?? 0) - EDGE - row - 16));
+      el.style.setProperty('--bw', `${bw}px`);
+      const bh = parseFloat(getComputedStyle(bodyEl).getPropertyValue('--bh')) || bodyEl.scrollHeight;
+      bodyEl.style.setProperty('--by', `${Math.round(Math.max(top - y, Math.min(0, bottom - bh - y)))}px`);
+      const dx = st.bodyOff?.dx || 0, dy = st.bodyOff?.dy || 0;
+      bodyEl.style.transform = dx || dy ? `translate(${Math.round(dx)}px, ${Math.round(dy)}px)` : '';
+    }
+    el.classList.toggle('compact', s === 'compact');
+    el.classList.toggle('full', s === 'full');
+    shape = s;
+    reserve(0);
   };
   // Drop: at rest a pill hidden inside the notch (or above the top edge); out, a pill floating GAP below it (or at custom dragged position).
   const applyDrop = (s) => {
@@ -391,15 +494,38 @@
     el.classList.toggle('compact', s === 'compact');
     el.classList.toggle('full', s === 'full');
     shape = s;
+    st.len = Math.min(w, innerWidth - 24);
     const card = s === 'full' ? 8 + (parseFloat(getComputedStyle(bodyEl).getPropertyValue('--bh')) || bodyEl.scrollHeight) : 0;
     reserve(s === 'rest' || (st.pos && st.pos.y > 40) ? 0 : Math.round(y + h + card + 12));
+  };
+
+  // ---------- where it was left ----------
+  const store = (() => { try { return typeof localStorage !== 'undefined' && localStorage ? localStorage : null; } catch { return null; } })();
+  // A saved place is used only if it reads as one: a top, and either the edge it is docked to or a centre. Anything
+  // else (nothing saved, a store that can't be read) means the usual place, under the top edge.
+  const readPos = () => {
+    try {
+      const p = JSON.parse(store?.getItem(POS_KEY) ?? 'null');
+      if (!p || typeof p !== 'object' || Array.isArray(p) || !Number.isFinite(p.y)) return null;
+      if (p.side === 'left' || p.side === 'right') return { cx: Number.isFinite(p.cx) ? p.cx : 0, y: p.y, side: p.side };
+      return p.side == null && Number.isFinite(p.cx) ? { cx: p.cx, y: p.y } : null;
+    } catch { return null; }
+  };
+  // Kept when a drag ends, forgotten when it is sent back to the top centre. A store that is missing or full costs
+  // the memory and nothing else: the capsule stays where it was put for this run.
+  const keepPos = () => {
+    try {
+      const p = st.pos;
+      if (!p) { store?.removeItem(POS_KEY); return; }
+      store?.setItem(POS_KEY, JSON.stringify({ cx: Math.round(p.cx), y: Math.round(p.y), ...(p.side ? { side: p.side } : {}) }));
+    } catch { /* not saved: it still works */ }
   };
 
   // ---------- state ----------
   const st = {
     mode: null, open: false, text: '', pinnedText: '', heard: '', mic: 0, lingerAt: 0, linger: 0, speech: null, prompt: null,
     hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true,
-    pos: null, bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
+    pos: readPos(), bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
   };
   let raf = 0, last = 0;
   const jst = { t: 0, dt: 0.016, mode: null, act: null, actA: 0, open: 1, look: [0, 0], sq: 0, wide: 0, dizzy: 0, happy: 0, sleepy: 0, voice: null, heard: 0 };
@@ -413,7 +539,7 @@
   const statusWidthFor = (m, words) => {
     const keepM = el.dataset.mode, keepW = label.textContent;
     el.dataset.mode = m; label.textContent = words;
-    const w = statusEl.scrollWidth;
+    const w = along(statusEl);
     el.dataset.mode = keepM; label.textContent = keepW;
     return w;
   };
@@ -430,7 +556,7 @@
     }
     swapN++; statusEl.getAnimations?.().forEach((a) => a.cancel());
     if (!st.open || shape === 'rest' || reduced()) { swapTo = null; settle(to); st.statusW = null; if (st.open && shape !== 'rest') refit(); return; }
-    const tok = swapN, was = statusEl.scrollWidth;
+    const tok = swapN, was = along(statusEl);
     st.statusW = statusWidthFor(to.mode, to.words);
     const grows = st.statusW > was + 2;
     swapTo = to;
@@ -458,12 +584,14 @@
     R.trace?.('capsule_open', { mode: st.mode ?? '', agents: st.agents.length });
     el.classList.remove('closing');
     if (!el.classList.contains('on')) {
-      // From the notch's own size, with no transition, then let it spring out.
-      el.style.transition = 'none';
+      // From the notch's own size, with no transition, then let it spring out. Set as important: a capsule that has
+      // been placed somewhere carries an important transition of its own, which a plain inline 'none' loses to, so
+      // the first time it came out after a restart it morphed from the size no capsule ever has (180 x 32).
+      el.style.setProperty('transition', 'none', 'important');
       apply('rest');
       el.classList.add('on');
       void el.offsetWidth;
-      el.style.transition = '';
+      el.style.setProperty('transition', '');
     }
     pour('out');
     // Measured now it's open: text set while it was closed (a line said on its own, a prompt) wasn't.
@@ -666,9 +794,11 @@
   const wv = new Float32Array(PTS), wv2 = new Float32Array(PTS);
   let wpeak = 0.2;
   const drawWave = (t) => {
-    const dpr = devicePixelRatio || 1, W = 64, H = 24;
-    if (wave.width !== W * dpr) { wave.width = W * dpr; wave.height = H * dpr; }
-    wctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const dpr = devicePixelRatio || 1, W = 64, H = 24, up = !!sideNow();
+    // Upright with the pill: the same drawing turned a quarter, its length running down the canvas.
+    const cw = (up ? H : W) * dpr, ch = (up ? W : H) * dpr;
+    if (wave.width !== cw || wave.height !== ch) { wave.width = cw; wave.height = ch; }
+    if (up) wctx.setTransform(0, dpr, -dpr, 0, H * dpr, 0); else wctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     wctx.clearRect(0, 0, W, H);
     const smp = R.voiceOut?.samples?.();
     if (smp) {
@@ -1031,26 +1161,35 @@
   btnClose.addEventListener('click', (e) => { e.stopPropagation(); dismissOutput(); });
   rbtnClose.addEventListener('click', (e) => { e.stopPropagation(); dismissOutput(); });
 
+  // Back to the usual place, under the top edge in the middle; the saved place is forgotten with it.
+  const resetPosition = () => {
+    st.pos = null; st.bodyOff = null;
+    keepPos();
+    if (st.open) apply(want()); else syncLook();
+  };
   // Double-click mark to snap back to default top-center position.
   $('.nc-mark').addEventListener('dblclick', (e) => {
     e.stopPropagation();
-    st.pos = null; st.bodyOff = null;
-    if (st.open) apply(want());
+    resetPosition();
   });
 
-  // Dragging the pill (.nc-row) moves the entire shell anywhere on screen; shape adapts to placement.
+  // Dragging the pill (.nc-row) moves the entire shell anywhere on screen; shape adapts to placement: flat anywhere,
+  // the notch shape at the top edge, upright against the left or right edge.
   // A short click (< 5px movement) folds or restores the output body instead of trapping it in a loop.
   let pillDrag = null;
   const rowEl = $('.nc-row');
   rowEl.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) return;
-    const r = el.getBoundingClientRect();
+    const r = el.getBoundingClientRect(), up = !!sideNow();
     pillDrag = {
       id: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      cx0: r.left + r.width / 2,
-      y0: r.top,
+      // Where on the pill it was taken hold of: how far along it (as a share of its length, since a flat pill and
+      // an upright one are not equally long), and how far across. That point stays under the pointer whether the
+      // pill is lying flat or standing upright, so it doesn't jump away when it turns.
+      along: clamp(up ? (e.clientY - r.top) / (r.height || 1) : (e.clientX - r.left) / (r.width || 1), 0, 1),
+      across: up ? DROP_ROW / 2 : clamp(e.clientY - r.top, 0, DROP_ROW),
       moved: false,
     };
     st.dragging = true;
@@ -1062,18 +1201,28 @@
     const dx = e.clientX - pillDrag.startX, dy = e.clientY - pillDrag.startY;
     if (!pillDrag.moved && Math.hypot(dx, dy) < 5) return;
     pillDrag.moved = true;
-    const r = el.getBoundingClientRect();
-    const cx = clamp(pillDrag.cx0 + dx, r.width / 2 + 8, innerWidth - r.width / 2 - 8);
-    const y = clamp(pillDrag.y0 + dy, 0, innerHeight - 48);
-    st.pos = { cx, y };
-    apply(want());
+    const was = sideNow(), side = sideFor(e.clientX, was);
+    const place = () => {
+      const r = el.getBoundingClientRect(), len = st.len || Math.max(r.width, r.height), held = pillDrag.along * len;
+      const cx = clamp(e.clientX - held + len / 2, len / 2 + 8, innerWidth - len / 2 - 8);
+      // Docked: it slides along its edge (applySide keeps it on the screen). Free: it follows the pointer.
+      st.pos = side
+        ? { cx, y: e.clientY - held, side }
+        : { cx, y: clamp(e.clientY - pillDrag.across, 0, innerHeight - 48) };
+      apply(want());
+    };
+    place();
+    if (side !== was) place(); // it turned, and its length changed with it: placed again by the length it has now
   });
   const endPillDrag = (e) => {
     if (!pillDrag || e.pointerId !== pillDrag.id) return;
     const wasMoved = pillDrag.moved;
     pillDrag = null;
     st.dragging = false;
-    if (!wasMoved && !st.prompt && (st.text || st.pinnedText)) {
+    if (wasMoved) {
+      keepPos();
+      R.trace?.('capsule_move', { side: sideNow() ?? '' });
+    } else if (!st.prompt && (st.text || st.pinnedText)) {
       toggleFold('pill');
     }
   };
@@ -1118,6 +1267,7 @@
     if (!bodyDrag || e.pointerId !== bodyDrag.id) return;
     bodyDrag = null;
     st.dragging = false;
+    if (st.pos) keepPos(); // the notch shape is moved by its output header: that place is kept too
   };
   bdragEl.addEventListener('pointerup', endBodyDrag);
   bdragEl.addEventListener('pointercancel', endBodyDrag);
@@ -1165,11 +1315,7 @@
       const next = v === 'drop' ? 'drop' : 'spread';
       if (next === st.baseStyle) return;
       st.baseStyle = next;
-      const d = drop();
-      if (st.open) {
-        el.classList.toggle('drop', d);
-        apply(want());
-      } else el.classList.toggle('drop', d);
+      if (st.open) apply(want()); else syncLook();
     },
     get active() { return st.open; },
     listen() {
@@ -1291,10 +1437,10 @@
         refit();
       }
     },
-    resetPosition() {
-      st.pos = null; st.bodyOff = null;
-      if (st.open) apply(want());
-    },
+    resetPosition,
+    // The side edge it is docked to ('left' | 'right'), or null; and the rule that decides it while it is dragged.
+    get docked() { return sideNow(); },
+    sideFor,
     dismissOutput,
     // Allow / Don't allow. onChoose(i): the first answers yes. The host's hidden field still takes Y, N, Tab, Enter.
     prompt(question, choices, onChoose) {

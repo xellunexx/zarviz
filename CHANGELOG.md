@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+### Capsule: upright at the side edges, and it remembers where it was left (after f12bcb6)
+Measured on an offline copy of the overlay page driven in a browser (1024 x 768), before and after, and by the
+sidecar's tests: `capsule-dock.test.mjs` (new) and `notch.test.mjs` pass on the final code; every test file run on its
+own gave 134 of 137 on the final code (the 3 that fail also fail on the clean commit on this Windows machine).
+Not yet seen in the real app at the time of writing.
+
+#### Added
+- **Dragged against the left or right edge of the screen, Jarvis stands upright along it.** Before, nothing looked at
+  the side edges: the drag only kept the flat pill on the screen, so it stopped 8 px short of the edge and stayed
+  flat (454 x 40 on the test page, at either edge). Now the pill docks when the pointer dragging it comes within
+  28 px of a side edge and lets go only when pulled more than 96 px away, so it never flips back and forth at the
+  boundary. Docked, it is 40 px wide and 6 px off the edge, with the name at the top, the lens under it, the status
+  and its buttons at the bottom, the words reading top to bottom and the waveform drawn upright; dragging slides it
+  along the edge, kept below the menu bar and above the taskbar. The output box opens beside it, toward the middle
+  of the screen, the usual way round, and is moved up as far as it needs to stay on the screen. Pulled away it lies
+  flat again; a double-click on the name still sends it back to the top centre.
+- **Where it was left is still there after a restart.** No dragged position used to survive one: the capsule came
+  back under the top edge every time. The place (docked or not) is saved when a drag ends, in the page's own
+  storage under `jarvis.capsule.pos`, and forgotten when the capsule is sent back to the top centre. A saved place
+  that cannot be read, or no storage at all, means the usual place and nothing else.
+
+#### Changed
+- **Upright, the pill is as long as its contents, not as long as the flat pill is wide.** The flat pill keeps its
+  lens dead centre, which makes it twice its longer half; turned as it is that came to 566 px while thinking, most
+  of a 768 px screen. Upright the lens sits right under the name: 384 px in the same state.
+- **Turning is a cut, not a morph.** Half-way between lying flat and standing upright the pill was a square box
+  with its contents on top of each other for a quarter of a second; the size change is not animated for that one
+  step. The point the pill was taken hold of stays under the pointer through the turn, and an output box that had
+  been dragged off on its own goes back to the pill (its offset was from under the pill; it now opens beside it).
+
+#### Fixed
+- **Picking the notch style takes effect again.** Since round 1 the setting's handler re-applied the look the
+  capsule already had, so the notch style (`spread`, for Macs with a notch) could never be switched on, and a
+  capsule dragged away and sent back to the top centre kept the floating look. The look is now decided in one
+  place from the setting and the place: the floating pill when that is the style picked, when it has been dragged
+  away from the top edge or when it is docked to a side, the notch shape only at the top edge.
+- **A capsule placed somewhere no longer morphs in from a size it never has.** The first time it came out after
+  being placed, it grew from 180 x 32 (the size before anything is measured): the "no animation for the first
+  frame" was set in a way a placed capsule's own animation rule overrode. Invisible before, because no placed
+  capsule ever came out for the first time; with the place remembered it would have shown on every launch.
+- **The capsule's tests run on the capsule the app shows.** Their stand-in page never passed the class attribute to
+  the class list, so `notch.test.mjs` had been exercising the notch shape by accident.
+
+#### Known, left as it is
+- Nothing else makes room for an upright pill: with the default places, a pill docked low on the left sits over the
+  left end of the pinned-outputs box, and one docked low on the right may sit over the job boxes. Both can be
+  dragged. The top edge has a rule for this (boxes are placed below the capsule); the sides do not.
+- Game mode's panel (right edge) and a pill docked right do not know about each other.
+
 ### UI/UX round 2 (after b964699, on top of the round-1 work: persistence, draggable shell, opacity)
 Not yet run in the real app: no build or restart was done in this session. "Measured" below means the sidecar's tests
 (each file run on its own: 133 of 136 pass, the 3 that fail also fail on the clean commit on this Windows machine) and
