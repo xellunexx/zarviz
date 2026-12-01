@@ -2,6 +2,117 @@
 
 ## Unreleased
 
+### Project ledger, slice 2: lanes, work items wired to the to-do's steps, and news told exactly once (after cb19320)
+Spec: `docs/superpowers/specs/2026-12-01-ledger-slice2-lanes-design.md` (sections 4.2, 6 and 8 of the ledger design;
+the decision flow, section 7, is not in this slice). Report with every deviation and what is left:
+`SLICE2-REPORT.txt` (a hand-over file in the worktree, not part of the commit). Measured by the sidecar's tests (5 new files, 3 extended) and by every test file run on its
+own, each with its own temp home: after the review fixes 152 of 153 pass (147 of 148 before the slice; the one that
+fails before and after, `brainsetup-sidecar`, expects the Desktop under the temp home and gets this machine's
+real one). The sidecar bundle was built (`bundle.sh`) and the lanes restart test passed against that bundle on the
+app's own Node (v24.22.2).
+**Not run in the real app: not installed, no restart, no deploy. No model has called
+the new tool or `plan_steps` with lanes.**
+
+#### After the independent review (1 Dec): one bug and three gaps closed
+The review (its report is kept outside the repository) found one measured bug and three places where the slice did
+less than its spec. All four are fixed test-first; each new test was seen failing for the reason it tests.
+Every test file on its own, each with its own temp home, on the final code: 152 of 153 pass, 346 s on Node v26.8.1 (the Node of
+the earlier numbers) and 152 of 153 pass on Node v22.23.3; the one failure is `brainsetup-sidecar`, as before.
+- **Fixed: a lane wired to two steps left the first one "active" for good** (`ledger.mjs`, `lanes.mjs`,
+  `plan_steps`). The ledger kept one "the item this lane serves" on the lane while it let several items list the
+  lane, so the lane's end settled only the item wired last. Measured before the fix (the new test, on the old
+  code): step 1 `active`, step 2 `verifying`, both naming the same lane. Now a lane serves one open item at a
+  time, and the rule is in the fold itself: an `item.owner` event that would give a lane a second open item is
+  refused and counted, whoever wrote it. `plan_steps` refuses the wiring in words that say how to move the lane,
+  and takes `unwire: [lane]` to take a lane off the step it serves (one call can unwire and wire). A lane
+  registered as serving an item is wired to it by the same rules. A step is also settled when a lane that was
+  already over is wired to it, and when the last lane still working is unwired.
+- **A process is the one on record only when its number and its start time both match** (`procident.mjs`, new;
+  `lanes.mjs`). Before, a lane's process was "alive" when any process had its number, so after the system handed
+  that number to a new process an ended lane read as running, unknown or orphaned. Now the system is asked when
+  each recorded process started (Windows: one fixed PowerShell line; macOS: `ps`; Linux: two files under `/proc`;
+  no shell, whole numbers as the only changing part) and that is compared with Claude Code's own `procStart`, or
+  with what the ledger recorded at first sight. Another start: the lane has ended (`pid-reused`). A start the
+  system will not give: shown as "unverified", never taken for the same process. Measured on this machine: two
+  real session files' `procStart` equal the system's answer exactly; one question costs about 0.4 s and is asked
+  once per look. **The macOS and Linux readings are checked against kept samples of those systems' output only,
+  not on such a machine.**
+- **Agents older than the agents manager keeps are adopted too** (`lanes.mjs`, `sidekick.mjs`). The manager lists
+  the last 30 days; the registry asked only the manager, so an agent that ended 31 days ago was never on record.
+  Now the agents' own folders are read once per launch and each agent that is neither listed nor on record is
+  adopted as history (never announced). Measured with the real manager: it does not list a 31-day-old agent, and
+  the registry adopts it; and with the real sidecar at launch. Only its title, type, state and end are read.
+- **A stop nobody pressed is news, told once; the operator's own stop is not** (`agents.mjs`, `lanes.mjs`). Before,
+  no stop was ever told, so a session that disappeared or a process that died went on record unheard. Now who
+  stopped an agent is recorded where the stop happens (`stoppedBy`: the operator's press or own words, their no to
+  a start, the assistant in a turn nobody asked for, the file-edits switch, Jarvis closing) and goes on record as a
+  coded label. Every stop is queued for telling once, except the operator's own two. Where the cause is not on
+  record (a Claude Code session whose process is gone, an AgentOps run whose status says cancelled) it is told.
+  The news has its own wording for a stop ("ended, and how it went was not measured"), neither a failure nor a
+  success.
+  - **Operator ruling (1 Dec, 19:14): approved.** The operator's own stop events stay silent because the operator
+    already knows they caused them; assistant, system and unknown-cause stops are news told exactly once. This is
+    the approval the re-review required before commit.
+  - **Noise this adds, on purpose:** every Claude Code session that ends on this computer is told once (at the next
+    look, up to 15 minutes later); an agent cut off by Jarvis closing is told once at the next launch as well as
+    being asked about by the existing resume question; an AgentOps run that was cancelled is told once.
+
+#### Added
+- **Lanes on the ledger** (`lanes.mjs`, `ledger.mjs`). A lane is anything that works somewhere: one of Jarvis's own
+  agents, an AgentOps run, a Claude Code session. Before, who was working where lived in three places that did not
+  agree (the agents' folders, `~/agentops/runs`, `~/.claude/sessions`) and none of it survived as one record. Now
+  each lane is registered under its tool's own id (`jarvis-agent:acvt`, `agentops:<run>`, `claude-code:<session>`),
+  looked at again by code alone (no model call) at launch and every 15 minutes with the projects, and ended once.
+  - An end is final: a lane seen "running" after it finished is refused and counted, never applied. A continued
+    agent run is a new lane that names the one before it.
+  - A look that finds nothing new is one short line (260 bytes measured). A probe that fails, or a scan that runs
+    out of time, writes nothing and ends nothing.
+  - A lane whose record is gone ends only when its process is gone too; otherwise it is shown as unknown or
+    orphaned, with why.
+  - What was already over when the ledger first looked is adopted as history (marked unverified where nobody
+    measured the outcome) and never announced.
+  - Only a title, a state and a coded label for the evidence are written (`agent=done`, `marker=done`, `exit=1`).
+    What a lane was asked, what it printed, ran or made, and the question it waits on, are never kept: the schema
+    has no field a command line or a file name fits in. Measured on real folders: a run's log and its DONE marker,
+    an agent's brief, report and question, and a session file's other fields do not appear in the journal.
+- **The agents manager tells the ledger of every start and end as it happens** (`agents.mjs`, a `hooks` option):
+  started, prepared and waiting for its Start, done, failed, stopped, refused at its start question. A hook that
+  throws is logged and the agent starts, runs and ends exactly as before.
+- **News told exactly once** (`lanes.mjs`, `sidekick.mjs`). A lane that finishes, fails or runs out of quota is
+  queued once, and marked delivered when the news desk tells it; both marks are in the journal. Before, an AgentOps
+  run that finished while Jarvis was closed was never told (the monitor takes what it finds at launch as its
+  baseline). Measured with the real sidecar: a run finishes while Jarvis is closed; the next launch records its end,
+  queues it once and tells it once; a third launch queues and tells nothing. A lane the agents' own news or the
+  monitor is already telling is left to it, so it is told by one voice. (Stops: see "After the independent
+  review" above.)
+- **The visible to-do is on record, with the lanes working on each step** (`plan_steps`, `tools.mjs`,
+  `sidekick.mjs`). Each step is a work item; `plan_steps` takes `lanes: [{step, lanes}]` and at most four lanes are
+  wired to one step (the fifth is refused, in words). A step's line on the card is followed by its lanes and their
+  states. An agent's "done", and a step whose tool calls came back, make the item "verifying", never "done": done
+  needs measured evidence or the operator's word.
+- **`lane_status`** (one new tool) and one line in the live state: the lanes by state, how old that knowledge is,
+  the step each serves, and what is not measured.
+- `"ledger": false` switches lanes off together with projects: no look, no write (measured with the real sidecar).
+
+#### Changed
+- `ledger.mjs`: ten new kinds of event (`item.*`, `lane.*`, `notify.*`). A project event is written byte for byte
+  as before; the existing ledger tests pass, with three assertions in `ledger-schema.test.mjs` updated because they
+  pinned the old list of kinds. A snapshot saved before these tables existed is thrown away and the journal is read.
+
+#### Known, left as it is
+- A process whose start time the system will not give stays "unverified" (it may be another process with the same
+  number); a number that changed hands before the ledger's first look at an AgentOps run is caught only when the
+  new process started more than a minute after the run's record was last written.
+- Codex and Devin app sessions: no adapter. No tool yet to register a lane by hand. A Claude Code run started by
+  Jarvis shows as two lanes (the agent and its session), not linked. **Not measured: whether such a run leaves a
+  session file; if it does, its end is now told twice (the agent's result, and "its session ended").**
+- Earlier runs of a continued agent are named as the newer run's parent but are not lanes of their own.
+- A step of a to-do that was replaced stays open with its lanes until they are unwired (`plan_steps` says so when
+  one of them is wired again).
+- Nothing is pruned: lanes, items and notifications stay in the state. Measured with 300 lanes: the first scan
+  took 542 ms and wrote 344 KB, the snapshot was 219 KB, and the news desk's look cost 0.1 ms.
+- Not measured: the real app, a model using the tool, the to-do card with lanes in the overlay, macOS and Linux.
+
 ### Running-agents visual control box and notifications lane (after 8e7a63a)
 Measured by the sidecar's automated tests (`agentmonitor.test.mjs`, `agentbox.test.mjs`, `agentmonitor-sidecar.test.mjs`,
 `surface.test.mjs`, `notch.test.mjs`, `capsule-dock.test.mjs`, `toolschema.test.mjs`, `uiwire-sidecar.test.mjs`,

@@ -890,6 +890,18 @@ console.log('safety loophole tests: passed');
       assert.equal(v.level, SAFE, `self_execute_readonly allowed even with selfEdit off: ${cmdStr} (got ${v.level}: ${v.reason})`);
       assert.equal(v.opClass, OP_SELF_EXEC_RO, `opClass self_execute_readonly: ${cmdStr}`);
     }
+    // What the lane registry asks Windows (procident.mjs: when processes started) is held to the same rule, word for
+    // word: it only looks, so a command that changes anything can never be put there unnoticed.
+    {
+      const { PROCESS_START_COMMAND } = await import('../procident.mjs');
+      const [exe, ...args] = PROCESS_START_COMMAND.win32([4242, 4243]);
+      const said = `${exe.replace(/\.exe$/, '')} ${args.slice(0, -1).join(' ')} "${args.at(-1)}"`;
+      const v = cOff(said, {});
+      assert.equal(v.level, SAFE, `the process-start question is classed as only looking: ${said} (got ${v.level}: ${v.reason})`);
+      assert.equal(v.opClass, OP_SELF_EXEC_RO);
+      assert.ok(!/[&<>`]|\$\(/.test(args.at(-1)), 'and it holds no redirect, no call operator and no sub-expression');
+      assert.match(args.at(-1), /^Get-Process -Id 4242,4243 /, 'the numbers are its only changing part');
+    }
     // Untrusted external repo: git diff still asks.
     assert.equal(cOff('git diff HEAD~1', { cwd: H }).level, ASK, 'git diff outside Jarvis still asks');
     // PowerShell touching secrets or mutating Jarvis is NEVER read-only.

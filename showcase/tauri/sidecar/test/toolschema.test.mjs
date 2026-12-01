@@ -43,6 +43,19 @@ assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => fal
   tools.push(...projectTools);
 }
 
+// And the lane registry's one (lanes.mjs). plan_steps' "lanes" (tools.mjs) is in the main list above already.
+{
+  const { createLanes } = await import('../lanes.mjs');
+  const laneTools = createLanes({ ledger: { state: () => ({ projects: {}, lanes: {}, items: {}, notifications: {} }) }, enabled: () => false }).tools;
+  assert.deepEqual(laneTools.map((t) => t.name), ['lane_status']);
+  tools.push(...laneTools);
+  const plan = tools.find((t) => t.name === 'plan_steps');
+  assert.ok(plan.parameters.safeParse({ lanes: [{ step: 1, lanes: ['acvt', 'agentops:run-1'] }] }).success, 'plan_steps takes the lanes working on a step');
+  assert.ok(!plan.parameters.safeParse({ lanes: [{ step: 1, lanes: 'acvt' }] }).success);
+  assert.ok(plan.parameters.safeParse({ unwire: ['acvt'], lanes: [{ step: 2, lanes: ['acvt'] }] }).success, 'and takes a lane off the step it serves, so it can be moved');
+  assert.ok(!plan.parameters.safeParse({ unwire: 'acvt' }).success);
+}
+
 // Regression: the old fetch_url's url had format "uri", which OpenAI strict schemas reject, failing every OpenAI request.
 const formats = [];
 const walk = (name, node, at) => {

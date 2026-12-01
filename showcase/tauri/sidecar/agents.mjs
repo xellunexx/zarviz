@@ -113,6 +113,7 @@ const newsBlock = (items, userName) => items.map((i) => {
   if (i.kind === 'quota') return `${head}: hit quota/rate limit: ${i.evidence ?? i.reason ?? 'rate limited'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'stale') return `${head}: appears stale (no recent output): ${i.evidence ?? i.reason ?? 'no activity'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'timeout') return `${head}: timed out: ${i.evidence ?? i.reason ?? 'timeout'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
+  if (i.kind === 'stopped') return `${head}: ended, and how it went was not measured: ${i.evidence ?? i.reason ?? 'it stopped'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'failed') return `${head}: couldn't finish: ${i.reason ?? 'unknown'}${asked}`;
   return `${head}: done: ${i.outcome ?? i.evidence ?? ''}${asked}${i.report ? `\n  Report: ${i.report.replace(/\n+/g, '\n  ')}` : ''}${i.needs_you ? `\n  Needs ${userName}: ${i.needs_you}` : ''}${i.files?.length ? `\n  Files: ${i.files.slice(0, 6).join(', ')}` : ''}${i.place ? `\n  Where: ${i.place}` : ''}`;
 }).join('\n');
@@ -134,6 +135,7 @@ const fallbackLine = (items) => items.map((i) => {
   if (i.kind === 'quota') return `${i.title} hit quota/rate limit: ${i.evidence ?? i.reason ?? 'rate limited'}`;
   if (i.kind === 'stale') return `${i.title} appears stale: ${i.evidence ?? i.reason ?? 'no output'}`;
   if (i.kind === 'timeout') return `${i.title} timed out: ${i.evidence ?? i.reason ?? 'timeout'}`;
+  if (i.kind === 'stopped') return `${i.title} ended, and how it went was not measured: ${i.evidence ?? i.reason ?? 'it stopped'}`;
   if (i.kind === 'failed') return `${i.title} couldn't finish: ${i.reason}`;
   return `Done: ${i.outcome ?? i.evidence ?? i.title}`;
 }).join(' ');
@@ -299,8 +301,12 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
  * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now() }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
+  // The lane registry (lanes.mjs) is told when an agent starts (or is prepared and waits for its Start) and when it
+  // ends, at the places where that happens. A hook that fails is logged and never reaches the request: the agent
+  // starts, runs and ends exactly as it would with no hooks at all.
+  const lane = (when, a) => { try { hooks?.[when]?.(a); } catch (e) { log('ledger_error', { what: `agent ${when}`, id: a?.id ?? null, error: String(e?.message ?? e).slice(0, 160) }); } };
   const agents = new Map(), procs = new Map();
   const running = () => [...agents.values()].filter((a) => a.state === 'working' || (a.state === 'waiting' && !a.ask?.start));
   const pub = (a) => ({
@@ -338,7 +344,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       Object.assign(a, { dir: path.join(dirOf, name), folder: name, ask: null, workFrom: null });
       // Cut off by Jarvis stopping (a crash, or a close that had no time to say so): on record as interrupted, so the
       // operator is asked at launch whether to resume it (interrupted / resume / forget below).
-      if (a.state === 'working' || a.state === 'waiting') { a.state = 'stopped'; a.reason = 'Jarvis closed'; a.ended = a.ended ?? now(); a.seen = true; a.told = true; a.interrupted = true; await record(a); }
+      if (a.state === 'working' || a.state === 'waiting') { a.state = 'stopped'; a.reason = 'Jarvis closed'; a.stoppedBy = 'jarvis-closed'; a.ended = a.ended ?? now(); a.seen = true; a.told = true; a.interrupted = true; await record(a); }
       // Stopped by a close that never said whether the operator decided about it (a version from before this record
       // existed wrote "Jarvis closed" and nothing more): still cut off while it is recent (the same day the live
       // state keeps an ended agent in view), so the restart that brings this in doesn't lose what it stopped.
@@ -382,7 +388,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       a = agents.get(String(cont));
       if (!a) throw new Error(`No agent ${cont}. The ids are in the Agents part of the live state.`);
       if (a.state === 'working' || a.state === 'waiting') throw new Error(`${a.id} is still working: use tell_agent to steer it.`);
-      Object.assign(a, { brief: String(brief), runs: (a.runs ?? 1) + 1, result: null, reason: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
+      Object.assign(a, { brief: String(brief), runs: (a.runs ?? 1) + 1, result: null, reason: null, stoppedBy: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
       if (to) a.deliverTo = to;
       if (returns) a.returns = returns;
       if (words) a.request = words;
@@ -429,6 +435,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns, ...(config.agentPolicies ? { agentPolicies: config.agentPolicies } : {}) }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
+    lane('started', a);
     return a;
   }
 
@@ -453,7 +460,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (where?.level === 'block') throw new Error(where.reason);
     if (cont && (!a || a.type !== 'claude_code')) throw new Error(`No Claude Code run ${cont}. The ids are in the Agents part of the live state.`);
     if (a && (a.state === 'working' || a.state === 'waiting')) throw new Error(`${a.id} is still going: use tell_agent to steer it.`);
-    if (a) Object.assign(a, { brief, runs: (a.runs ?? 1) + 1, result: null, reason: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
+    if (a) Object.assign(a, { brief, runs: (a.runs ?? 1) + 1, result: null, reason: null, stoppedBy: null, step: '', tool: null, ended: null, seen: false, delivered: [] });
     else {
       await fs.promises.mkdir(dirOf, { recursive: true });
       const name = folderName(title, new Date(now()), await fs.promises.readdir(dirOf).catch(() => []));
@@ -477,6 +484,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     await saveState(a);
     tell('ask', a);
     log('agent_ask_start', { id: a.id, access, folder: project });
+    lane('started', a); // prepared, and waiting for its Start
     return a;
   }
   const claudeJson = () => { try { return JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')); } catch { return null; } };
@@ -486,8 +494,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (a.ask?.claimed) return { error: `${a.id} was already answered.` };
     if (!allow) {
       a.ask.claimed = true;
-      Object.assign(a, { state: 'stopped', reason: 'Not started: you said no', ask: null, ended: now(), told: true });
+      Object.assign(a, { state: 'stopped', reason: 'Not started: you said no', stoppedBy: 'declined', ask: null, ended: now(), told: true });
       await record(a); tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason });
+      lane('finished', a);
       return { started: false };
     }
     if (via === 'chat') {
@@ -504,6 +513,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const fail = async (reason) => {
       Object.assign(a, { state: 'failed', reason, ask: null, ended: now(), told: false });
       await record(a); tell('fail', a); log('agent_end', { id: a.id, state: a.state, reason });
+      lane('finished', a);
       return { error: reason };
     };
     let cc;
@@ -519,6 +529,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: null, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: null, project: a.project, access: a.access }, model: md, content: `${opening}${before}` });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: 'anthropic', model: md.model ?? 'default', route: md.route, run: a.runs, access: a.access });
+    lane('started', a);
     return { started: true };
   }
 
@@ -579,17 +590,19 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (p.acting) { p.acting = false; ui({ kind: 'hands', on: false }); }
     if (a.state === 'working' && a.workFrom) a.workMs += now() - a.workFrom;
     a.workFrom = null; a.ask = null; a.ended = now(); a.tool = null;
-    if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state !== 'done') a.result = null; if (p.stopping.reason === 'Jarvis closed') a.interrupted = true; }
+    if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state === 'stopped') a.stoppedBy = p.stopping.by; if (a.state !== 'done') a.result = null; if (p.stopping.reason === 'Jarvis closed') a.interrupted = true; }
     else if (p.end?.ok && a.result) a.state = 'done';
     else { a.state = 'failed'; a.result = null; a.reason = p.end?.error ? one(p.end.error, 120) : `It crashed (${code ?? signal})`; }
     // A Claude Code run's cost (from its own end report) goes in its report, so the chat can say it.
     if (a.state === 'done' && typeof a.costUsd === 'number') a.result = { ...a.result, report: `${a.result.report ? `${a.result.report}\n\n` : ''}Cost: $${a.costUsd.toFixed(2)}` };
-    // Done and failed are news for the chat; stopping one (them, or closing Jarvis) isn't.
+    // Done and failed are this manager's news for the chat; a stop isn't. (A stop the operator did not make
+    // themselves is told once by the lane registry, lanes.mjs, which reads stoppedBy.)
     a.told = a.state === 'stopped';
     if (a.state === 'done' && a.deliverTo) await deliver(a);
     await record(a);
     tell(a.state === 'done' ? 'done' : a.state === 'failed' ? 'fail' : 'gone', a);
     log('agent_end', { id: a.id, state: a.state, reason: a.reason ?? null, turns: a.turns, in: a.tokens.in, out: a.tokens.out, ms: a.workMs, ...(typeof a.costUsd === 'number' ? { costUsd: a.costUsd } : {}) });
+    lane('finished', a);
   }
   // A copy of each file it made goes where they asked; nothing there is overwritten.
   async function deliver(a) {
@@ -605,19 +618,23 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     }
   }
 
-  function stop(id, { state = 'stopped', reason = 'Stopped by you' } = {}) {
+  // by: who is stopping it, kept on its record (stoppedBy) when it ends as stopped. 'operator': their own press on
+  // its row, or their own words asking for it. 'declined': their no to its start. 'assistant': the stop_agent tool in a
+  // turn that is not theirs. 'setting': the file-edits switch. 'jarvis-closed': Jarvis closing under it. The lane
+  // registry (lanes.mjs) tells every stop but the operator's own, and reads this code, never the reason's wording.
+  function stop(id, { state = 'stopped', reason = 'Stopped by you', by = 'operator' } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
     // Waiting for its Start (a Claude Code run): nothing is running yet, so stopping it is ending the question. It
     // used to fall through to "no process, nothing to do", and its row sat on "Stopping…" for good.
     if (a && !p && a.state === 'waiting' && a.ask?.start && !a.ask.claimed) {
       a.ask.claimed = true;
-      Object.assign(a, { state, reason, ask: null, ended: now(), told: true });
-      record(a).then(() => { tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason }); });
+      Object.assign(a, { state, reason, ...(state === 'stopped' ? { stoppedBy: by } : {}), ask: null, ended: now(), told: true });
+      record(a).then(() => { tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason }); lane('finished', a); });
       return true;
     }
     if (!a || !p) return false;
     if (p.stopping) return true;
-    p.stopping = { state, reason };
+    p.stopping = { state, reason, by };
     try { p.child.kill('SIGTERM'); } catch {}
     p.kill = setTimeout(() => { try { p.child.kill('SIGKILL'); } catch {} }, LIMITS.killMs);
     return true;
@@ -757,7 +774,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     {
       name: 'stop_agent', description: 'Stop a working agent. What it made so far stays in its folder.',
       parameters: z.object({ id: z.string().max(12) }),
-      execute: async ({ id }) => { if (!stop(id)) throw new Error(`${id} isn't working.`); return `Stopping ${id}.`; },
+      // In a turn of the operator's own words it is their stop; in any other turn (news, a system line) nobody asked.
+      execute: async ({ id }) => { if (!stop(id, { by: String(config.userWords?.() ?? '').trim() ? 'operator' : 'assistant' })) throw new Error(`${id} isn't working.`); return `Stopping ${id}.`; },
     },
     {
       name: 'use_claude_code',
@@ -803,10 +821,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     setAllow: (on) => {
       for (const [id, p] of procs) {
         if (p.child.connected) p.child.send({ t: 'allow', on: !!on });
-        if (!on && agents.get(id)?.type === 'claude_code') stop(id, { state: 'stopped', reason: 'File edits and commands were switched off' });
+        if (!on && agents.get(id)?.type === 'claude_code') stop(id, { state: 'stopped', reason: 'File edits and commands were switched off', by: 'setting' });
       }
     },
-    stopAll: () => { clearInterval(watch); for (const id of procs.keys()) stop(id, { state: 'stopped', reason: 'Jarvis closed' }); },
+    stopAll: () => { clearInterval(watch); for (const id of procs.keys()) stop(id, { state: 'stopped', reason: 'Jarvis closed', by: 'jarvis-closed' }); },
   };
 }
 

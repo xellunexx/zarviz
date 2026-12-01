@@ -28,7 +28,10 @@ assert.equal(MAX_LINE_BYTES, 8192);
 assert.deepEqual(CLASSES, ['measured', 'inferred', 'operator', 'unverified']);
 assert.ok(!CLASSES.includes('stale'), 'stale is worked out when read, never a class that is written');
 assert.deepEqual(ACTORS, ['jarvis', 'operator', 'probe', 'agent', 'migration']);
-assert.deepEqual(TYPES, ['project.declared', 'project.updated', 'project.archived', 'project.observed', 'project.probe_failed']);
+// The project events come first and are as they were; slice 2 added the item, lane and notify events after them
+// (pinned in full in ledger-lanes.test.mjs).
+assert.deepEqual(TYPES.slice(0, 5), ['project.declared', 'project.updated', 'project.archived', 'project.observed', 'project.probe_failed']);
+assert.ok(TYPES.slice(5).every((t) => /^(item|lane|notify)\./.test(t)), 'every later kind is an item, lane or notify event');
 assert.equal(TTL_MS.git, 15 * 60_000);
 
 // ---- ids: sortable by time, unique without anyone handing them out ----
@@ -49,7 +52,7 @@ for (const e of [
   probe('project.probe_failed', { error: 'git timed out after 5 s' }),
 ]) assert.deepEqual(validateEvent(e), { ok: true, event: e }, `${e.type} ${JSON.stringify(e.data).slice(0, 60)}`);
 
-bad(base('item.opened', {}), /type/, 'a kind of event this version does not write');
+bad(base('decision.made', {}), /type/, 'a kind of event this version does not write');
 bad(base('project.updated', { name: 'x' }, { ev: { class: 'stale', source: 's', at: T } }), /class/, 'stale can not be written');
 bad({ ...base('project.updated', { name: 'x' }), extra: 1 }, /extra/, 'an unknown field on the event');
 bad(base('project.updated', { name: 'x' }, { ev: { class: 'operator', source: 's', at: T, mood: 'fine' } }), /mood/, 'an unknown field on the evidence');
@@ -175,7 +178,7 @@ try {
 
   // What a newer version wrote: kept in the file, counted, never applied, and what comes after it still is.
   const later = [
-    { ...base('lane.registered', { kind: 'claude-code' }), id: newId(now + 1) },
+    { ...base('decision.made', { rule: 'continuity' }), id: newId(now + 1) },
     { ...base('project.updated', { name: 'x' }), v: 2, id: newId(now + 2) },
     { ...base('project.updated', { name: 'After the unknown ones' }), id: newId(now + 3), at: now + 3 },
   ];

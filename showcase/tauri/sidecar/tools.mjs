@@ -1689,13 +1689,17 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
     {
       // The step trail on screen. Free to call: always alongside other tool calls, never in a turn of its own.
       name: 'plan_steps',
-      description: 'Shows the user a checklist of the parts of a request with 3 or more separate parts (do x, then y, then z). First call: steps, a few words each, in order, in the same turn as your first action. After that, in the same turn as the tool calls that do a part, call it with now: [that part\'s number(s), from 1]; it ticks off by itself when those calls succeed. A part you skip or can\'t do: skipped: [{step, why}], why in a few plain words, in the same turn as your next tool call. Never call it in a turn on its own, and never for one- or two-part requests.',
+      description: 'Shows the user a checklist of the parts of a request with 3 or more separate parts (do x, then y, then z). First call: steps, a few words each, in order, in the same turn as your first action. After that, in the same turn as the tool calls that do a part, call it with now: [that part\'s number(s), from 1]; it ticks off by itself when those calls succeed. A part you skip or can\'t do: skipped: [{step, why}], why in a few plain words, in the same turn as your next tool call. When background agents, AgentOps runs or Claude Code sessions are working on a part: lanes: [{step, lanes}], each lane by its id from lane_status or an agent\'s own id, at most 4 per part; they show on that part and stay on record with it. A lane works on one open part at a time: to move one, unwire: [its id] in the same call as the new lanes entry (unwire alone takes it off its part). Never call it in a turn on its own, and never for one- or two-part requests.',
       parameters: z.object({
         steps: z.array(z.string()).min(2).max(8).optional(),
         now: z.array(z.number().int()).optional(),
         skipped: z.array(z.object({ step: z.number().int(), why: z.string() })).optional(),
+        lanes: z.array(z.object({ step: z.number().int(), lanes: z.array(z.string().max(200)).max(8) })).optional(),
+        unwire: z.array(z.string().max(200)).max(8).optional(),
       }),
-      execute: async (args) => { onPlan(args); return 'ok'; },
+      // What the ledger would not wire (a fifth lane on a step, a lane that serves another open step, a lane it has no
+      // record of) comes back in words.
+      execute: async (args) => { const kept = onPlan(args); return kept?.refused?.length ? `ok. Not wired: ${kept.refused.join(' ')}` : 'ok'; },
     },
     {
       name: 'show_list', description: "Show the user their list on screen (reminders and commitments, Today and Later). Use when they ask to see their list, to-dos or reminders; then answer in a few words, don't read it all out.",

@@ -75,6 +75,7 @@ import { createInflight, resumeNote, resumeQuestion } from './inflight.mjs';
 import { createLedger } from './ledger.mjs';
 import { createGitProbe } from './gitprobe.mjs';
 import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
+import { createLanes } from './lanes.mjs';
 import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
@@ -896,7 +897,11 @@ tools.push({
 // Background agents (agents.mjs): each runs in its own process on the model picked when it starts.
 let turnImage = null; // the picture sent with the request being answered, for send_agent's "snap"
 const skillsUsed = new Set(); // skills followed during the request being answered (the learning pass may improve one)
+// The lane registry (lanes.mjs) is made further down, once the ledger is: until then, and with the ledger off, the
+// agents manager's hooks reach nothing.
+let lanes = null;
 const agents = createAgents({
+  hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => lanes?.laneFinished(a) },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
@@ -922,14 +927,31 @@ tools.push(...createCodeTools({ ask, isYes, userName, allowActions: () => !!conf
 // under Data/ledger so they survive a restart, each one's git state looked at read-only at launch and every 15
 // minutes. Tracking one takes their own press. "ledger": false in the settings switches all of it off, and a ledger
 // that fails never blocks a request.
+const ledger = createLedger({ dir: path.join(DATA_DIR, 'ledger'), log: (kind, data) => logLine(kind, data), scrub: (s) => scrubAuditText(s, 16_384) });
 const projects = createProjects({
-  ledger: createLedger({ dir: path.join(DATA_DIR, 'ledger'), log: (kind, data) => logLine(kind, data), scrub: (s) => scrubAuditText(s, 16_384) }),
+  ledger,
   probe: createGitProbe(), ask, userName, log: (kind, data) => logLine(kind, data),
   // The coding tools' locked folders stay locked for a look too, except Jarvis's own program (looking is not changing).
   checkRoot: (p) => checkLedgerRoot(p, HOME, { readOnly: lockedDirs(), lookable: OWN_DIRS.filter((d) => d.path !== DATA_DIR).map((d) => d.path) }),
   enabled: () => config.ledger !== false,
 });
 tools.push(...projects.tools);
+// The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
+// on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
+// when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+tools.push(...lanes.tools);
+// The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
+// nothing and never stops a request, and with the ledger off these are exactly what was there before.
+const ledgerTrouble = (e) => logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) });
+const lanePlan = (args) => { try { return lanes.recordPlan(args); } catch (e) { ledgerTrouble(e); return { refused: [] }; } };
+const laneStep = (step, ok) => { try { lanes.stepSettled(step, ok); } catch (e) { ledgerTrouble(e); } };
+// What follows a step's words on the to-do card: the lanes working on it and each one's state now.
+const laneSuffix = (step) => { try { const l = lanes.stepLanes(step); return l.length ? ` · ${l.map((x) => `${x.id.slice(x.id.indexOf(':') + 1)} ${x.state}`).join(', ')}`.slice(0, 80) : ''; } catch (e) { ledgerTrouble(e); return ''; } };
+// The ended lanes nobody has told yet join the news, less the ones the agents' own news or the monitor is already
+// telling (told by one voice, not two); what was told is then marked in the ledger, so a restart never repeats it.
+const withLaneNews = (own) => { try { return [...own, ...lanes.notifyPending({ covered: own })]; } catch (e) { ledgerTrouble(e); return own; } };
+const laneNewsTold = (ids) => { try { lanes.delivered(ids); } catch (e) { ledgerTrouble(e); } };
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -960,13 +982,19 @@ const trail = {
     if (!this.steps.length) return;
     const ok = this.steps.filter((s) => s.state === 'ok').length, bad = this.steps.filter((s) => s.state === 'bad').length;
     const head = final ? (bad ? `${ok} DONE · ${bad} SKIPPED` : ok === this.steps.length ? 'ALL DONE' : `${ok} OF ${this.steps.length} DONE`) : 'YOUR REQUEST';
-    ui({ kind: 'agent', e: { type: 'trail', steps: this.steps.map(({ text, state, why }) => ({ text, state, why })), head, final } });
+    // Each step's words, then the lanes working on it (the ledger's, lanes.mjs): none wired, nothing added.
+    ui({ kind: 'agent', e: { type: 'trail', steps: this.steps.map(({ text, state, why }, i) => ({ text: `${text}${laneSuffix(i + 1)}`, state, why })), head, final } });
   },
-  plan({ steps, now, skipped } = {}) {
+  plan({ steps, now, skipped, lanes: wiring, unwire } = {}) {
     if (steps?.length) { this.steps = steps.slice(0, 8).map((t) => ({ text: String(t).slice(0, 48), state: '' })); this.open.clear(); }
     for (const n of now ?? []) { const s = this.steps[n - 1]; if (s) { s.state = 'now'; s.why = ''; this.open.add(n - 1); } }
     for (const { step, why } of skipped ?? []) { const s = this.steps[step - 1]; if (s) { s.state = 'bad'; s.why = String(why).slice(0, 90); this.open.delete(step - 1); } }
+    // The ledger keeps the plan too: each step a work item, the lanes working on a step wired to it (at most four,
+    // and a lane on one open step at a time: unwire takes it off the step it serves). What it would not wire comes
+    // back in words for the chat.
+    const kept = lanePlan({ steps: steps?.length ? this.steps.map((s) => s.text) : undefined, now, skipped, lanes: wiring, unwire });
     this.send(false);
+    return kept;
   },
   // A tool call of this turn failed: the first sentence of its error, without the asides meant for the model.
   error(text) {
@@ -976,7 +1004,8 @@ const trail = {
   // The model's next turn began (or the request ended): settle the parts that were being done.
   settle() {
     if (!this.open.size) { this.errors = []; return; }
-    for (const i of this.open) { const s = this.steps[i]; if (s?.state === 'now') { s.state = this.errors.length ? 'bad' : 'ok'; s.why = this.errors[0] ?? ''; } }
+    // A ticked step is "verifying" in the ledger, never done: the calls came back, nobody measured the result.
+    for (const i of this.open) { const s = this.steps[i]; if (s?.state === 'now') { s.state = this.errors.length ? 'bad' : 'ok'; s.why = this.errors[0] ?? ''; laneStep(i + 1, s.state === 'ok'); } }
     this.open.clear(); this.errors = [];
     this.send(false);
   },
@@ -1016,6 +1045,7 @@ function anim(name, args = {}) {
     case 'agent_monitor': return { tool: 'read', variant: 'search', label: args.action === 'ack' ? 'acknowledging' : 'checking', detail: args.id ? String(args.id).slice(0, 24) : 'running agents' };
     case 'local_lookup': return { tool: 'read', variant: 'search', label: 'checking', detail: String(args.query || args.section || 'local tools').slice(0, 24) };
     case 'project_status': return { tool: 'read', variant: 'search', label: 'checking', detail: String(args.project ?? 'the projects').slice(0, 24) };
+    case 'lane_status': return { tool: 'read', variant: 'many', label: 'checking', detail: String(args.lane ?? 'who is working').slice(0, 24) };
     case 'project_register': return { tool: 'write', variant: args.remove ? 'crumble' : 'create', label: args.remove ? 'untracking' : 'tracking', detail: String(args.name ?? 'a project').slice(0, 24) };
     case 'run_command': return { tool: 'run', variant: 'progress', label: 'running', detail: String(args.command).slice(0, 40) };
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
@@ -1102,7 +1132,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const policyLine = approvedPolicies ? `\n- Approved local agent CLI policies (run_agent_policy runs routine local launches without re-asking; agent_policy manages via trusted approval):\n${approvedPolicies}` : '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${windowsLine()}${projectsLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
@@ -1339,6 +1369,8 @@ const windowsLine = () => { const t = windowRegistry.text(); return t ? `- ${t.r
 // The tracked projects, one line for the live state (projects.mjs). A ledger in trouble says nothing here, and never
 // stops a request.
 const projectsLine = () => { try { const t = projects.liveLine(); return t ? `${t}\n` : ''; } catch (e) { logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) }); return ''; } };
+// The lanes on record, one line for the live state (lanes.mjs): how many are in each state. The same rule.
+const lanesLine = () => { try { const t = lanes.liveLine(); return t ? `${t}\n` : ''; } catch (e) { logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) }); return ''; } };
 const WINDOWS_EVERY_MS = 6000;
 function watchWindows() {
   if (!HANDS_OK) return;
@@ -1744,8 +1776,8 @@ const autoListenOn = () => VOICE_OK && !!config.voice && !!config.autoListen && 
 let voiceBusy = false, saidPending = false, saidCap = null;
 const desk = newsDesk({
   gates: () => ({ busy, queued, barOpen: !!barAsk, voice: voiceBusy || liveCall.busy(), saidPending, autoListen: !!autoTurn, asking: pending.size > 0, onboarding, intro: !!intro, loggingIn: !!loggingIn }),
-  news: () => [...agents.news(), ...agentMonitor.pendingNews()],
-  markTold: (ids) => { agents.markTold(ids); agentMonitor.markReported(ids); }, userName,
+  news: () => withLaneNews([...agents.news(), ...agentMonitor.pendingNews()]),
+  markTold: (ids) => { agents.markTold(ids); agentMonitor.markReported(ids); laneNewsTold(ids); }, userName,
   // An open Live call takes the news itself (at its next quiet moment); otherwise it's a Classic system turn.
   enqueue: (text, ids) => { if (liveCall.news(text)) desk.started(ids); else enqueue(text, { news: ids }); }, say: (text, mood) => say(text, mood),
   signedIn: () => signedIn.size > 0 && [...signedIn.values()].some(Boolean),
@@ -3713,7 +3745,9 @@ function scheduleJobs() {
 scheduleJobs();
 // The project ledger's look at each tracked project (projects.mjs): a moment after launch, so what was being tracked
 // before a restart is measured again without anyone asking, then every 15 minutes.
-const lookAtProjects = () => { if (!onboarding) projects.reconcile().catch((e) => logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) })); };
+// The lanes are looked at in the same cycle (lanes.mjs): the agents manager, the AgentOps runs folder, Claude Code's
+// session files, each read-only.
+const lookAtProjects = () => { if (!onboarding) { projects.reconcile().catch((e) => logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) })); lanes.reconcile().catch((e) => logLine('ledger_error', { error: String(e?.message ?? e).slice(0, 160) })); } };
 setTimeout(lookAtProjects, 2000).unref?.();
 setInterval(lookAtProjects, ACTIVE_EVERY_MS).unref?.();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
