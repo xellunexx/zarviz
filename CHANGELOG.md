@@ -100,6 +100,17 @@ failure only when the success is not older than that failure, so a delayed older
 The probe also refuses git older than 2.31 because the environment override that disables a repository-named
 fsmonitor program cannot be trusted there. Measured by failing-then-passing regression coverage in `projects.test.mjs`
 and `ledger-stale-write.test.mjs`, plus passing `gitprobe.test.mjs`, `safety.test.mjs` and `toolschema.test.mjs`.
+Release measurement on the integrated branch: all 148 sidecar test files were run in one continuous coverage pass
+(the first runner was externally killed after `agentrun`; continuation harnesses completed the remaining files exactly
+once). 145 passed. The three failures are the already documented Windows-environment failures `brainsetup-sidecar`
+(temp cleanup `ENOTEMPTY`), `livebrain` and `skipallow` (the POSIX `rm` expectation does not delete through the Windows
+shell); none is in the ledger path. The Windows release build completed after the fixes, producing
+`showcase/tauri/src-tauri/target/release/bundle/msi/Jarvis_0.2.12_x64_en-US.msi` (70,074,740 bytes, SHA-256
+`5415C2B46D02D1CFDA144C46D295BAD7C594384B5177FB9169AB53E4B7C75304`) and
+`showcase/tauri/src-tauri/target/release/bundle/nsis/Jarvis_0.2.12_x64-setup.exe` (50,187,438 bytes, SHA-256
+`B0904361C335AA7AC80E8B2F3C8D14BD87D20EE63E6A12BB8B9AD2DA582F1A24`). The bundled sidecar passed
+`node --check` and contains the approval-order and git-version gate. Not yet installed or runtime-verified in the
+running desktop app.
 
 #### Known, left as it is
 - No lanes (who is working where), work items, decisions or notifications yet: those are the later slices of the
