@@ -29,7 +29,28 @@ with every measurement, is in that folder's own `CHANGELOG.md` (new in this comm
   0 skip (64 pass, 1 fail before, with 65 cases); `Test-AgentOps-Adoption.ps1 -JarvisImporter` 84 pass, 0 fail,
   1 skip (83 pass, 1 fail, 1 skip before); `test/clilanes.test.mjs` 3 of 3 runs pass; `agentctl validate`, `probe`
   and `forms` ok. The new cases against the folder as `c8fc98d` has it: 9 pass, 6 fail. No real agent CLI was
-  started and nothing was built. **Not measured:** the installed app, a lane card on screen.
+  started and nothing was built for these numbers.
+- **Built and run live from that commit (`2555def`), on 2 December; written down afterwards, in a commit of its
+  own.** `./build.sh`: exit 0, 0 errors; `Jarvis_0.2.12_x64_en-US.msi` 70230660 bytes and
+  `Jarvis_0.2.12_x64-setup.exe` 50274020 bytes; the 16 files of `target/release/sidecar/agentops` are byte for byte
+  the commit's (this entry is the only change since, and it is not among them). With Jarvis restarted on that
+  build, one real agy lane (`agy-20261202-003233-9adeq`) was started with the build's own
+  `register-lane.ps1 -Agent agy`:
+  - the run record existed 921 ms after the call: `starting`, `google/agy-cli`, `gemini-4-neon-xhigh` `xhigh`,
+    no byte-order mark, runner alive; the agent was started as `agy.exe --model gemini-4-neon-xhigh --effort xhigh
+    --mode auto --dangerously-skip-permissions --print-timeout 0 --print=<brief>`;
+  - the running app wrote `lane.registered` to its ledger 4.0 s after the call (evidence class `measured`, engine
+    `agy`, model `gemini-4-neon-xhigh`), then `lane.observed` (`running`, alive, identity `verified`);
+  - the record said `completed`, exit code 0, 59 s after the agent started; the app's log has
+    `agent_monitor_event` `finished` 1.1 s later and its ledger `lane.ended` (`finished`, `exit=0`) 1.8 s later;
+  - the monitor's and the card's own code, applied to the record while it ran and after, give the chips
+    `route: google via agy-cli` and `model: gemini-4-neon-xhigh xhigh`, and no metered-API warning chip; no ledger
+    line for the lane mentions anthropic or route `api`.
+
+  **Not measured:** the card as drawn on screen (a screen capture does not show the overlay); a lane that Jarvis
+  itself launches through an approved agent policy (there is none; the manual-launch path was used); an install
+  made from the two installers; a real devin or claude lane. Seen on every agy run: `--mode auto is not available
+  for this account; continuing in the default mode` (a warning; the canonical form carries `--mode auto`).
 - **Still open, in files this change may not touch:** nothing calls `agentctl reconcile` on a schedule
   (`sidekick.mjs`); the monitor does not show `canonNote` and still cannot read a marked record by itself
   (`agentmonitor.mjs`); the importer accepts an `agy` or `devin` policy with a model the controller refuses
