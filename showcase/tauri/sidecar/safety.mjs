@@ -438,7 +438,7 @@ const READ_ONLY = new Set([
 const READ_ONLY_SUB = {
   // Only the looking forms: `git branch -D`, `git tag -d`, `git remote add` change the repo. diff, show, blame and
   // log -p can run a program a downloaded repo's own settings name (textconv), so they ask.
-  git: /^(status|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|--version|-v)\b|^log\b(?!.*\s(-p|-u|--patch|-L|--ext-diff|--textconv)\b)|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$|^worktree\s+list(\s+(--porcelain|-v|--verbose))*\s*$/,
+  git: /^(status|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|version|--version|-v)\b|^log\b(?!.*\s(-p|-u|--patch|-L|--ext-diff|--textconv)\b)|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$|^worktree\s+list(\s+(--porcelain|-v|--verbose))*\s*$/,
   npm: /^(ls|list|view|info|outdated|audit|--version|-v|-h|help|config\s+get|root|prefix|bin|search|explain|why)\b/,
   brew: /^(list|ls|info|search|outdated|deps|leaves|config|doctor|--version|--prefix|home)\b/,
   cargo: /^(--version|-V|tree|metadata|search)\b/, pip: /^(list|show|freeze|--version|search)\b/, pip3: /^(list|show|freeze|--version)\b/,
@@ -544,7 +544,7 @@ function inspectPowerShellReadOnly(args, home) {
   return 'safe';
 }
 
-const SELF_GIT_RO = /^(status|diff|show|blame|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|--version|-v)\b|^log\b|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$/;
+const SELF_GIT_RO = /^(status|diff|show|blame|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|version|--version|-v)\b|^log\b|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$/;
 const DUMPBIN_RO_FLAG = /^\/(headers|pdbpath|exports|imports|dependents|summary|symbols|loadconfig|disasm|nologo|rawdata|clrheader|directives|all)$/i;
 const CDB_RO_CMD = /^(!analyze(\s+-v)?|k[bplv]?(\s+\d+)?|lm[v]?|r|\.ecxr|~[*0-9]*\s*k[bplv]?|dv|dt(\s+\S+)?|vertarget|q)$/i;
 

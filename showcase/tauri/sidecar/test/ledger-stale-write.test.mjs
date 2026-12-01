@@ -64,6 +64,10 @@ try {
   assert.equal(p.observed.git.data.worktrees[0].head, C, 'what was last seen stays');
   assert.equal(p.observed.git.at, T + 25 * MIN, 'with the time it was really seen, so it ages');
   assert.deepEqual(p.probeError.git, { at: T + 40 * MIN, error: 'git timed out after 5 s' });
+  seen(slow, T + 30 * MIN, git(B));
+  p = led.projects()[0];
+  assert.equal(p.observed.git.data.worktrees[0].head, B, 'the delayed success is newer than the previous success, so it is kept');
+  assert.deepEqual(p.probeError.git, { at: T + 40 * MIN, error: 'git timed out after 5 s' }, 'but it is older than the newest failure, so that failure stays visible');
   seen(led, T + 55 * MIN, git(A));
   assert.deepEqual(led.projects()[0].probeError, {}, 'a look that worked clears the error');
   failed(slow, T + 45 * MIN, 'an old failure, written late');

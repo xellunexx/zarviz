@@ -91,6 +91,16 @@ tracked until a project is registered in a build that has this.
   command the probe runs to the "only looking" class, word for word.
 - `"ledger": false` in `settings.json` switches all of it off: no look, no write, and the tools say so.
 
+#### Release-review hardening
+Independent review of the integrated branch found two ordering defects before release. They are fixed at the gate,
+not by special cases: registration now separates harmless repository identity (root, common directory and worktree
+metadata) from measurement (remotes and working-tree state), so a full git measurement never runs before the
+operator's confirming press or an earlier press for that repository; and a successful observation clears a recorded
+failure only when the success is not older than that failure, so a delayed older success cannot hide a newer failure.
+The probe also refuses git older than 2.31 because the environment override that disables a repository-named
+fsmonitor program cannot be trusted there. Measured by failing-then-passing regression coverage in `projects.test.mjs`
+and `ledger-stale-write.test.mjs`, plus passing `gitprobe.test.mjs`, `safety.test.mjs` and `toolschema.test.mjs`.
+
 #### Known, left as it is
 - No lanes (who is working where), work items, decisions or notifications yet: those are the later slices of the
   design. The "Watch …" agents and jobs are not replaced by this slice.

@@ -8,12 +8,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { GIT_ENV, PROBE_COMMANDS, cleanRemoteUrl, createGitProbe, parseRemotes, parseStatus, parseWorktrees } from '../gitprobe.mjs';
+import { GIT_ENV, PROBE_COMMANDS, cleanRemoteUrl, createGitProbe, parseGitVersion, parseRemotes, parseStatus, parseWorktrees } from '../gitprobe.mjs';
 
 const A = 'a'.repeat(40), B = 'b'.repeat(40);
 
 // ---- what it runs: fixed, and only looking ----
 assert.deepEqual(PROBE_COMMANDS, {
+  version: ['version'],
   where: ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'],
   worktrees: ['worktree', 'list', '--porcelain'],
   status: ['status', '--porcelain=v2', '--branch'],
@@ -22,6 +23,9 @@ assert.deepEqual(PROBE_COMMANDS, {
 assert.equal(GIT_ENV.GIT_OPTIONAL_LOCKS, '0', "git's own index is not rewritten by a look");
 assert.equal(GIT_ENV.GIT_TERMINAL_PROMPT, '0', 'nothing ever waits for a password');
 assert.deepEqual([GIT_ENV.GIT_CONFIG_COUNT, GIT_ENV.GIT_CONFIG_KEY_0, GIT_ENV.GIT_CONFIG_VALUE_0], ['1', 'core.fsmonitor', 'false'], 'no program or daemon the repository names is started');
+assert.deepEqual(parseGitVersion('git version 2.31.0.windows.1'), [2, 31, 0]);
+assert.deepEqual(parseGitVersion('git version 2.40.1'), [2, 40, 1]);
+assert.equal(parseGitVersion('not a version'), null);
 
 // ---- reading git's answers ----
 assert.deepEqual(parseStatus([
@@ -176,6 +180,15 @@ try {
   r = await probe.look(path.join(tmp, 'nope'));
   assert.deepEqual([r.ok, r.error], [false, 'that folder is not there']);
 
+  // Before git 2.31 the environment can not be trusted to switch off a repository-named fsmonitor program: refuse rather than measure.
+  {
+    const calls = [];
+    r = await createGitProbe({ run: async (args) => { calls.push(args.join(' ')); if (args[0] === 'version') return 'git version 2.30.2'; throw new Error('must not measure'); } }).look(repo);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /git 2\.31 or newer/);
+    assert.deepEqual(calls, ['version'], 'nothing except the version check ran');
+  }
+
   // git that never answers: given up on after the time limit, and said.
   const t0 = Date.now();
   r = await createGitProbe({ run: () => new Promise(() => {}), timeoutMs: 150 }).look(repo);
@@ -206,8 +219,8 @@ try {
 
   // The seam is asked for exactly the fixed commands, in the folder being looked at.
   const asked = [];
-  await createGitProbe({ run: async (args, o) => { asked.push([args.join(' '), o.cwd]); throw new Error('stop here'); } }).look(repo);
-  assert.deepEqual(asked, [[PROBE_COMMANDS.where.join(' '), repo]]);
+  await createGitProbe({ run: async (args, o) => { asked.push([args.join(' '), o.cwd]); if (args[0] === 'version') return 'git version 2.31.0'; throw new Error('stop here'); } }).look(repo);
+  assert.deepEqual(asked, [[PROBE_COMMANDS.version.join(' '), repo], [PROBE_COMMANDS.where.join(' '), repo]]);
   console.log('gitprobe tests: passed');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });

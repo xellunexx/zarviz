@@ -34,15 +34,18 @@ const journal = (where) => fs.readdirSync(where).filter((f) => f.endsWith('.json
 
 try {
   let T = 1_796_000_000_000, answer = null, down = null, looks = 0;
-  const asked = [], logged = [];
+  const asked = [], logged = [], sequence = [];
   const where = path.join(tmp, 'ledger');
   const ledger = createLedger({ dir: where, now: () => T });
   const real = createGitProbe({ now: () => T });
   // The probe, with a switch to make it fail the way a hung git does.
-  const probe = { look: async (root, opts) => { looks++; return down ? { ok: false, at: T, error: down } : real.look(root, opts); } };
+  const probe = {
+    identify: async (root, opts) => { sequence.push('identify'); return real.identify(root, opts); },
+    look: async (root, opts) => { sequence.push('look'); looks++; return down ? { ok: false, at: T, error: down } : real.look(root, opts); },
+  };
   const make = (over = {}) => createProjects({
     ledger, probe, userName: 'Sam', now: () => T, log: (kind, data) => logged.push([kind, data]),
-    ask: async (o) => { asked.push(o); return answer; },
+    ask: async (o) => { sequence.push('ask'); asked.push(o); return answer; },
     checkRoot: (p) => (/forbidden/.test(p) ? { level: 'block', reason: 'That folder holds passwords or keys.', path: p } : { level: 'safe', path: p }),
     ...over,
   });
@@ -55,9 +58,11 @@ try {
   assert.match(await projects.status(), /No project is tracked yet/);
 
   // ---- tracked only on the operator's own press ----
+  looks = 0;
   for (const [what, a] of [['no answer', null], ['an answer that is not a real press', { text: 'yes', trusted: false }], ['a plain string, as an untrusted question returns', 'yes'], ["a real press on Don't", { text: 'no', trusted: true }]]) {
     answer = a;
     await assert.rejects(projects.register({ name: 'Example', root: repo }), /Not recorded: Sam didn't confirm/, what);
+    assert.equal(looks, 0, `${what}: no full git measurement before the press`);
   }
   assert.deepEqual(ledger.projects(), [], 'nothing was recorded');
   assert.ok(!fs.existsSync(where), 'and nothing was written at all');
@@ -72,7 +77,9 @@ try {
   fs.appendFileSync(path.join(repo, 'a.txt'), 'changed\n');
   fs.writeFileSync(path.join(repo, 'new.txt'), 'x');
   looks = 0;
+  sequence.length = 0;
   const made = await projects.register({ name: 'Example', root: repo });
+  assert.deepEqual(sequence, ['identify', 'ask', 'look'], 'harmless identification, then the press, then the first full measurement');
   assert.equal(made.created, true);
   let events = journal(where);
   assert.deepEqual(events.map((e) => [e.type, e.actor.kind, e.ev.class, e.ev.source]), [['project.declared', 'operator', 'operator', 'trusted-press'], ['project.observed', 'probe', 'measured', 'git']]);

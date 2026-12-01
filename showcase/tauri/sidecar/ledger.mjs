@@ -174,7 +174,7 @@ export function applyEvent(state, e) {
     if (!cur) { reject(state, e, 'nothing on record to confirm'); return state; }
     p.observed[src] = { ...cur, at: e.ev.at, class: e.ev.class };
   } else p.observed[src] = { at: e.ev.at, class: e.ev.class, data: e.data, eventId: e.id, changedAt: e.ev.at };
-  delete p.probeError[src];
+  if (!p.probeError[src] || e.ev.at >= p.probeError[src].at) delete p.probeError[src];
   return state;
 }
 

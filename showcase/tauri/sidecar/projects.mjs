@@ -102,6 +102,7 @@ export function createProjects({ ledger, probe, checkRoot = (p) => ({ level: 'sa
   // each worktree (the probe asks before it runs git there). Not only once, about the folder named when tracking began.
   const mayLook = (dir) => { const v = checkRoot(dir); return v.level === 'block' ? v.reason : null; };
   const look = (dir) => probe.look(dir, { mayLook });
+  const identify = (dir) => probe.identify(dir, { mayLook });
   const lookAt = async (p) => { const r = await look(p.roots[0].path); return { r, recorded: record(p, r) }; };
 
   // Only a real press on the first choice counts. Anything else (no answer, an untrusted one, the second choice)
@@ -119,30 +120,36 @@ export function createProjects({ ledger, probe, checkRoot = (p) => ({ level: 'sa
     if (!String(root ?? '').trim()) throw new Error("It needs the project's folder (a git repository).");
     const v = checkRoot(String(root).trim());
     if (v.level === 'block') throw new Error(`Can't track ${root}: ${v.reason}`);
-    const r = await look(v.path);
-    if (!r.ok) throw new Error(`${root} can't be tracked: ${r.error}. Only git repositories can be tracked for now.`);
+    // Identity is deliberately limited to metadata: which repository this is and where its main checkout is.
+    // Remotes and working-tree state are measurement, and those wait for the operator's press (or an earlier one).
+    const identity = await identify(v.path);
+    if (!identity.ok) throw new Error(`${root} can't be tracked: ${identity.error}. Only git repositories can be tracked for now.`);
     const all = ledger.projects({ archived: true }), lc = label.toLowerCase();
     // The same repository is the same project, wherever it was found from.
-    const existing = all.find((p) => p.commonDir && sameDir(p.commonDir, r.data.commonDir)) ?? null;
+    const existing = all.find((p) => p.commonDir && sameDir(p.commonDir, identity.data.commonDir)) ?? null;
     const clash = all.find((p) => p !== existing && !p.archived && called(p, lc));
     if (clash) throw new Error(`"${label}" is already the name of another tracked project (${clash.roots[0].path}). Pick another name.`);
     const known = !!existing && called(existing, lc);
     // The main checkout is its root (git lists it first), whichever worktree it was found from.
-    const main = r.data.worktrees[0]?.path ?? r.data.root;
+    const main = identity.data.worktrees[0]?.path ?? identity.data.root;
     // The folder that goes on record must pass the rule itself: naming a worktree does not open its main checkout.
     const m = sameDir(main, v.path) ? v : checkRoot(main);
     if (m.level === 'block') throw new Error(`Can't track ${root}: its main checkout is ${main}. ${m.reason}`);
     let id = existing?.id;
-    if (existing && !existing.archived && known) { /* nothing to decide, only a fresh look to record */ }
-    else {
+    const alreadyChosen = existing && !existing.archived && known;
+    if (!alreadyChosen) {
       await confirm(
         !existing ? `Track "${label}" (${main}) in the project ledger? Jarvis will look at its git state, read-only, at launch and every 15 minutes.`
           : existing.archived ? `Track "${existing.name}" again${known ? '' : `, also as "${label}"`}?`
             : `"${existing.name}" is already tracked for this repository. Also call it "${label}"?`,
         ['Track it', "Don't"], signal);
+    }
+    // Only now measure. A new project is still declared even when this first measurement fails: the press chose it.
+    const measured = await look(main);
+    if (!alreadyChosen) {
       if (!existing) {
         id = newProjectId();
-        ledger.append({ actor: OPERATOR, type: 'project.declared', project: id, ev: PRESS, data: { name: label, root: main, commonDir: r.data.commonDir, remotes: r.data.remotes } });
+        ledger.append({ actor: OPERATOR, type: 'project.declared', project: id, ev: PRESS, data: { name: label, root: main, commonDir: identity.data.commonDir, remotes: measured.ok ? measured.data.remotes : [] } });
       } else {
         if (existing.archived) ledger.append({ actor: OPERATOR, type: 'project.archived', project: id, ev: PRESS, data: { archived: false } });
         if (!known) ledger.append({ actor: OPERATOR, type: 'project.updated', project: id, ev: PRESS, data: { aliases: [...existing.aliases, label].slice(-10) } });
@@ -150,7 +157,7 @@ export function createProjects({ ledger, probe, checkRoot = (p) => ({ level: 'sa
     }
     const p = byId(id);
     // On record goes a look from its root, so every look of this project is comparable with the last one.
-    record(p, sameDir(r.data.root, p.roots[0].path) ? r : await look(p.roots[0].path));
+    record(p, measured);
     return { project: byId(id), created: !existing, again: !!existing?.archived, alias: !!existing && !known };
   }
 

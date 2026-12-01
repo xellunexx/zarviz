@@ -14,6 +14,7 @@ import fs from 'node:fs';
 
 export const GIT_ENV = { GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false' };
 export const PROBE_COMMANDS = {
+  version: ['version'],
   where: ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'],
   worktrees: ['worktree', 'list', '--porcelain'],
   status: ['status', '--porcelain=v2', '--branch'],
@@ -21,6 +22,10 @@ export const PROBE_COMMANDS = {
 };
 
 const lines = (text) => String(text ?? '').split(/\r?\n/);
+export function parseGitVersion(text) {
+  const m = /^git version (\d+)\.(\d+)\.(\d+)/i.exec(String(text ?? '').trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
 const short = (s, n = 200) => { const t = String(s ?? '').replace(/^fatal:\s*/i, '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 // A path git put in quotes (it does when the name has bytes it would rather not print): its C-style escapes undone.
 function unquote(p) {
@@ -124,19 +129,42 @@ export function createGitProbe({ run = runGit, timeoutMs = 5000, maxWorktrees = 
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`git ${args[0]} timed out after ${timeoutMs / 1000} s`)), timeoutMs + 250); }),
     ]).finally(() => clearTimeout(timer));
   };
-  /** One look. → { ok: true, at, data: { root, commonDir, remotes, worktrees, more } } or { ok: false, at, error }.
-   *  mayLook(folder) → why not (text), or null: asked about every folder git is run in, the one named and each
-   *  worktree, before git runs there. A refused worktree is listed with the reason and not looked into. */
-  async function look(root, { mayLook = () => null } = {}) {
-    const at = now(), t0 = Date.now();
-    const no = (error) => ({ ok: false, at, error: short(error) || 'git failed' });
+  // GIT_CONFIG_COUNT only overrides core.fsmonitor on git 2.31 and newer. Before that a repository could still name
+  // a program for git status to run, so an older git is refused rather than trusted.
+  let supported = null;
+  async function ensureSupported(cwd) {
+    if (supported != null) return;
+    const v = parseGitVersion(await ask(PROBE_COMMANDS.version, cwd));
+    supported = !!v && (v[0] > 2 || (v[0] === 2 && v[1] >= 31));
+    if (!supported) throw new Error(`git 2.31 or newer is required for a safe read-only probe${v ? ` (this is ${v.join('.')})` : ''}`);
+  }
+  const failed = (at) => (error) => ({ ok: false, at, error: short(error) || 'git failed' });
+
+  /** Harmless identity only: repository root, common dir and worktree metadata. No remotes, no status, no content
+   *  comparison. Registration may use this before the operator's press; measurement may not happen until after it. */
+  async function identify(root, { mayLook = () => null } = {}) {
+    const at = now(), no = failed(at);
     if (!fs.existsSync(root)) return no('that folder is not there');
     const refused = mayLook(root);
     if (refused) return no(refused);
     try {
+      await ensureSupported(root);
       const [top, common] = lines(await ask(PROBE_COMMANDS.where, root)).map((l) => l.trim()).filter(Boolean);
       if (!top || !common) return no('git did not say where the repository is');
-      const listed = parseWorktrees(await ask(PROBE_COMMANDS.worktrees, root));
+      const worktrees = parseWorktrees(await ask(PROBE_COMMANDS.worktrees, root));
+      return { ok: true, at, data: { root: top, commonDir: common, worktrees } };
+    } catch (e) { return no(e?.message ?? e); }
+  }
+
+  /** One full measured look. → { ok: true, at, data: { root, commonDir, remotes, worktrees, more } } or failure.
+   *  mayLook(folder) → why not (text), or null: asked about every folder git is run in, the one named and each
+   *  worktree, before git runs there. A refused worktree is listed with the reason and not looked into. */
+  async function look(root, opts = {}) {
+    const identity = await identify(root, opts);
+    if (!identity.ok) return identity;
+    const { at } = identity, t0 = Date.now(), no = failed(at), mayLook = opts.mayLook ?? (() => null);
+    try {
+      const listed = identity.data.worktrees;
       const remotes = parseRemotes(await ask(PROBE_COMMANDS.remotes, root));
       const worktrees = [];
       for (const w of listed.slice(0, maxWorktrees)) {
@@ -149,8 +177,8 @@ export function createGitProbe({ run = runGit, timeoutMs = 5000, maxWorktrees = 
           worktrees.push({ path: w.path, head: s.head, branch: s.branch, detached: s.detached, prunable: false, upstream: s.upstream, ahead: s.ahead, behind: s.behind, modified: s.modified, untracked: s.untracked, conflicted: s.conflicted });
         } catch (e) { worktrees.push({ ...w, error: short(e?.message ?? e) || 'git failed' }); }
       }
-      return { ok: true, at, data: { root: top, commonDir: common, remotes, worktrees, more: Math.max(0, listed.length - maxWorktrees) } };
+      return { ok: true, at, data: { root: identity.data.root, commonDir: identity.data.commonDir, remotes, worktrees, more: Math.max(0, listed.length - maxWorktrees) } };
     } catch (e) { return no(e?.message ?? e); }
   }
-  return { look };
+  return { identify, look };
 }
