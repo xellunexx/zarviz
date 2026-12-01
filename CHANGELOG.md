@@ -40,6 +40,68 @@ intentionally left running and untouched).
   stale/no-output, timeout, quota/rate-limit), strict read-only preservation on external run folders, notification deduping
   and persisted acknowledgement, internal Jarvis signal delivery, UI state mapping, attachment to `notch.js`, selection,
   dragging/bounds clamping, and real `sidekick.mjs` IPC round-trips.
+### Project ledger, slice 1: tracked projects and their measured git state, kept across restarts (after 6978012)
+The first slice of the orchestration ledger. Design (approved 1 Dec, this is its section 14 only):
+`docs/superpowers/specs/2026-12-01-orchestration-ledger-design.md`; plan:
+`docs/superpowers/plans/2026-12-01-orchestration-ledger-slice-1.md`. Measured by the sidecar's tests (7 new files, 2
+extended), by the slice's own code looking at two real repositories on this machine with a scratch ledger folder, and
+by every test file run on its own: 143 of 144 pass (launched from Git Bash; 137 files before, 7 new); the one that
+fails, `brainsetup-sidecar`, also fails on the base commit from the same shell (its Desktop path and temp-folder
+cleanup on this machine). The sidecar bundle was built (`bundle.sh`), and the restart test passed against that bundle
+on the app's own Node (v24.22.2) as well. **Not run in the real app: no build of the app, no restart.** Nothing is
+tracked until a project is registered in a build that has this.
+
+#### Added
+- **A record of projects that survives a restart** (`ledger.mjs`). Before, nothing on disk said which projects exist
+  or what state they were last seen in: that lived in the conversation, in a learned skill telling the model to "keep
+  the ledger yourself", and in agents sent out only to poll (11 of the 24 agent records on this machine were
+  watchers). Now there is a journal under `~/Jarvis/Data/ledger/`: one event per line, appended, never rewritten, and
+  the state is worked out from it.
+  - Every fact says how it is known (`measured`, `inferred`, `operator`, `unverified`) and when. "Stale" is never
+    written: it is worked out from a fact's age when it is read (git: 15 minutes).
+  - A look older than the one held changes nothing, whenever it is written. A project's name, other names and goals
+    change only on the operator's own statement.
+  - A damaged line is skipped and counted; what a newer version wrote is kept and counted; neither stops the rest.
+  - `snapshot.json` is a cache for a fast start, believed only while it still matches the journal and is unedited.
+  - Measured: 8 processes appending at once, 1,208 events, none lost or torn, lines of the full 8,192 bytes among
+    them (the three ways Jarvis's other files are written kept 106, 376 and 302 of 1,200 updates from 4 processes,
+    measured before this was built). The last line cut at every byte costs that one line and nothing else. A writer
+    killed between an append and the next snapshot loses nothing. Built test-first; the concurrent test found one
+    defect on the way (an event dated in an earlier month went to an earlier file and was read before the project it
+    belonged to): the newest file is now always the one written to.
+- **A read-only look at a repository** (`gitprobe.mjs`): where it is, its remotes, and for each worktree the branch,
+  the commit and how many files are changed. Four fixed git commands, no shell, no fetch, no network, 5 s each.
+  Measured: nothing under `.git` is created or rewritten by a look (a plain `git status` rewrote git's index in the
+  same situation); a program the repository names in `core.fsmonitor` is not started; remote addresses are kept
+  without their credentials; counts are kept, never file names. On this machine a look took 479 ms for a repository
+  with 5 worktrees and 325 ms for one with 3.
+- **Tracking, the look every 15 minutes, and the status view** (`projects.mjs`): two tools, `project_status` and
+  `project_register`, and one line per tracked project in the live state. A project is tracked only on the
+  operator's own press (a trusted question: not the model, not Skip Allow prompts, not an untrusted answer). The same
+  repository is one project however its folder is spelled and whichever worktree it is found from. A look that fails
+  keeps what was last seen, and the view says how old that is and that the look failed; it says "not measured" for
+  who is working there and for the remote itself. Measured against the real sidecar (`ledger-restart-sidecar`):
+  killed hard, with a journal line cut short, the next launch looked at the same project again by itself, saw the
+  commit made meanwhile and reported the one damaged line. On two real repositories the view's branch, commit, counts
+  and worktrees were the same as git run by hand at that moment; 20 minutes later with the look blocked, both were
+  shown as STALE with their age.
+- **Safety** (`safety.mjs`): `git worktree list` is classed as only looking (it asked before; `add`, `remove`,
+  `prune` and `move` still ask). `checkLedgerRoot`: the ledger may look at the folders a coding tool may work in and
+  at Jarvis's own checkout, never at a whole drive, the home folder, a secrets or system folder. A test holds every
+  command the probe runs to the "only looking" class, word for word.
+- `"ledger": false` in `settings.json` switches all of it off: no look, no write, and the tools say so.
+
+#### Known, left as it is
+- No lanes (who is working where), work items, decisions or notifications yet: those are the later slices of the
+  design. The "Watch …" agents and jobs are not replaced by this slice.
+- Git repositories only, and only branches that are checked out in some worktree are seen.
+- "Ahead/behind" is as of the last fetch; no fetch is ever made, so whether the remote moved is not measured.
+- git itself may run a repository's own content filters while it compares files (as any `git status` does), so
+  only repositories the operator chose to track are ever looked at.
+- Every tracked project is looked at every 15 minutes; telling active from dormant needs lanes and items.
+- There is no switch in the panel: `"ledger": false` is set by hand.
+- A look that finds nothing changed adds one short line (about 230 bytes) to the journal: about 22 KB a day per
+  project. Not measured over weeks; the journal is one file a month and is never trimmed yet.
 
 ### Capsule: upright at the side edges, and it remembers where it was left (after f12bcb6)
 Measured on an offline copy of the overlay page driven in a browser (1024 x 768), before and after, and by the

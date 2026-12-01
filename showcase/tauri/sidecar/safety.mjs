@@ -276,35 +276,56 @@ export function checkWrite(p, home, { exists = false, own = null, readOnly = [],
 // Places in the home folder a coding tool's folder may never hold: keys, credentials, startup and login items.
 const HELD = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.gg', '.claude', '.docker', '.password-store', '.config', '.local/share', 'Library',
   'AppData/Roaming/Microsoft', 'AppData/Local/Microsoft'];
+// How a refusal says what the folder was wanted for. The rule is one; only who asked differs: a coding tool that
+// would work in the folder, or the project ledger that would look at it (checkLedgerRoot).
+const CODING_WORDS = { so: 'no coding tool works there', held: 'a folder no coding tool may change', locked: (why) => why };
+const LEDGER_WORDS = { so: 'the project ledger does not look there', held: 'a locked folder, so the project ledger does not look there', locked: (why) => `${why} The project ledger does not look there either.` };
 /** A folder a coding tool (Claude Code, Antigravity) may work in: anywhere a project can be, also outside the home
  *  folder, but never a read-only folder (Jarvis's own unless selfEdit is on, the second brain's evidence), a system or
- *  startup folder, a secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded). */
-export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsSync, selfEdit = false } = {}) {
+ *  startup folder, a secrets folder, a whole drive or the whole home folder. path: where it really is (links followed, ~ expanded).
+ *  words: how a refusal names what was asked for (a coding tool, unless the ledger asks). */
+export function checkProjectFolder(p, home, { readOnly = [], exists = fs.existsSync, selfEdit = false, words = CODING_WORDS } = {}) {
   home = slash(home);
   const abs = norm(p, home), real = realOf(abs), all = [...new Set([abs, real])];
   const block = (reason) => ({ ...verdict(BLOCK, reason), path: real });
   const ro = readOnlyHit(abs, home, readOnly);
-  if (ro) return block(roWhy(ro));
+  if (ro) return block(words.locked(roWhy(ro)));
   if (all.some((a) => a === '/' || /^[a-z]:\/?$/i.test(a))) return block(`${p} is a whole drive. Pick the project's own folder in it.`);
   const realHome = realOf(home);
   if (all.some((a) => a === home || a === realHome)) return block(`${p} is your whole home folder. Pick the project's own folder in it.`);
-  if (all.some((a) => SECRET.some((re) => re.test(rel(a, home)) || re.test(a)))) return block(`${p} holds passwords or keys, so no coding tool works there.`);
+  if (all.some((a) => SECRET.some((re) => re.test(rel(a, home)) || re.test(a)))) return block(`${p} holds passwords or keys, so ${words.so}.`);
   // The temp folder sits under /var and /private on macOS: a project there is fine.
   const tmp = realOf(slash(os.tmpdir())), inTmp = (a) => a === tmp || a.startsWith(tmp + '/');
   const writeLocked = selfEdit ? NO_WRITE : [...NO_WRITE, ...SELF_DATA_WRITE];
   const system = (a) => writeLocked.some((re) => re.test(rel(a, home)) || re.test(a)) || (!inTmp(a) && SYSTEM_ROOTS.some((r) => a === r || a.startsWith(r + '/')));
-  if (all.some(system)) return block(`${p} is a system or startup folder, so no coding tool works there.`);
+  if (all.some(system)) return block(`${p} is a system or startup folder, so ${words.so}.`);
   // Nor a folder that holds one of those (review fix, 29 Nov): the folder above the home folder, ~/Jarvis (it holds
   // Data), the folder Jarvis's checkout is in, AppData (startup items and saved credentials).
   const holds = (inner) => { const i = foldCase(inner); return all.some((a) => i.startsWith(foldCase(a) + '/')); };
   if (holds(home) || holds(realHome)) return block(`${p} holds your home folder. Pick the project's own folder in it.`);
   const lockedIn = readOnly.find((d) => { const o = norm(roPath(d), home); return holds(o) || holds(realOf(o)); });
-  if (lockedIn) return block(`${p} holds a folder no coding tool may change. ${roWhy(lockedIn)}`);
+  if (lockedIn) return block(`${p} holds ${words.held}. ${roWhy(lockedIn)}`);
   const anchor = (r) => path.join(home, r);
-  if (HELD.some((r) => holds(anchor(r)) || all.some((a) => foldCase(a) === foldCase(anchor(r))))) return block(`${p} holds passwords, keys or startup settings, so no coding tool works there.`);
+  if (HELD.some((r) => holds(anchor(r)) || all.some((a) => foldCase(a) === foldCase(anchor(r))))) return block(`${p} holds passwords, keys or startup settings, so ${words.so}.`);
   if (!exists(real)) return block(`${p} doesn't exist.`);
   if (!fs.statSync(real).isDirectory()) return block(`${p} isn't a folder.`);
   return { ...verdict(SAFE), path: real };
+}
+
+/** A folder the project ledger may look at (gitprobe.mjs: fixed git commands that only look): exactly the folders a
+ *  coding tool may work in (the same rule, the same `readOnly` list), plus the `lookable` folders (Jarvis's own
+ *  program checkout) and what is inside them, since looking is not changing. Every other lock stands: never the second
+ *  brain's raw evidence, Jarvis's own settings and memory, a whole drive, the whole home folder, a secrets, system or
+ *  startup folder, or a folder that holds one of those. path: where it really is (links followed, ~ expanded).
+ *  Regression (1 Dec): written first with no read-only list at all, it let through the raw evidence, the folder
+ *  holding it, the folder holding Jarvis's checkout and the folder holding Jarvis's settings. */
+export function checkLedgerRoot(p, home, { readOnly = [], lookable = [], exists = fs.existsSync } = {}) {
+  const h = slash(home), spots = (d) => { const o = norm(d, h); return [o, realOf(o)].map(foldCase); };
+  const here = spots(p), own = lookable.flatMap(spots);
+  const inOwn = own.some((o) => here.some((a) => a === o || a.startsWith(o + '/')));
+  // Inside Jarvis's own program the locks on that program do not count; a lock on anything else still does.
+  const locked = inOwn ? readOnly.filter((d) => !spots(roPath(d)).some((s) => own.includes(s))) : readOnly;
+  return checkProjectFolder(p, home, { readOnly: locked, exists, words: LEDGER_WORDS });
 }
 
 // ---------- shell commands ----------
@@ -417,7 +438,7 @@ const READ_ONLY = new Set([
 const READ_ONLY_SUB = {
   // Only the looking forms: `git branch -D`, `git tag -d`, `git remote add` change the repo. diff, show, blame and
   // log -p can run a program a downloaded repo's own settings name (textconv), so they ask.
-  git: /^(status|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|--version|-v)\b|^log\b(?!.*\s(-p|-u|--patch|-L|--ext-diff|--textconv)\b)|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$/,
+  git: /^(status|rev-parse|ls-files|shortlog|describe|config\s+--get\b|stash\s+list|--version|-v)\b|^log\b(?!.*\s(-p|-u|--patch|-L|--ext-diff|--textconv)\b)|^branch(\s+(-a|-r|-v|-vv|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains))*\s*$|^tag(\s+(-l|--list))?(\s+[^-\s]\S*)?\s*$|^remote(\s+-v)?\s*$|^remote\s+(show|get-url)\s+\S+\s*$|^worktree\s+list(\s+(--porcelain|-v|--verbose))*\s*$/,
   npm: /^(ls|list|view|info|outdated|audit|--version|-v|-h|help|config\s+get|root|prefix|bin|search|explain|why)\b/,
   brew: /^(list|ls|info|search|outdated|deps|leaves|config|doctor|--version|--prefix|home)\b/,
   cargo: /^(--version|-V|tree|metadata|search)\b/, pip: /^(list|show|freeze|--version|search)\b/, pip3: /^(list|show|freeze|--version)\b/,

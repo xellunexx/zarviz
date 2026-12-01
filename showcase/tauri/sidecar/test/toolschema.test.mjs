@@ -35,6 +35,14 @@ assert.ok(!createTools({ allowActions: false, ui: () => {}, ask: async () => fal
   tools.push(...agentTools);
 }
 
+// The project ledger's two tools (projects.mjs) are checked with the rest.
+{
+  const { createProjects } = await import('../projects.mjs');
+  const projectTools = createProjects({ ledger: { projects: () => [], health: () => ({ badLines: 0 }) }, probe: { look: async () => ({ ok: false, at: 0, error: 'not looked at' }) }, ask: async () => null }).tools;
+  assert.deepEqual(projectTools.map((t) => t.name), ['project_status', 'project_register']);
+  tools.push(...projectTools);
+}
+
 // Regression: the old fetch_url's url had format "uri", which OpenAI strict schemas reject, failing every OpenAI request.
 const formats = [];
 const walk = (name, node, at) => {
