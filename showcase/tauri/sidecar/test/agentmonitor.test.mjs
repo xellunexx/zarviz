@@ -1,8 +1,9 @@
 // Unified running-agents monitor and notifications lane (agentmonitor.mjs):
 // Tests fixture AgentOps run metadata/logs across active, completed/finished, failed, exited-unread,
-// blocked/needs-input, stale/no-output, timeout, and quota/rate-limit evidence; verifies strict read-only
-// behavior on external run artifacts, deduplication and acknowledgement persistence, internal Jarvis
-// agent merging + newsDesk/liveText signals, and backward-compatible refreshing HTML dashboard integration.
+// blocked/needs-input, stale/no-output, timeout, and quota/rate-limit evidence; verifies that the monitor only
+// reads run artifacts, deduplication and acknowledgement persistence, internal Jarvis agent merging +
+// newsDesk/liveText signals, that the runs are Jarvis's own AgentOps sessions (stoppable while active, through the
+// controller), and that no HTML dashboard, URL or local server exists anywhere in the monitor.
 // Run: npm test
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,8 +15,7 @@ import {
   classifyTimeoutEvidence,
   createAgentMonitor,
   formatDuration,
-  inspectDashboard,
-  inspectExternalRun,
+  inspectAgentOpsRun,
   stripAnsi,
 } from '../agentmonitor.mjs';
 import { newsDesk, newsText } from '../agents.mjs';
@@ -131,7 +131,7 @@ try {
       stdout: '\x1b[36m---\x1b[0m\nAnalyzing overlay architecture\nRunning unit tests (12/14)...\n',
       mtimeMs: now - 10_000,
     });
-    const rActive = inspectExternalRun(activeDir, JSON.parse(fs.readFileSync(path.join(activeDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rActive = inspectAgentOpsRun(activeDir, JSON.parse(fs.readFileSync(path.join(activeDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rActive.state, 'running');
     assert.equal(rActive.active, true);
     assert.equal(rActive.needsAttention, false);
@@ -146,7 +146,7 @@ try {
       done: '# DONE\nImplemented parser refactor and verified 24 tests pass.\n',
       mtimeMs: now - 60_000,
     });
-    const rDone = inspectExternalRun(doneDir, JSON.parse(fs.readFileSync(path.join(doneDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rDone = inspectAgentOpsRun(doneDir, JSON.parse(fs.readFileSync(path.join(doneDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rDone.state, 'finished');
     assert.equal(rDone.active, false);
     assert.equal(rDone.attentionKind, 'finished');
@@ -158,7 +158,7 @@ try {
       stderr: 'TypeError: Cannot read properties of undefined (reading "map")\n',
       mtimeMs: now - 20_000,
     });
-    const rFail = inspectExternalRun(failDir, JSON.parse(fs.readFileSync(path.join(failDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rFail = inspectAgentOpsRun(failDir, JSON.parse(fs.readFileSync(path.join(failDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rFail.state, 'failed');
     assert.equal(rFail.active, false);
     assert.equal(rFail.needsAttention, true);
@@ -172,7 +172,7 @@ try {
       stderr: 'FATAL ERROR: Reached heap limit\n',
       mtimeMs: now - 30_000,
     });
-    const rUnread = inspectExternalRun(unreadDir, JSON.parse(fs.readFileSync(path.join(unreadDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rUnread = inspectAgentOpsRun(unreadDir, JSON.parse(fs.readFileSync(path.join(unreadDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rUnread.state, 'failed');
     assert.equal(rUnread.effectiveStatus, 'exited-unread');
     assert.equal(rUnread.attentionKind, 'failed');
@@ -184,7 +184,7 @@ try {
       blocked: '# BLOCKED\nNeed API secret for staging verification.\n',
       mtimeMs: now - 15_000,
     });
-    const rBlocked = inspectExternalRun(blockedDir, JSON.parse(fs.readFileSync(path.join(blockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rBlocked = inspectAgentOpsRun(blockedDir, JSON.parse(fs.readFileSync(path.join(blockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rBlocked.state, 'blocked');
     assert.equal(rBlocked.needsAttention, true);
     assert.equal(rBlocked.attentionKind, 'blocked');
@@ -195,7 +195,7 @@ try {
       stdout: 'Preparing migration plan...\nWaiting for operator confirmation before running DDL [y/N]\n',
       mtimeMs: now - 5_000,
     });
-    const rPromptBlocked = inspectExternalRun(promptBlockedDir, JSON.parse(fs.readFileSync(path.join(promptBlockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rPromptBlocked = inspectAgentOpsRun(promptBlockedDir, JSON.parse(fs.readFileSync(path.join(promptBlockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rPromptBlocked.state, 'blocked');
     assert.equal(rPromptBlocked.active, true);
     assert.equal(rPromptBlocked.attentionKind, 'blocked');
@@ -207,7 +207,7 @@ try {
       stderr: '',
       mtimeMs: now - 6 * 60_000,
     });
-    const rStaleNoOut = inspectExternalRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rStaleNoOut = inspectAgentOpsRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rStaleNoOut.state, 'stale');
     assert.equal(rStaleNoOut.active, true);
     assert.equal(rStaleNoOut.needsAttention, true);
@@ -220,7 +220,7 @@ try {
       stdout: 'Starting long build...\n',
       mtimeMs: now - 11 * 60_000,
     });
-    const rStaleIdle = inspectExternalRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rStaleIdle = inspectAgentOpsRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rStaleIdle.state, 'stale');
     assert.equal(rStaleIdle.attentionKind, 'stale');
     assert.match(rStaleIdle.evidence, /No log activity for 11m/);
@@ -231,7 +231,7 @@ try {
       stderr: 'WARN provider returned HTTP 429 Too Many Requests; rate limit exceeded, retry-after: 60\n',
       mtimeMs: now - 3_000,
     });
-    const rQuotaLive = inspectExternalRun(quotaLiveDir, JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rQuotaLive = inspectAgentOpsRun(quotaLiveDir, JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rQuotaLive.state, 'quota');
     assert.equal(rQuotaLive.active, true);
     assert.equal(rQuotaLive.needsAttention, true);
@@ -242,7 +242,7 @@ try {
       stderr: 'Command timed out after 180s (ETIMEDOUT)\n',
       mtimeMs: now - 10_000,
     });
-    const rTimeout = inspectExternalRun(timeoutDir, JSON.parse(fs.readFileSync(path.join(timeoutDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rTimeout = inspectAgentOpsRun(timeoutDir, JSON.parse(fs.readFileSync(path.join(timeoutDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rTimeout.state, 'failed');
     assert.equal(rTimeout.attentionKind, 'timeout');
     assert.equal(rTimeout.attentionSeverity, 'error');
@@ -255,7 +255,7 @@ try {
     const stateFile = path.join(tmp, 'jarvis-data', 'agent-monitor-state.json');
     fs.mkdirSync(runsDir, { recursive: true });
 
-    // Create existing refreshing HTML dashboard fixtures (static + live server).
+    // Files of the old HTML dashboard and its local server beside the runs: the monitor must take no notice of them.
     fs.writeFileSync(path.join(root, 'dashboard.html'), '<!doctype html><html></html>');
     fs.writeFileSync(path.join(root, 'dashboard-data.json'), '{"generatedAt":"2026-12-01","runs":[]}');
     fs.writeFileSync(path.join(root, 'live-server.pid'), '7777');
@@ -287,7 +287,6 @@ try {
 
     const mon = createAgentMonitor({
       runsDir,
-      agentOpsRoot: root,
       internalAgents: () => internal,
       stateFile,
       onUpdate: (s) => updates.push(s),
@@ -303,21 +302,16 @@ try {
     assert.equal(s0.summary.activeCount, 1);
     assert.equal(s0.summary.unreadCount, 0, 'baseline historical run must not blink on startup');
     assert.equal(emittedEvents.length, 0);
-    assert.equal(s0.dashboard.available, true);
-    assert.equal(s0.dashboard.mode, 'live');
-    assert.equal(s0.dashboard.liveRunning, true);
-    assert.ok(!JSON.stringify(s0).includes('secret-tok-123'), 'live server token must never be exposed in overlay snapshot');
-    assert.equal(mon.resolveOpenTarget({ kind: 'dashboard' }).target, 'http://127.0.0.1:8765/?token=secret-tok-123');
-
-    // Backward-compatible dashboard data shape check.
-    const dashData = mon.toDashboardData();
-    assert.equal(dashData.activeCount, 1);
-    assert.ok(Array.isArray(dashData.runs) && dashData.runs.length === 2);
-    const dashLive = dashData.runs.find((r) => r.runId === 'live-run-1');
-    assert.equal(dashLive.agent, 'agy');
-    assert.equal(dashLive.childRunning, true);
-    assert.equal(dashLive.state, 'running');
-    assert.ok(Array.isArray(dashLive.stdoutTail));
+    assert.equal(s0.dashboard, undefined, 'the snapshot has no dashboard block');
+    assert.ok(!JSON.stringify(s0).includes('secret-tok-123') && !JSON.stringify(s0).includes('8765'), 'nothing of a dashboard or local server reaches the overlay snapshot');
+    assert.ok(mon.resolveOpenTarget({ kind: 'dashboard' }).error, 'a dashboard cannot be opened: only a run folder can');
+    assert.equal(mon.toDashboardData, undefined, 'no dashboard data export');
+    assert.equal(mon.resolveOpenTarget({ kind: 'run_dir', id: 'live-run-1' }).kind, 'folder');
+    // The rows are Jarvis AgentOps sessions. Without being told that Jarvis owns the runs, none is stoppable.
+    const live0 = s0.agents.find((a) => a.id === 'live-run-1');
+    assert.equal(live0.source, 'agentops');
+    assert.match(live0.lane, /^Jarvis AgentOps · agy/);
+    assert.equal(live0.canStop, false);
 
     // Read-only check: external runsDir untouched.
     assert.equal(treeFingerprint(runsDir), beforeTree, 'monitor must be strictly read-only on external runsDir');
@@ -354,7 +348,6 @@ try {
     // Reload a fresh monitor pointing to the same stateFile -> acknowledgement persists!
     const mon2 = createAgentMonitor({
       runsDir,
-      agentOpsRoot: root,
       stateFile,
       isPidAlive,
       now: () => clock,
@@ -450,10 +443,10 @@ try {
 
     // newsText formatting check for new event kinds
     const formatted = newsText([
-      { id: 'e1', title: 'Devin', type: 'external · devin', kind: 'blocked', evidence: 'Need staging key' },
-      { id: 'e2', title: 'Codex', type: 'external · codex', kind: 'quota', evidence: '429 rate limit exceeded' },
-      { id: 'e3', title: 'Antigravity', type: 'external · agy', kind: 'stale', evidence: 'No output for 6m' },
-      { id: 'e4', title: 'Claude', type: 'external · claude', kind: 'timeout', evidence: 'ETIMEDOUT' },
+      { id: 'e1', title: 'Devin', type: 'Jarvis AgentOps · devin', kind: 'blocked', evidence: 'Need staging key' },
+      { id: 'e2', title: 'Codex', type: 'Jarvis AgentOps · codex', kind: 'quota', evidence: '429 rate limit exceeded' },
+      { id: 'e3', title: 'Antigravity', type: 'Jarvis AgentOps · agy', kind: 'stale', evidence: 'No output for 6m' },
+      { id: 'e4', title: 'Claude', type: 'Jarvis AgentOps · claude', kind: 'timeout', evidence: 'ETIMEDOUT' },
     ], 'Alex');
     assert.match(formatted, /blocked \/ needs input: Need staging key/);
     assert.match(formatted, /hit quota\/rate limit: 429 rate limit exceeded/);
@@ -461,25 +454,52 @@ try {
     assert.match(formatted, /timed out: ETIMEDOUT/);
   }
 
-  // ---------- 4. Dashboard inspection safety (rejects non-loopback tampered URL, falls back to dashboard.html) ----------
+  // ---------- 4. Jarvis-owned sessions: stop affordance, controller statuses, stale-run reconciliation ----------
   {
-    const dRoot = path.join(tmp, 'dash-safety');
-    fs.mkdirSync(dRoot, { recursive: true });
-    fs.writeFileSync(path.join(dRoot, 'dashboard.html'), '<html></html>');
-    fs.writeFileSync(path.join(dRoot, 'live-server.pid'), '8888');
-    fs.writeFileSync(path.join(dRoot, 'live-server.url'), 'https://evil.example.com/?token=x');
-    const info = inspectDashboard(dRoot, { isPidAlive: (p) => p === 8888 });
-    assert.equal(info.liveRunning, false, 'non-loopback live URL must be rejected');
-    assert.equal(info.liveUrl, null);
-    assert.equal(info.available, true, 'falls back to static dashboard.html');
-    assert.equal(info.mode, 'static');
-    assert.equal(info.staticHtmlPath, path.join(dRoot, 'dashboard.html'));
+    const runsDir = path.join(tmp, 'owned', 'runs');
+    fs.mkdirSync(runsDir, { recursive: true });
+    const t = 1_700_002_000_000;
+    const iso = (ms) => new Date(ms).toISOString();
+    const isPidAlive = (pid) => Number(pid) === 9001;
+    writeFixtureRun(runsDir, 'own-live', { meta: { agent: 'agy', status: 'running', processId: 9001, runnerPid: 9001, startedAt: iso(t - 20_000) }, stdout: 'working\n', mtimeMs: t - 5_000 });
+    writeFixtureRun(runsDir, 'own-done', { meta: { agent: 'agy', status: 'completed', exitCode: 0, processId: 9002, runnerPid: 9003, startedAt: iso(t - 60_000), completedAt: iso(t - 30_000) }, stdout: 'all done\n', mtimeMs: t - 30_000 });
+    writeFixtureRun(runsDir, 'own-stopped', { meta: { agent: 'agy', status: 'stopped', processId: 9006, runnerPid: 9007, startedAt: iso(t - 60_000), completedAt: iso(t - 40_000) }, stdout: 'was working\n', mtimeMs: t - 40_000 });
+    writeFixtureRun(runsDir, 'own-lost', { meta: { agent: 'agy', status: 'runner-lost', error: 'The runner process ended without recording a result', processId: 9004, runnerPid: 9005, startedAt: iso(t - 60_000), completedAt: iso(t - 10_000) }, mtimeMs: t - 10_000 });
+    writeFixtureRun(runsDir, 'own-nolaunch', { meta: { agent: 'agy', status: 'launch-error', error: 'Could not start the run runner', startedAt: iso(t - 60_000), completedAt: iso(t - 50_000) }, mtimeMs: t - 50_000 });
+    writeFixtureRun(runsDir, 'own-vanished', { meta: { agent: 'agy', status: 'running', processId: 9010, runnerPid: 9011, startedAt: iso(t - 120_000) }, stdout: 'half way\n', mtimeMs: t - 100_000 });
 
-    // Dead live-server.pid also falls back cleanly to static dashboard.html
-    fs.writeFileSync(path.join(dRoot, 'live-server.url'), 'http://127.0.0.1:8765/?token=ok');
-    const deadInfo = inspectDashboard(dRoot, { isPidAlive: () => false });
-    assert.equal(deadInfo.liveRunning, false);
-    assert.equal(deadInfo.mode, 'static');
+    const asked = [];
+    const mon = createAgentMonitor({
+      runsDir,
+      canStopRuns: (dir) => path.dirname(dir) === runsDir,
+      onStaleRun: (id) => asked.push(id),
+      isPidAlive,
+      now: () => t,
+      alertOnBaselineTerminal: true,
+    });
+    const snap = mon.poll();
+    const row = (id) => snap.agents.find((a) => a.id === id);
+    assert.ok(snap.agents.every((a) => a.source === 'agentops' && a.lane.startsWith('Jarvis AgentOps · ')), 'every run is a Jarvis AgentOps session');
+    assert.equal(row('own-live').canStop, true, 'an active Jarvis-owned session can be stopped');
+    assert.equal(row('own-done').canStop, false, 'a finished session has nothing to stop');
+    assert.equal(row('own-stopped').state, 'stopped');
+    assert.equal(row('own-stopped').canStop, false);
+    assert.equal(row('own-lost').state, 'failed', 'runner-lost is shown as failed, not as running');
+    assert.equal(row('own-lost').attentionKind, 'failed');
+    assert.match(row('own-lost').evidence, /runner process ended/);
+    assert.equal(row('own-nolaunch').state, 'failed', 'launch-error is shown as failed');
+    assert.equal(row('own-vanished').active, false, 'a run whose processes are gone is not shown as active');
+    assert.equal(row('own-vanished').canStop, false);
+    assert.deepEqual(asked, ['own-vanished'], 'the controller is asked to record what happened to a run whose processes are gone');
+    mon.poll();
+    mon.poll();
+    assert.deepEqual(asked, ['own-vanished'], 'asked once, not on every poll');
+    assert.match(mon.liveText(), /^Jarvis AgentOps sessions/);
+    assert.ok(!/dashboard|https?:\/\//i.test(JSON.stringify(snap)), 'no dashboard or URL in the snapshot');
+
+    // Told nothing about ownership, the monitor offers no stop at all.
+    const plain = createAgentMonitor({ runsDir, isPidAlive, now: () => t }).poll();
+    assert.ok(plain.agents.every((a) => a.canStop === false));
   }
 
   console.log('agentmonitor tests: passed');

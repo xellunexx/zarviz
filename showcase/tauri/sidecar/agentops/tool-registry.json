@@ -1,0 +1,471 @@
+{
+  "schemaVersion": 2,
+  "purpose": "Machine-local record of what was measured about each agent CLI and about launching processes on this machine, so nobody has to rediscover it. policies.json is what gets launched; this file is the evidence for it. `agentctl validate` fails if the two disagree, and `agentctl probe` re-checks versions and help text against the installed CLIs.",
+  "measured": {
+    "date": "2026-12-01",
+    "os": "Microsoft Windows 11 Home Single Language (10.0.26300)",
+    "by": "CLI hardening lane (Claude Code). Only --version, --help, model listings and local fixtures were run; no paid agent job was launched to measure anything."
+  },
+  "conventions": {
+    "notMeasured": "The exact words \"not measured\" mark anything that was not run on this machine. It is never a guess. \"documented, not measured\" means the CLI's own help says so but no run confirmed it.",
+    "evidence": {
+      "<file>:<lines>": "line numbers in a file of this folder (help captures, captures\\...)",
+      "run <runId>": "a launch recorded under runs\\<runId>\\ (run.json, args.json, stdout.log, stderr.log)",
+      "test <case>": "a case of tests\\Test-AgentOps.ps1 (launch hardening) or tests\\Test-AgentOps-Adoption.ps1 (process ownership, run.json protocol, relocation, strict validation); re-run the suite to reproduce the fact",
+      "probe": "`agentctl probe`, which runs --version and the helpCaptures commands and compares",
+      "captures\\measurements\\<file>": "raw output of the measurement scripts of 2026-12-01, kept for audit"
+    }
+  },
+  "host": {
+    "controllerHost": {
+      "required": "PowerShell 7 or later (pwsh)",
+      "measuredVersion": "7.7.0",
+      "measuredPath": "C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\\pwsh.exe",
+      "pathAliases": [
+        "C:\\Users\\ochak\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe",
+        "C:\\Users\\ochak\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe"
+      ],
+      "rule": "agentctl starts the runner and every PowerShell script wrapper with the executable of its own process, so no launch depends on PATH.",
+      "invocation": ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "<toolkit folder>\\agentctl.ps1", "<command>"],
+      "hostChecks": "validate, dry-run, launch and stop refuse a host that is not Windows 10 or later, not PowerShell 7+ (Core edition), or whose process is not pwsh.exe; validate prints the host it checked and whether the process ownership helper works.",
+      "hostChecksEvidence": "test unit-host-checks-reject-unsupported-hosts; test validate-reports-the-host-it-checked",
+      "evidence": "captures\\measurements\\session-m1-paths-versions-shims-shellexecute-stdin-livelog.txt section A"
+    },
+    "windowsPowerShell51": {
+      "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "supported": false,
+      "behavior": "agentctl exits with code 3 and a one-line message naming pwsh",
+      "evidence": "test windows-powershell-5.1-fails-fast-on-status; test windows-powershell-5.1-fails-fast-on-validate",
+      "reasons": [
+        { "fact": "Before the gate, `agentctl status` of a finished run never returned under powershell.exe (killed after 20 s in each of three stdin states, and again when re-measured against commit 727999d). Cause: ConvertTo-Json -Depth 8 over Get-Content strings, which carry note properties in 5.1.", "evidence": "captures\\measurements\\prior-run-M7-M9-ps51-status-hang-file-arg-splitting.txt M7; captures\\measurements\\prior-run-ps51-convertto-json-hang-repro.txt" },
+        { "fact": "The earlier unattended run reported one `powershell ... agentctl.ps1 status` process still running about 30 minutes after it was started (1689 s of CPU, parent gone). It no longer existed when this lane resumed.", "evidence": "not measured in this lane (observation of run claude-20261201-051329-d4wz2, 2026-12-01 05:24)" },
+        { "fact": "A UTF-8 brief without a byte-order mark was decoded as Windows-1251 mojibake by Get-Content.", "evidence": "captures\\measurements\\prior-run-M2-M6-limits-stdin-json-decoding.txt M6" },
+        { "fact": "An argument with embedded double quotes arrived split in two, and a trailing backslash plus quote lost characters, on the powershell.exe -> .ps1 shim -> node path.", "evidence": "captures\\measurements\\prior-run-M10-ps51-argv-through-shim.txt" },
+        { "fact": "dry-run output was not parseable JSON.", "evidence": "captures\\measurements\\prior-run-before-state.txt section (e)" }
+      ]
+    },
+    "commandLine": {
+      "maxChars": 32766,
+      "meaning": "Total length of the command line Windows accepts for one process: executable in quotes plus every quoted argument.",
+      "atLimit": "a 32766-character command line starts and the argument arrives intact",
+      "overLimit": "32767 characters: Process.Start fails with \"The filename or extension is too long\"",
+      "prediction": "agentops-lib.ps1 Get-AgentOpsCommandLine reproduces the command line .NET builds from ArgumentList; it equals what the child reads (length and sha256), so the limit is checked before anything starts.",
+      "evidence": "test unit-command-line-limit-boundary; test unit-command-line-prediction-matches-child"
+    },
+    "argumentPassing": {
+      "rule": "Every process is started through ProcessStartInfo.ArgumentList, one element per argument. No prompt or path is ever concatenated into a command string and no shell is involved.",
+      "exactness": "A 290-character brief with quotes, backslashes, backticks, $, %, ^, &, |, non-ASCII text, tabs and CRLF arrives byte-identical as one argument, both to a native exe and through the PowerShell -File wrapper.",
+      "evidence": "test e2e-single-argument-through-wrapper; test e2e-direct-exe-embedded-argument; test e2e-argument-ending-in-backslash-and-quote",
+      "startProcessHazard": {
+        "fact": "Start-Process -ArgumentList <array> joins the elements with spaces and does not quote them: a script path containing a space is split (pwsh exits 64). ProcessStartInfo.ArgumentList with UseShellExecute delivers the same arguments intact, so the detached runner is started that way.",
+        "evidence": "test fact-start-process-argumentlist-does-not-quote"
+      },
+      "jsonHazard": {
+        "fact": "ConvertFrom-Json turns date-looking strings into DateTime values: the argument 2026-12-01T03:48:16+02:00 (25 chars) reached the agent as 19 characters. args.json and run.json are therefore read with System.Text.Json.",
+        "evidence": "test e2e-argument-that-looks-like-a-date; test unit-json-reader-keeps-strings-exact; captures\\measurements\\suite-on-baseline-727999d-plain-sandbox-path.txt"
+      }
+    },
+    "powershellFileWrapper": {
+      "form": ["<pwsh>", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "<absolute path to .ps1>", "<script arguments...>"],
+      "policyShape": "executable \"pwsh\" + a launch argv (prefixArgs followed by fixedArgs) that begins exactly with [-NoProfile, -ExecutionPolicy, Bypass, -File, <script>]. The five arguments may sit in prefixArgs or be split between prefixArgs and the start of fixedArgs; the script after -File is checked in either array (absolute or {{AGENTOPS_ROOT}}-relative, .ps1, exists, never a prompt placeholder). Anything else (including -Command / -EncodedCommand, powershell.exe, cmd.exe) is rejected by validate and by launch",
+      "policyShapeEvidence": "test wrapper-script-given-in-fixedargs-is-accepted-and-validated; test validate-rejects-wrapper-script-in-fixedargs-missing; test validate-rejects-wrapper-script-in-fixedargs-not-absolute; test validate-rejects-wrapper-script-in-fixedargs-not-ps1; test validate-rejects-wrapper-command-in-fixedargs; test validate-rejects-wrapper-prompt-in-the-script-position",
+      "rules": [
+        { "rule": "An argument that starts with a dash (hyphen, en dash, em dash or horizontal bar) and contains a colon is split at the colon by pwsh -File. Measured: \"--print=a: b\", \"-c:value\", \"<em dash>x: y\" and \"- [ ] task: one\" each arrived as 2 arguments; \"plain: colon\" arrived as 1.", "enforcedAs": "validate rejects such fixedArgs behind the wrapper; launch refuses a prompt argument that starts with a dash", "evidence": "test fact-pwsh-file-splits-dash-colon-arguments; test validate-rejects-wrapper-dash-colon-argument; test launch-refuses-prompt-starting-with-em-dash" },
+        { "rule": "Standard input relayed by a PowerShell shim (`$input | & node ...`, the npm shim pattern) is not byte-exact: LF becomes CRLF, a final newline is added, non-ASCII bytes are re-encoded (39 bytes sent, 78 received).", "enforcedAs": "validate rejects promptTransport stdin behind the wrapper", "evidence": "test fact-stdin-through-a-powershell-shim-is-not-byte-exact; test validate-rejects-stdin-behind-powershell-wrapper" }
+      ]
+    },
+    "executables": {
+      "rule": "A policy executable is an absolute path to a native .exe, or the single bare name pwsh (the wrapper above). Bare names (PATH lookups), .cmd/.bat shims, shell hosts and paths containing & | ; < > ^ % $ ` \" ' * ? are rejected. An interpreter (node, python, ...) must be given an existing script file as its first argument.",
+      "evidence": "test validate-rejects-executable-bare-name; test validate-rejects-executable-cmd-shim; test validate-rejects-executable-shell-metacharacters; test validate-rejects-windows-powershell-as-host; test validate-rejects-cmd-as-host; test validate-rejects-interpreter-inline-code"
+    },
+    "logs": {
+      "fact": "stdout.log and stderr.log are written while the agent runs. Before the fix the first line stayed invisible until the agent exited (FileStream buffering in the runner).",
+      "evidence": "test e2e-log-is-written-while-the-agent-runs; captures\\measurements\\session-m1-paths-versions-shims-shellexecute-stdin-livelog.txt section F"
+    },
+    "processOwnership": {
+      "rule": "A run owns the agent process, everything descended from it, and its runner. The runner creates a Windows job object named AgentOps-<runId> and joins it before it starts the agent, so every descendant is a member from the moment it is created. A process is treated as belonging to a run only by membership of that job or by exact identity: process id AND creation time (run.json runnerStartTicks / processStartTicks, UTC FILETIME as decimal strings). A bare process id is never acted on.",
+      "facts": [
+        { "fact": "The job object can be opened by name while the runner is alive, and no longer once the runner has exited, even while a descendant is still alive in the job. stop therefore uses the job when the runner lives and exact identity otherwise.", "evidence": "captures\\measurements\\adoption-job-object-naming-and-exact-kill.txt A1-A2; test agent-exit-with-a-pipe-holding-descendant-does-not-hang-the-run" },
+        { "fact": "Ending a process through a handle whose creation time was re-checked leaves a process with the same id but another creation time alone (result 2), ends the right one (1), and reports a missing one (0).", "evidence": "captures\\measurements\\adoption-job-object-naming-and-exact-kill.txt A3-A4" },
+        { "fact": ".NET Process.HasExited answers True for a live process that cannot be opened (System, csrss), so it cannot prove a process is gone. Identity uses the Windows API when the helper is loaded and otherwise believes \"exited\" only after the start time could be read; a process that cannot be inspected counts as unknown.", "evidence": "test stop-refuses-when-a-recorded-process-cannot-be-inspected (first run of the suite failed on exactly this: captures\\measurements\\adoption-suite-after-fixes.txt is the run after the fix)" },
+        { "fact": "A descendant started the usual way inherits the agent's stdout/stderr pipes and keeps them open for as long as it lives; before this change the runner then waited for end-of-file for ever and run.json stayed running after the agent had exited. A descendant started through ShellExecute inherits no handles.", "evidence": "captures\\measurements\\adoption-suite-on-19fd9a2-before-fixes.txt (agent-exit-with-a-pipe-holding-descendant-does-not-hang-the-run: still running after 13 s); test descendant-without-the-pipes-is-recorded-as-a-survivor" },
+        { "fact": "Each of the four real CLIs starts and answers --version inside the run's job object when started by the real runner.", "evidence": "test real-cli-version-through-the-runner-devin; test real-cli-version-through-the-runner-claude; test real-cli-version-through-the-runner-agy; test real-cli-version-through-the-runner-codex" }
+      ],
+      "stop": {
+        "terminalRuns": "A run whose status is not created, starting or running is final. stop prints noop and changes nothing (run.json stays byte-identical).",
+        "runningRuns": "With the runner alive: the whole job is terminated in one call (agent, descendants, runner). With the runner gone: the recorded agent and everything found below it by parent links with consistent creation times, each ended through an identity-checked handle, parents first, repeated until a pass finds nothing alive. Then status = stopped with the list of ended processes.",
+        "refusal": "If a recorded process id is alive but cannot be proved to be this run's process (it cannot be inspected, or the metadata comes from the controller before identities were recorded and the runner is gone), stop ends nothing, changes nothing and exits 1.",
+        "evidence": "test stop-on-a-completed-run-changes-nothing; test stop-on-a-failed-run-changes-nothing; test stop-twice-second-call-is-a-noop; test stop-kills-the-whole-process-tree; test stop-ends-an-agent-whose-runner-died; test stop-never-kills-a-process-that-reuses-a-recorded-pid; test stop-never-kills-a-reused-pid-recorded-by-an-older-controller; test stop-refuses-when-a-recorded-process-cannot-be-inspected; test stop-racing-a-finishing-run-keeps-a-consistent-result"
+      },
+      "staleMetadata": {
+        "rule": "A run that says created, starting or running while neither its runner nor its agent exists is recorded as runner-lost (launch-error when no runner was ever recorded) by status or stop, under the run lock, with the agent's exit code left unknown.",
+        "evidence": "test stale-running-metadata-is-reconciled; test stop-never-kills-a-process-that-reuses-a-recorded-pid"
+      },
+      "afterTheAgentExits": {
+        "rule": "The result (exit code, status) is recorded as soon as the agent exits. The runner waits at most 5 s for the output pipes to drain (outputDrain complete / abandoned), records descendants that are still alive as survivors (process id, creation time, name), does not end them, and exits. status and stop report which survivors are still alive.",
+        "evidence": "test agent-exit-with-a-pipe-holding-descendant-does-not-hang-the-run; test descendant-without-the-pipes-is-recorded-as-a-survivor"
+      },
+      "notMeasured": [
+        "A full agent session of devin, claude, agy or codex inside the job object (only --version was run inside it; no paid job was launched).",
+        "A run started from inside another run (an agent calling agentctl launch): by construction its runner is a descendant of the outer run and a member of the outer job, so stopping the outer run ends the inner one. Not measured.",
+        "stop called by a process that is itself inside the run it stops (it would be ended with the job before it records stopped; status would later record runner-lost). Not measured."
+      ]
+    },
+    "runMetadata": {
+      "protocol": "Every writer of run.json (controller and runner): take the run lock (runs\\<runId>\\run.lock, an exclusively opened delete-on-close file that Windows releases when the holder exits or is killed), read the latest run.json, apply a patch of the fields it owns, write a temp file, flush it, rename it over run.json, release. Nobody writes a whole object held in memory. Readers take no lock.",
+      "stateMachine": "created -> starting -> running -> terminal (completed, failed, stopped, runner-error, launch-error, runner-lost). The status never moves backwards, a terminal run refuses every further patch, and only one runner can take a run (created/starting -> running is a compare-and-set). Each applied patch increments revision and records updatedAt / updatedBy.",
+      "facts": [
+        { "fact": "Windows refuses to rename a file over run.json while any other process has run.json open, with and without delete sharing (UnauthorizedAccessException); it succeeds once the reader has closed it. The rename is therefore retried (default up to 30 s, 60 s for a run's final result).", "evidence": "test fact-windows-refuses-to-replace-a-file-a-reader-has-open; test a-reader-that-blocks-replacement-delays-an-update-but-does-not-break-it; test an-update-that-cannot-replace-run-json-fails-cleanly" },
+        { "fact": "Six processes each doing 40 read-modify-write updates lose none (shared counter 240, revision 241) while a concurrent reader sees no incomplete file. Before the protocol the same test showed writer errors, and stop rewrote finished runs.", "evidence": "test concurrent-writers-lose-no-update-and-readers-see-no-torn-file; captures\\measurements\\adoption-suite-on-19fd9a2-before-fixes.txt" },
+        { "fact": "A writer killed while holding the lock with a half-written temp file leaves run.json intact; the next writer gets the lock, removes the temp file and applies its update.", "evidence": "test a-writer-killed-mid-update-leaves-run-json-usable" },
+        { "fact": "A second runner started for a run that is already running exits with code 4 without starting an agent or touching the run.", "evidence": "test a-second-runner-for-the-same-run-does-not-start-a-second-agent" }
+      ],
+      "readers": "A reader that opens run.json at the instant it is replaced can get a momentary open error (never partial content); agentctl retries. The dashboard scripts (watch-agentrun.ps1, dashboard-watch.ps1, live-server.py) were not changed; their handling of that instant is not measured.",
+      "evidence": "test unit-terminal-status-is-final-and-status-never-goes-back; test rapid-launches-all-finish-with-complete-metadata"
+    },
+    "relocation": {
+      "rule": "The toolkit finds everything relative to agentctl.ps1. A policy argument names a file of the toolkit folder as {{AGENTOPS_ROOT}}\\<relative path> (at the start of the argument, no .. segment, not combined with a prompt placeholder); policies.json contains no absolute path into the toolkit folder. check-live-syntax.ps1 works on the files next to itself. The help text prints this copy's own path.",
+      "evidence": "test policy-names-the-test-agent-relative-to-the-toolkit-folder; test relocated-toolkit-validates-and-runs-its-own-test-agent; test root-token-resolves-to-the-toolkit-folder; test validate-rejects-root-token-leaves-the-toolkit-folder; test validate-rejects-root-token-not-at-the-start; test validate-rejects-root-token-script-missing; test check-live-syntax-checks-its-own-folder; test help-examples-name-this-toolkit-folder",
+      "otherConsumers": "The Jarvis importer (showcase\\tauri\\sidecar\\agentpolicy.mjs, not edited). Measured on 2026-12-01 by calling its parseAgentOpsRegistry function on each committed version of policies.json, in memory, with nothing saved or launched. (1) It requires an absolute script path for a pwsh wrapper and does not know {{AGENTOPS_ROOT}}: since commit 7fb8fed it lists agentops-test as invalid, and will until it resolves the token against the folder of the imported policies.json. (2) It rejects a notes text longer than 400 characters: the codex note written in commit 354fd06 was 423 characters, so the importer listed codex as invalid from that commit until the note was shortened to 396 together with the launch-form change. (3) The current file: devin, claude, agy and codex are accepted, including --process-model=in-process and the native codex.exe; agentops-test is invalid for reason (1). At that time AgentOps' own validate did not check the importer's limits, which is how (2) went unnoticed; it does now (host.strictValidation.sharedLimits).",
+      "otherConsumersEvidence": "captures\\measurements\\launch-forms-jarvis-importer-read-only-check.txt",
+      "notChanged": "PLAN.md, the briefs, CHANGELOG.md history and the captures still show C:\\Users\\ochak\\agentops paths: they describe where things were measured."
+    },
+    "strictValidation": {
+      "rules": [
+        "policies.json schemaVersion must be the JSON integer 1 and tool-registry.json schemaVersion the integer 2 (\"1\", 1.0 and true are rejected).",
+        "approval must be an object with exactly approvedBy (non-empty string), approvedAt (ISO 8601 with a UTC offset, not in the future) and scope (at least 10 characters).",
+        "permissionProfile must be one of read-only, workspace-edit, local-test-only, high-automation, operator-approved-full-control; testOnly agents must use local-test-only and only they may.",
+        "policies.json, tool-registry.json and args.json must be UTF-8 without a byte-order mark; bytes that are not UTF-8 are an error, never a substituted character. run.json tolerates a UTF-8 byte-order mark (older controllers) but not invalid UTF-8."
+      ],
+      "evidence": "test validate-rejects-schema-version-as-string; test validate-rejects-schema-version-as-decimal; test validate-rejects-schema-version-as-boolean; test validate-rejects-schema-version-missing; test validate-rejects-approval-as-string; test validate-rejects-approval-without-approvedby; test validate-rejects-approval-approvedat-not-a-timestamp; test validate-rejects-approval-approvedat-without-offset; test validate-rejects-approval-approvedat-in-the-future; test validate-rejects-approval-scope-too-short; test validate-rejects-approval-unknown-key; test validate-rejects-permission-profile-not-in-the-list; test validate-rejects-test-only-agent-with-a-full-control-profile; test validate-rejects-local-test-profile-on-a-real-agent; test validate-rejects-policies-with-invalid-utf8-bytes; test validate-rejects-policies-with-a-utf8-byte-order-mark; test validate-rejects-policies-in-utf16; test launch-refuses-a-policy-file-with-invalid-utf8; test validate-rejects-registry-schema-version-as-string; test validate-rejects-registry-with-invalid-utf8-bytes",
+      "sharedLimits": {
+        "rule": "validate and probe also apply the field limits of the policy file's other reader, the Jarvis importer: displayName at most 100 characters on one line; model and fallbackModel null or a non-empty single line of at most 120 characters; effort one word of 1 to 32 letters, digits, '-' or '_'; notes at most 400 characters (tabs and line breaks allowed, other control characters not); scopeNote, when given, 10 to 400 characters; approval.scope at most 400 characters; at most 20 prefixArgs and 40 fixedArgs, each at most 500 characters and without the delete character; executable at most 500 characters. These are properties of the file: validate and probe report them, a launch is not refused for them.",
+        "source": "showcase\\tauri\\sidecar\\agentpolicy.mjs, functions validatePolicyInput and parseAgentOpsRegistry (commit 8e7a63a of that file); the numbers live in one table, $script:AgentOpsSharedLimits in agentops-lib.ps1",
+        "measured": [
+          { "fact": "Against the importer itself, 39 cases built from the real policies.json, one at each limit and one a step past it: both readers accept the 15 at or inside a limit and reject the 24 past one. Before the rules existed validate accepted 22 of those 24 (it already refused a blank model and an executable that does not exist); the importer's 39 verdicts were as predicted from its source.", "evidence": "test importer-and-validate-agree-at-every-shared-limit (runs with -JarvisImporter); captures\\measurements\\shared-limits-adoption-suite-before-the-rules.txt; captures\\measurements\\shared-limits-adoption-suite-after-the-rules.txt" },
+          { "fact": "The real policies.json put to the importer as it is: devin, claude, agy and codex are accepted; agentops-test is not, because of {{AGENTOPS_ROOT}}.", "evidence": "test importer-accepts-every-real-agent-that-validate-accepts (runs with -JarvisImporter)" },
+          { "fact": "A policy with every field exactly at its limit is accepted by validate.", "evidence": "test validate-accepts-values-exactly-at-the-shared-limits" }
+        ],
+        "evidence": "test validate-rejects-notes-longer-than-400-characters; test validate-rejects-notes-with-a-control-character; test validate-rejects-display-name-longer-than-100-characters; test validate-rejects-display-name-on-two-lines; test validate-rejects-model-longer-than-120-characters; test validate-rejects-model-as-an-empty-string; test validate-rejects-effort-that-is-not-one-plain-word; test validate-rejects-effort-longer-than-32-characters; test validate-rejects-scope-note-shorter-than-10-characters; test validate-rejects-scope-note-longer-than-400-characters; test validate-rejects-approval-scope-longer-than-400-characters; test validate-rejects-more-than-40-fixed-arguments; test validate-rejects-more-than-20-prefix-arguments; test validate-rejects-an-argument-longer-than-500-characters; test validate-rejects-an-argument-with-a-delete-character; test validate-rejects-an-executable-path-longer-than-500-characters",
+        "stricterThanTheImporter": "validate refuses a tab inside an argument, and it measures values as written where the importer trims surrounding whitespace first. In the measured cases it is never more lenient than the importer.",
+        "notCovered": "validate does not repeat the importer's other checks: its screens for secrets, blocked programs and protected locations (safety.mjs); a policy file larger than 262144 bytes (agentpolicy.mjs:1059, read, not exercised); its limit of 40 stored policies, which depends on Jarvis's own store; and {{AGENTOPS_ROOT}} (host.relocation.otherConsumers). The two -JarvisImporter cases put the real file to the importer itself, which covers those screens for the file as it is, but they run only when asked for."
+      },
+      "open": "An agent marked testOnly needs no entry in this registry. Nothing yet stops a real CLI from being registered as testOnly with the local-test-only profile; that would skip the evidence requirement. Not fixed in this lane."
+    }
+  },
+  "promptTransports": {
+    "prompt-file": {
+      "delivery": "The brief is decoded strictly (UTF-8, or UTF-16 with a byte-order mark), written to runs\\<runId>\\prompt.txt as UTF-8 without BOM, and that absolute path replaces {{PROMPT_FILE}}.",
+      "limits": "no length limit from the command line",
+      "evidence": "test e2e-prompt-file-transport; test e2e-utf16-prompt-is-normalized"
+    },
+    "single-argument": {
+      "delivery": "The brief text replaces {{PROMPT}} and is one argv element (alone, or attached as in --print={{PROMPT}}).",
+      "limits": "refused before launch when the brief starts with a dash, or when the predicted command line exceeds host.commandLine.maxChars",
+      "evidence": "test e2e-single-argument-through-wrapper; test e2e-long-argument-30000-chars; test launch-refuses-overlong-argument; test launch-refuses-prompt-starting-with-dash"
+    },
+    "stdin": {
+      "delivery": "The bytes of runs\\<runId>\\prompt.txt are written to the agent's standard input and the pipe is closed. Nothing about the brief is in argv.",
+      "limits": "not allowed behind the PowerShell wrapper",
+      "evidence": "test e2e-stdin-transport"
+    },
+    "allTransports": {
+      "refused": "an empty or whitespace-only brief, a brief that is not valid UTF-8, a brief containing a NUL character, a missing brief file",
+      "audit": "run.json records promptTransport, promptChars, promptUtf8Bytes, promptSha256 and commandLineChars for every launch",
+      "evidence": "test launch-refuses-empty-prompt; test launch-refuses-invalid-utf8-prompt; test launch-refuses-nul-character; test launch-refuses-missing-prompt-file"
+    }
+  },
+  "tools": {
+    "devin": {
+      "displayName": "Devin CLI",
+      "version": { "measured": "3000.15.14", "output": "devin 3000.15.14 (cfa79668e1a5)", "command": ["--version"], "evidence": "probe; devin-help.txt:117-118" },
+      "executable": {
+        "path": "C:\\Users\\ochak\\AppData\\Local\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\bin\\devin.exe",
+        "kind": "native exe (258695176 bytes)",
+        "onPathAs": ["C:\\Users\\ochak\\.local\\bin\\devin.cmd", "C:\\Users\\ochak\\.local\\bin\\devin"]
+      },
+      "shims": [
+        { "path": "C:\\Users\\ochak\\.local\\bin\\devin.cmd", "kind": "cmd batch file", "content": "line 2: \"<devin.exe>\" %*", "usedByAgentOps": false, "why": "a .cmd file runs through cmd.exe, which re-parses arguments; the exe it points to is launched directly" },
+        { "path": "C:\\Users\\ochak\\.local\\bin\\devin", "kind": "sh script", "content": "exec \"<devin.exe>\" \"$@\"", "usedByAgentOps": false, "why": "needs a POSIX shell" }
+      ],
+      "launch": {
+        "executable": "C:\\Users\\ochak\\AppData\\Local\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\bin\\devin.exe",
+        "baseArgs": [],
+        "fixedArgs": ["--print", "--process-model=in-process", "--model", "swe-2-1-max", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--prompt-file", "{{PROMPT_FILE}}"],
+        "promptTransport": "prompt-file"
+      },
+      "nonInteractive": { "flags": ["--print", "-p"], "evidence": "devin-help.txt:89-92" },
+      "prompt": {
+        "selected": { "transport": "prompt-file", "form": "--prompt-file <FILE>", "evidence": ["devin-help.txt:39-40", "run devin-20261201-042106-ox135: completed, exit code 0, 3636-character brief"] },
+        "alternatives": [
+          { "transport": "single-argument", "form": "-p <PROMPT>  or  -- <PROMPT>", "status": "documented, not measured", "evidence": "devin-help.txt:3, 33-36, 89-92" },
+          { "transport": "stdin", "status": "not measured", "evidence": "devin-help.txt does not mention standard input" }
+        ],
+        "largestPromptProvenEndToEnd": { "chars": 3636, "run": "devin-20261201-042106-ox135" }
+      },
+      "model": {
+        "flag": "--model", "env": "DEVIN_MODEL", "value": "swe-2-1-max", "kind": "exact id", "displayName": "SWE-2.1 Max",
+        "evidence": ["devin-help.txt:75-80", "captures\\devin-models.txt:12"],
+        "listCommand": ["models"],
+        "aliases": "devin-help.txt:76 shows short names such as \"opus\" and \"codex\" as examples; none is used here and what they resolve to is not measured"
+      },
+      "effort": { "flag": null, "value": "max", "how": "There is no effort flag. The effort tier is the suffix of the model id: the SWE-2.1 family lists swe-2-1-low, swe-2-1-medium, swe-2-1-high, swe-2-1-xhigh, swe-2-1-max.", "evidence": "captures\\devin-models.txt:6-12; devin-help.txt (no effort option in 118 lines)" },
+      "permissions": { "flags": ["--permission-mode", "dangerous"], "values": ["auto", "accept-edits", "smart", "dangerous"], "env": "DEVIN_PERMISSION_MODE", "evidence": "devin-help.txt:47-52" },
+      "trust": { "flags": ["--respect-workspace-trust", "false"], "meaning": "Print mode cannot show the trust prompt and fails in an untrusted directory unless the check is skipped.", "evidence": "devin-help.txt:107-112" },
+      "timeout": { "flag": null, "meaning": "The help lists no time-limit option. A run ends when the agent finishes or `agentctl stop` is used.", "evidence": "devin-help.txt (no timeout option in 118 lines)" },
+      "outputFormats": { "flag": null, "supported": "not measured", "related": ["--export [<PATH>] writes the conversation to a file (devin-help.txt:94-97)", "--verbosity <LEVEL> 0-3 (devin-help.txt:82-87)"] },
+      "constraints": [
+        { "fact": "The policy passes --process-model=in-process, so neither the `process_model` setting nor the CLI default decides where the agent work runs (devin-help.txt:66-73: the flag overrides both for the run). See processModel for what was measured and what was not.", "evidence": "devin-help.txt:66-73; test real-policy-pins-where-the-agent-work-runs" }
+      ],
+      "processModel": {
+        "flag": "--process-model", "values": ["daemon", "in-process"], "sharedDaemonValues": ["daemon"], "policyPasses": "in-process",
+        "form": "one argument, --process-model=in-process, placed right after --print",
+        "formEvidence": [
+          "captures\\measurements\\launch-forms-devin-process-model-one-argument-form.txt D1-D3: as one argument the value is read as the value for in-process and for daemon (exit 0), and an unknown value is rejected with the two possible values (exit 2)",
+          "the same capture D4: as two arguments, `--process-model daemon` is read as the `daemon` subcommand; the one-argument form cannot be read that way",
+          "the same capture D5-D7: the complete policy argv followed by --version parses with the pin (exit 0, prints the version) exactly as without it, and the same argv with an unknown value in that place is rejected, so the option is read where the policy puts it",
+          "test real-policy-pins-where-the-agent-work-runs: the policy and the dry-run argv carry exactly one --process-model=in-process and no bare --process-model"
+        ],
+        "helpText": "daemon: in the background daemon, shared by `devin` commands and started if needed; in-process: inside this command, with no background daemon",
+        "measured": [
+          { "fact": "In the one completed AgentOps devin run (devin --print ..., no --process-model) the CLI process 34196 logged \"spawned ACP agent child\" and a second devin.exe, 36276, logged \"Starting ACP server\" 0.1 s later. Both logs end within a second of the run's completion 43 minutes later. So the agent work ran in a child process of the launched CLI, not in the launched process itself, and that child ended with the run.", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt (run devin-20261201-042106-ox135 and devin's own logs devin_20261201-042107_34196.log / _36276.log)" },
+          { "fact": "`devin daemon status` answers \"no devin daemon is running\"; the daemon's lock and socket files were last written on 2026-11-29, two days before that run. That run did not use the shared daemon.", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt" },
+          { "fact": "--process-model in-process is accepted before other arguments (devin --process-model in-process --version: exit 0). An unknown value is rejected with the two possible values. Written as two tokens, `--process-model daemon` was parsed as the `daemon` subcommand (exit 2).", "evidence": "captures\\measurements\\adoption-codex-empty-stdin-through-runner-and-devin-flag-parsing.txt" },
+          { "fact": "Jarvis starts its own Devin as `devin --config <file> acp --process-model in-process` (two such processes were running on 2026-12-01 08:07).", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt (read-only process listing)" }
+        ],
+        "consequenceForStop": "Because the work runs in a child of the launched CLI, ending only the recorded process id (the old stop) left that child to its own devices; the job object ends both. If the shared daemon were ever used (setting process_model = daemon), a daemon started by one run would be a member of that run's job: stopping that run would end the daemon for every other devin command, and work running in a daemon started earlier would not be reached by stop at all.",
+        "withThePin": "With --process-model=in-process in the policy, an AgentOps devin run cannot be switched to the shared daemon by a setting or by a changed default, so the two daemon cases above do not arise for runs started through AgentOps. Devin commands started outside AgentOps are not affected.",
+        "recommendation": "Pass --process-model=in-process so the tree a run owns never depends on a user setting or a changed default.",
+        "decision": "Applied on 2026-12-01 on the operator's instruction (\"Yes, apply both\"), in the one-argument form. Before that the policy passed no --process-model.",
+        "notMeasured": "A --print run with --process-model=in-process: no paid job was launched, so what the process tree of such a run looks like, and that the run completes, are not measured; only that the argv parses. What the CLI default is when no setting exists (the help does not say), and therefore whether the pin changes anything on this machine today. Whether the ACP child would have survived the old stop."
+      },
+      "helpCaptures": [{ "file": "devin-help.txt", "args": ["--help"] }]
+    },
+    "claude": {
+      "displayName": "Claude Code",
+      "version": { "measured": "2.1.329", "output": "2.1.329 (Claude Code)", "command": ["--version"], "evidence": "probe; claude-help.txt:260" },
+      "executable": {
+        "path": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
+        "kind": "native exe (384179872 bytes, file version 2.1.329.0)",
+        "onPathAs": ["C:\\Users\\ochak\\.local\\bin\\claude.exe"]
+      },
+      "shims": [],
+      "launch": {
+        "executable": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
+        "baseArgs": [],
+        "fixedArgs": ["--print", "--model", "fable", "--fallback-model", "opus", "--effort", "xhigh", "--dangerously-skip-permissions", "{{PROMPT}}"],
+        "promptTransport": "single-argument"
+      },
+      "nonInteractive": { "flags": ["--print", "-p"], "evidence": "claude-help.txt:170-179" },
+      "prompt": {
+        "selected": { "transport": "single-argument", "form": "the positional [prompt], passed as the last argument", "evidence": ["claude-help.txt:1", "claude-help.txt:7", "run claude-20261201-051329-d4wz2: a 5117-character brief was delivered as one argument and the worker acted on it for 22 minutes (the operator then stopped the run)"] },
+        "alternatives": [
+          { "transport": "prompt-file", "status": "not available", "evidence": "claude-help.txt lists no option that loads the user prompt from a file (--system-prompt and --append-system-prompt, lines 25-26 and 233, set the system prompt instead)" },
+          { "transport": "stdin", "status": "not measured", "evidence": "claude-help.txt:170 calls --print \"useful for pipes\" and lines 122-125 describe --input-format text|stream-json, but the help never states that plain text on standard input becomes the prompt; confirming it needs a paid launch, which this lane did not make" }
+        ],
+        "largestPromptProvenEndToEnd": { "chars": 5117, "run": "claude-20261201-051329-d4wz2", "note": "delivery proven; the run was stopped by the operator, not completed" }
+      },
+      "model": {
+        "flag": "--model", "value": "fable", "kind": "alias", "resolvesTo": "not measured",
+        "evidence": "claude-help.txt:134-137 (\"Use an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a model's full name\")",
+        "operatorIntent": "Fable 5.2 (PLAN.md:32)",
+        "fullNameFormObserved": "claude-fable-5-2, seen as --model=claude-fable-5-2 on the command line of the Claude desktop app's own bundled Claude Code 2.1.330 process on 2026-12-01. Whether the alias fable resolves to that id in claude.exe 2.1.329 is not measured: no command that spends no quota prints the resolved id."
+      },
+      "fallbackModel": { "flag": "--fallback-model", "value": "opus", "kind": "alias", "resolvesTo": "not measured", "evidence": "claude-help.txt:95-99, 134-137", "operatorIntent": "Opus 5.5 (PLAN.md:32)" },
+      "effort": { "flag": "--effort", "value": "xhigh", "values": ["low", "medium", "high", "xhigh", "max"], "evidence": "claude-help.txt:85-86" },
+      "permissions": { "flags": ["--dangerously-skip-permissions"], "evidence": "claude-help.txt:70-72", "related": "--permission-mode choices acceptEdits, auto, bypassPermissions, manual, dontAsk, plan (claude-help.txt:150-153)" },
+      "trust": { "flags": [], "meaning": "The workspace trust dialog is skipped in --print mode; no flag is needed.", "evidence": "claude-help.txt:170-176" },
+      "timeout": { "flag": null, "meaning": "The help lists no time-limit option. --max-budget-usd caps spend, not time; the policy does not pass it.", "evidence": "claude-help.txt:130-131" },
+      "outputFormats": { "flag": "--output-format", "values": ["text", "json", "stream-json"], "default": "text", "policyUses": "text (the flag is not passed)", "evidence": "claude-help.txt:145-149" },
+      "constraints": [
+        { "fact": "A second Claude Code build (2.1.330) ships inside the Claude desktop app. AgentOps launches only the path above; the two can differ in version.", "evidence": "process list of 2026-12-01 (desktop-bundled claude.exe 2.1.330) versus probe (2.1.329)" },
+        { "fact": "Settings files that fail validation are silently ignored in --print mode.", "evidence": "claude-help.txt:176-179" }
+      ],
+      "helpCaptures": [{ "file": "claude-help.txt", "args": ["--help"] }]
+    },
+    "agy": {
+      "displayName": "Antigravity CLI",
+      "version": {
+        "measured": "1.5.21", "output": "1.5.21", "command": ["--version"],
+        "evidence": "probe; captures\\measurements\\agy-1.5.21-rebaseline.txt",
+        "rebaseline": {
+          "from": "1.5.20", "to": "1.5.21", "on": "2026-12-01",
+          "why": "agy replaced its own executable on 2026-12-01 at 12:24:38, during an agy run started from the main checkout. probe and the version check through the runner then reported the mismatch (captures\\measurements\\shared-limits-suite-66-after-the-rules.txt, captures\\measurements\\shared-limits-adoption-suite-after-the-rules.txt).",
+          "reMeasured": [
+            "--version prints 1.5.21, exit 0",
+            "--help is identical to agy-help.txt (45 lines, 3514 characters), so every agy-help.txt line reference in this entry points at the same text as before",
+            "the model list is the same 20 ids in the same order as captures\\agy-models.txt and as model.knownIds; the policy's model gemini-4-neon-xhigh is listed",
+            "executable: same path, now 248598808 bytes, written 2026-12-01 12:24:38; the 1.5.20 file (246657264 bytes) was kept next to it as agy.exe.<number>.old",
+            "started by the real runner inside the run's job object with --version: prints 1.5.21, no process left behind (test real-cli-version-through-the-runner-agy)"
+          ],
+          "carriedOver": [
+            { "path": "prompt.selected", "measuredOn": "1.5.20", "what": "that the prompt must be attached as --print=<prompt>, and that such a run completes (runs agy-20261201-041541-lgeam, agy-20261201-041711-i8gd5, agy-20261201-051335-0w2en)" },
+            { "path": "prompt.largestPromptProvenEndToEnd", "measuredOn": "1.5.20", "what": "the 5743-character brief delivered as one argument (run agy-20261201-051335-0w2en)" },
+            { "path": "mode.measuredBehavior", "measuredOn": "1.5.20", "what": "the warning that --mode auto is not available for this account" },
+            { "path": "effort.note", "measuredOn": "1.5.20", "what": "that a model id with a tier suffix and --effort are accepted together" }
+          ],
+          "notMeasured": "No agy job has run on 1.5.21 through AgentOps. That --print=<prompt> still delivers the brief, that a run completes and what it prints are carried over from 1.5.20, not measured. Measuring them needs a real agy run, which costs quota.",
+          "decision": "Re-baselined on the operator's instruction (\"Yes, update agy\")."
+        }
+      },
+      "executable": {
+        "path": "C:\\Users\\ochak\\AppData\\Local\\agy\\bin\\agy.exe",
+        "kind": "native exe (248598808 bytes)",
+        "onPathAs": ["C:\\Users\\ochak\\AppData\\Local\\agy\\bin\\agy.exe"],
+        "pathNote": "On PATH in the session that measured this, but an earlier AgentOps worker shell did not have it; the full path is always used."
+      },
+      "shims": [],
+      "launch": {
+        "executable": "C:\\Users\\ochak\\AppData\\Local\\agy\\bin\\agy.exe",
+        "baseArgs": [],
+        "fixedArgs": ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh", "--mode", "auto", "--dangerously-skip-permissions", "--print-timeout", "0", "--print={{PROMPT}}"],
+        "promptTransport": "single-argument"
+      },
+      "nonInteractive": { "flags": ["--print", "-p", "--prompt"], "evidence": "agy-help.txt:18-19, 22" },
+      "prompt": {
+        "selected": {
+          "transport": "single-argument",
+          "form": "--print=<PROMPT>, the prompt attached to the flag with an equals sign",
+          "evidence": [
+            "agy-help.txt:19",
+            "run agy-20261201-041541-lgeam: bare --print failed with exit code 2: \"--print took \\\"--model\\\" as its prompt ... Attach the prompt to the flag (--print='your prompt')\"",
+            "run agy-20261201-041711-i8gd5: completed, exit code 0, 5446-character brief",
+            "run agy-20261201-051335-0w2en: completed, exit code 0, 5743-character brief"
+          ]
+        },
+        "alternatives": [
+          { "transport": "prompt-file", "status": "not available", "evidence": "agy-help.txt lists no prompt-file option" },
+          { "transport": "stdin", "form": "--input-format stream-json: one NDJSON message per line on standard input; requires --output-format stream-json", "status": "documented, not measured", "evidence": "agy-help.txt:11" }
+        ],
+        "largestPromptProvenEndToEnd": { "chars": 5743, "run": "agy-20261201-051335-0w2en" }
+      },
+      "model": {
+        "flag": "--model", "value": "gemini-4-neon-xhigh", "kind": "exact id", "displayName": "Gemini 4 Neon (XHigh)",
+        "evidence": ["agy-help.txt:15", "captures\\agy-models.txt:2"],
+        "listCommand": ["models"],
+        "knownIds": [
+          "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",
+          "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
+          "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+          "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon",
+          "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
+          "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high"
+        ]
+      },
+      "effort": { "flag": "--effort", "value": "xhigh", "values": ["low", "medium", "high", "xhigh", "max"], "evidence": "agy-help.txt:9", "note": "The model id also carries the tier (-xhigh). Both are passed, as in the two runs that completed; which one wins if they disagree is not measured." },
+      "permissions": { "flags": ["--dangerously-skip-permissions"], "evidence": "agy-help.txt:7" },
+      "mode": {
+        "flags": ["--mode", "auto"], "values": ["accept-edits", "auto", "plan"], "evidence": "agy-help.txt:14",
+        "measuredBehavior": "Both completed runs printed on stderr: \"warning: --mode auto is not available for this account; continuing in the default mode.\" The flag is accepted but has no effect on this account.",
+        "measuredBehaviorEvidence": "run agy-20261201-041711-i8gd5 stderr.log; run agy-20261201-051335-0w2en stderr.log"
+      },
+      "trust": { "flags": [], "meaning": "not measured (agy-help.txt lists no trust option)" },
+      "timeout": { "flag": "--print-timeout", "value": "0", "meaning": "0 waits until the turn completes; it is also the default (0s).", "evidence": "agy-help.txt:20" },
+      "outputFormats": { "flag": "--output-format", "values": ["text", "json", "stream-json"], "default": "text", "policyUses": "text (the flag is not passed)", "evidence": "agy-help.txt:17" },
+      "constraints": [
+        { "fact": "The first implementation recorded that prompts reached the backend but failed with HTTP 429 (low AI credits). Not reproduced: the two later runs listed above completed.", "evidence": "tool-registry.json at commit 727999d; not measured in this lane" }
+      ],
+      "helpCaptures": [{ "file": "agy-help.txt", "args": ["--help"] }]
+    },
+    "codex": {
+      "displayName": "Codex CLI",
+      "version": { "measured": "0.157.1", "output": "codex-cli 0.157.1", "command": ["--version"], "evidence": "probe; codex-exec-help.txt:111-112" },
+      "executable": {
+        "path": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        "kind": "native exe (322515248 bytes), Authenticode-signed by OpenAI OpCo, LLC; it is the file the npm launcher codex.js starts",
+        "onPathAs": ["C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex.ps1", "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex.cmd", "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex"]
+      },
+      "components": {
+        "launcherScript": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js (295 lines; lines 241-244: spawn(binaryPath, process.argv.slice(2), { stdio: \"inherit\", env })); AgentOps no longer goes through it",
+        "nativeBinary": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe (322515248 bytes); the policy launches it directly; see nativeExecutable",
+        "nodeLauncher": "C:\\Users\\ochak\\AppData\\Local\\Author Software\\nvm\\.nodejs\\node.exe, a 736768-byte nvm shim inside the hidden junction .nodejs -> .shim that starts the active nvm Node version (measured v22.23.3; v26.8.1 is also installed). It was the policy executable until 2026-12-01 and is no longer started by AgentOps.",
+        "processChain": "runner -> codex.exe; its standard input is the runner's pipe. Until 2026-12-01: runner -> node.exe (nvm shim) -> node.exe (active version) -> codex.exe, with standard input inherited at each step."
+      },
+      "shims": [
+        {
+          "path": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex.ps1", "kind": "npm PowerShell shim",
+          "content": "lines 11-26: runs \"$basedir/node.exe\" if it exists, otherwise node.exe from PATH, with codex.js and $args; pipes $input when input is redirected",
+          "usedByAgentOps": false,
+          "why": "Going through it adds a PowerShell hop that splits dash-colon arguments and is not byte-exact for standard input (host.powershellFileWrapper.rules), and it finds node through PATH. AgentOps starts the native codex.exe that this chain ends in."
+        },
+        { "path": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex.cmd", "kind": "npm cmd shim", "usedByAgentOps": false, "why": "runs through cmd.exe, which re-parses arguments" },
+        { "path": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex", "kind": "npm sh shim", "usedByAgentOps": false, "why": "needs a POSIX shell" }
+      ],
+      "launch": {
+        "executable": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        "baseArgs": [],
+        "fixedArgs": ["exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-"],
+        "promptTransport": "stdin"
+      },
+      "nativeExecutable": {
+        "question": "Can AgentOps launch a stable, versioned native codex.exe instead of node.exe + codex.js?",
+        "path": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+        "measured": [
+          { "fact": "The native executable is signed (Authenticode valid, OpenAI OpCo, LLC). Its path contains no version number; the version is in the manifest next to it, vendor\\x86_64-pc-windows-msvc\\codex-package.json (\"version\": \"0.157.1\", \"entrypoint\": \"bin/codex.exe\"). An in-place npm update replaces the file at the same path, so the path is stable but not pinned to a version.", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt" },
+          { "fact": "Started directly it prints the same --version, --help and exec --help as through node.exe + codex.js, character for character, and both equal the stored help captures.", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt" },
+          { "fact": "The only thing codex.js adds is two environment variables: CODEX_MANAGED_PACKAGE_ROOT and CODEX_MANAGED_BY_NPM=1 (codex.js:231-239). `codex doctor` started directly still finds its own package and reports \"install consistent\"; the differences are install method \"other\" instead of \"npm\", managed by npm \"no\", and update action \"manual or unknown\".", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt (doctor rows about the installation)" },
+          { "fact": "Started by the real runner with the policy's exec arguments and an empty prompt on standard input, the native executable behaves exactly like the node form: \"No prompt provided via stdin.\", exit 1.", "evidence": "captures\\measurements\\adoption-codex-empty-stdin-through-runner-and-devin-flag-parsing.txt" },
+          { "fact": "No versioned standalone install exists on this machine: %USERPROFILE%\\.codex\\packages\\standalone holds only install.lock. (The executable's own text mentions a standalone installer with releases and a current link.)", "evidence": "captures\\measurements\\adoption-codex-native-exe-and-devin-process-model.txt" }
+        ],
+        "answer": "Yes for stable, no for versioned. A direct launch removes the node.exe hop and the dependency on which Node version nvm has active. A version-pinned path would need the standalone installer, which is not installed.",
+        "recommendation": "Switch the policy to the native executable (executable = the path above, no prefixArgs, same fixedArgs).",
+        "decision": "Applied on 2026-12-01 on the operator's instruction (\"Yes, apply both\"). Before that the policy started node.exe with codex.js as its first argument.",
+        "afterTheSwitch": [
+          { "fact": "The policy executable is this file, there are no prefixArgs, and dry-run prints an argv of exactly the four fixedArgs with the brief on standard input.", "evidence": "test real-policy-starts-the-measured-native-executable-directly; test real-dry-run-codex" },
+          { "fact": "Started by the real runner inside the run's job object with --version, it prints codex-cli 0.157.1 and leaves no process behind.", "evidence": "test real-cli-version-through-the-runner-codex" },
+          { "fact": "`agentctl probe`, which now starts this file, gets the registry version and --help / exec --help text equal to the stored captures.", "evidence": "test real-probe-versions-and-help-captures" }
+        ],
+        "notMeasured": "A real codex job through either form. What the two environment variables that codex.js set (and a direct launch does not) change beyond the doctor report and update hints."
+      },
+      "nonInteractive": { "subcommand": "exec", "evidence": "codex-help.txt:10; codex-exec-help.txt:1-3" },
+      "prompt": {
+        "selected": {
+          "transport": "stdin",
+          "form": "codex exec <options> -   with the brief on standard input",
+          "evidence": [
+            "codex-exec-help.txt:13-16 (\"If not provided as an argument (or if `-` is used), instructions are read from stdin\")",
+            "test e2e-stdin-transport: the runner writes the brief to the started process's standard input byte-exact (the fixture there is node.exe + a script file)",
+            "the native executable is the process the runner starts, so it reads the runner's pipe itself; until 2026-12-01 it inherited that pipe through codex.js (codex.js:241-244)"
+          ],
+          "endToEnd": "Measured up to Codex's own prompt check, not beyond: started by the real runner as codex.exe with the four fixedArgs (the capture's second block, \"native codex.exe directly\"), a prompt of one newline on standard input, and CODEX_HOME pointing at an empty folder (no credentials, so no model call was possible), codex read standard input and answered \"No prompt provided via stdin.\" (exit 1; run.json: stdinBytesSent 1, inside the job object, no survivors). The earlier node.exe + codex.js form gave the same result (first block). A real brief processed by the model: not measured, no real codex job has been launched through AgentOps.",
+          "endToEndEvidence": "captures\\measurements\\adoption-codex-empty-stdin-through-runner-and-devin-flag-parsing.txt"
+        },
+        "alternatives": [
+          { "transport": "single-argument", "form": "codex exec <options> <PROMPT>", "status": "documented, not measured", "evidence": "codex-exec-help.txt:3, 13-16", "caveat": "If standard input is a pipe while a prompt argument is also given, codex appends the piped data as a <stdin> block (codex-exec-help.txt:15-16)." },
+          { "transport": "prompt-file", "status": "not available", "evidence": "codex-exec-help.txt lists no prompt-file option" }
+        ],
+        "largestPromptProvenEndToEnd": "not measured"
+      },
+      "model": {
+        "flag": "-m, --model", "value": null, "kind": "cli default", "configDefault": "gpt-5.6-terra",
+        "evidence": ["codex-exec-help.txt:40-41", "%USERPROFILE%\\.codex\\config.toml:1, read 2026-12-01"],
+        "note": "The policy passes no model, so Codex uses its config file. No operator-specific model was mandated."
+      },
+      "effort": {
+        "flag": null, "value": null, "configDefault": "low",
+        "how": "config key model_reasoning_effort; any config key can be overridden for one run with -c key=value",
+        "evidence": ["codex-exec-help.txt:19-25", "%USERPROFILE%\\.codex\\config.toml:2, read 2026-12-01"],
+        "acceptedLevels": "not measured"
+      },
+      "permissions": {
+        "flags": ["--dangerously-bypass-approvals-and-sandbox"], "evidence": "codex-exec-help.txt:61-63",
+        "related": "-s, --sandbox read-only|workspace-write|danger-full-access (codex-exec-help.txt:53-56); config.toml:4-5 already sets approval_policy = \"never\" and sandbox_mode = \"danger-full-access\""
+      },
+      "trust": { "flags": ["--skip-git-repo-check"], "meaning": "Allows running outside a Git repository.", "evidence": "codex-exec-help.txt:81-82" },
+      "timeout": { "flag": null, "meaning": "The help lists no time-limit option.", "evidence": "codex-exec-help.txt (no timeout option in 112 lines)" },
+      "outputFormats": {
+        "flags": ["--json (events as JSONL on stdout)", "-o, --output-last-message <FILE>", "--output-schema <FILE>", "--color <always|never|auto>"],
+        "default": "text", "policyUses": "text (no output flag is passed)", "evidence": "codex-exec-help.txt:93-106"
+      },
+      "constraints": [
+        { "fact": "The working directory is the project directory AgentOps starts the process in; -C/--cd is not passed.", "evidence": "codex-exec-help.txt:69-70; agent-runner.ps1 sets WorkingDirectory" },
+        { "fact": "The executable path has no version in it and lives inside the npm package. An npm update of @openai/codex replaces the file in place; `agentctl probe` then reports a version or help text that differs from this record. If an update changed the package layout so that the file is gone, validate, dry-run and launch refuse with \"executable not found\" instead of starting something else.", "evidence": "nativeExecutable.measured (first entry); agentops-lib.ps1 Get-AgentOpsAgentProblems; test validate-rejects-executable-missing; test real-probe-versions-and-help-captures. An actual npm update was not performed." },
+        { "fact": "Node is no longer involved in a codex launch, so the active nvm Node version does not matter to it. (Until 2026-12-01 the policy executable was the nvm shim node.exe, and switching the Node version changed the Node that ran codex.js.)", "evidence": "captures\\measurements\\session-m1-paths-versions-shims-shellexecute-stdin-livelog.txt section A; test real-policy-starts-the-measured-native-executable-directly" }
+      ],
+      "helpCaptures": [
+        { "file": "codex-help.txt", "args": ["--help"] },
+        { "file": "codex-exec-help.txt", "args": ["exec", "--help"] }
+      ]
+    }
+  }
+}

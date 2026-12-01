@@ -19,7 +19,6 @@
 //   folder gates, sacred/read-only paths, secrets protections, destructive-command blocks, remote/VM
 //   approval boundaries, or explicit user confirmation requirements.
 // - Every request, rejection, approval, save, delete, import, and launch is scrubbed and audit-logged.
-import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -45,8 +44,6 @@ export const POLICY_REQUEST_TTL_MS = 2 * 60_000;
 export const MAX_POLICIES = 40;
 export const MAX_AGENTOPS_BYTES = 256 * 1024;
 export const MAX_PROMPT_CHARS = 64_000;
-export const DEFAULT_LAUNCH_TIMEOUT_MS = 120_000;
-export const MAX_LAUNCH_TIMEOUT_MS = 600_000;
 
 export const PERMISSION_PROFILES = Object.freeze([
   'read-only',
@@ -66,9 +63,24 @@ const TRAVERSAL_RE = /(^|[\\/])\.\.([\\/]|$)/;
 const CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const MULTILINE_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
+// How an approved policy hands the prompt to its CLI. Jarvis's embedded AgentOps controller does the delivery
+// (agentops.mjs); the transport and the placeholders below are part of the approved, digest-covered policy.
+//   prompt-file      the CLI reads a UTF-8 file whose path replaces {{PROMPT_FILE}}
+//   single-argument  the prompt is one argument, replacing {{PROMPT}}
+//   stdin            the prompt is written to the CLI's standard input; no placeholder
+export const PROMPT_TRANSPORTS = Object.freeze(['prompt-file', 'single-argument', 'stdin']);
+const TRANSPORT_SET = new Set(PROMPT_TRANSPORTS);
+export const PROMPT_PLACEHOLDER = '{{PROMPT}}';
+export const PROMPT_FILE_PLACEHOLDER = '{{PROMPT_FILE}}';
+// Names a file shipped inside Jarvis's embedded AgentOps folder, wherever the app is installed:
+// {{AGENTOPS_ROOT}}\<relative path>, at the start of an argument.
+export const AGENTOPS_ROOT_TOKEN = '{{AGENTOPS_ROOT}}';
+const KNOWN_PLACEHOLDERS = new Set([PROMPT_PLACEHOLDER, PROMPT_FILE_PLACEHOLDER, AGENTOPS_ROOT_TOKEN]);
+const PLACEHOLDER_RE = /\{\{[^{}]*\}\}/g;
+
 const ALLOWED_INPUT_KEYS = new Set([
   'id', 'displayName', 'executable', 'model', 'fallbackModel', 'effort',
-  'permissionProfile', 'prefixArgs', 'fixedArgs', 'scopeNote', 'notes', 'testOnly', 'importedFrom',
+  'permissionProfile', 'promptTransport', 'versionMeasured', 'prefixArgs', 'fixedArgs', 'scopeNote', 'notes', 'testOnly', 'importedFrom',
 ]);
 const ALLOWED_STORED_KEYS = new Set([...ALLOWED_INPUT_KEYS, 'approval', 'createdAt', 'updatedAt']);
 
@@ -120,12 +132,27 @@ function isPlainObject(v) {
     && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 }
 
+/**
+ * True for a file a process can be started from. On Windows that includes an app-execution alias: the
+ * `...\WindowsApps\<name>.exe` entry a Microsoft Store install puts on PATH (PowerShell 7 from the Store is one).
+ * It is a reparse point that `stat` refuses (EACCES) and `lstat` reports as a link, yet it is what Windows runs for
+ * that name. Measured on such an install: stat EACCES, lstat isSymbolicLink.
+ */
+export function isRunnableFile(file, { platform = process.platform, fsImpl = fs } = {}) {
+  try {
+    return fsImpl.statSync(file).isFile();
+  } catch (e) {
+    if (!isWin(platform) || (e?.code !== 'EACCES' && e?.code !== 'EPERM') || !/\.exe$/i.test(String(file))) return false;
+    try { return fsImpl.lstatSync(file).isSymbolicLink(); } catch { return false; }
+  }
+}
+
 /** Resolves an executable (absolute path or bare command on PATH) to a verified file path, or null. */
-export function resolvePolicyExecutable(executable, { env = process.env, platform = process.platform } = {}) {
+export function resolvePolicyExecutable(executable, { env = process.env, platform = process.platform, fsImpl = fs } = {}) {
   const s = String(executable ?? '').trim();
   if (!s || SHELL_META_RE.test(s) || TRAVERSAL_RE.test(s)) return null;
   if (isAbsPath(s)) {
-    try { return fs.statSync(s).isFile() ? nodePath.resolve(s) : null; } catch { return null; }
+    return isRunnableFile(s, { platform, fsImpl }) ? nodePath.resolve(s) : null;
   }
   if (!BARE_EXE_RE.test(s)) return null;
   const pathVal = String(env.PATH ?? env.Path ?? '');
@@ -137,7 +164,7 @@ export function resolvePolicyExecutable(executable, { env = process.env, platfor
   for (const dir of dirs) {
     for (const ext of exts) {
       const full = nodePath.join(dir, s + ext);
-      try { if (fs.statSync(full).isFile()) return nodePath.resolve(full); } catch {}
+      if (isRunnableFile(full, { platform, fsImpl })) return nodePath.resolve(full);
     }
   }
   return null;
@@ -189,6 +216,8 @@ export function computePolicyDigest(policy) {
     fallbackModel: policy.fallbackModel ?? null,
     effort: policy.effort ?? null,
     permissionProfile: policy.permissionProfile,
+    promptTransport: policy.promptTransport ?? null,
+    versionMeasured: policy.versionMeasured ?? null,
     prefixArgs: Array.isArray(policy.prefixArgs) ? policy.prefixArgs : [],
     fixedArgs: Array.isArray(policy.fixedArgs) ? policy.fixedArgs : [],
     scopeNote: policy.scopeNote,
@@ -196,6 +225,69 @@ export function computePolicyDigest(policy) {
     testOnly: !!policy.testOnly,
   };
   return 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function countOf(text, needle) {
+  return String(text).split(needle).length - 1;
+}
+
+/**
+ * Resolves `{{AGENTOPS_ROOT}}\<relative path>` against the embedded AgentOps folder.
+ * Returns `{ used, value, problem }`: `value` is the absolute path (or the argument unchanged when the token is not
+ * in it), `problem` says why a use of the token is not acceptable.
+ */
+export function resolveAgentOpsRootToken(arg, agentOpsRoot) {
+  const a = String(arg ?? '');
+  if (!a.includes(AGENTOPS_ROOT_TOKEN)) return { used: false, value: a, problem: null };
+  if (!a.startsWith(AGENTOPS_ROOT_TOKEN) || countOf(a, AGENTOPS_ROOT_TOKEN) !== 1) {
+    return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} must be the start of the argument and appear once.` };
+  }
+  const rest = a.slice(AGENTOPS_ROOT_TOKEN.length);
+  if (!/^[\\/][^\\/]/.test(rest)) {
+    return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} must be followed by a path inside the embedded AgentOps folder.` };
+  }
+  if (rest.includes('{{')) return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} cannot be combined with another placeholder in the same argument.` };
+  if (TRAVERSAL_RE.test(rest)) return { used: true, value: a, problem: `The ${AGENTOPS_ROOT_TOKEN} path must not contain traversal segments (..).` };
+  const root = String(agentOpsRoot ?? '').trim();
+  if (!root || !isAbsPath(root)) {
+    return { used: true, value: a, problem: `${AGENTOPS_ROOT_TOKEN} is only available with Jarvis's embedded AgentOps, which this build does not have.` };
+  }
+  return { used: true, value: nodePath.join(root, rest.slice(1)), problem: null };
+}
+
+/**
+ * Checks that a policy says how its prompt is delivered and that its placeholders agree with that.
+ * Returns a list of problems (empty when consistent).
+ */
+export function promptTransportProblems({ promptTransport, prefixArgs = [], fixedArgs = [] } = {}) {
+  const problems = [];
+  if (typeof promptTransport !== 'string' || !TRANSPORT_SET.has(promptTransport)) {
+    problems.push(`promptTransport is required and must be one of: ${PROMPT_TRANSPORTS.join(', ')}.`);
+  }
+  const prefix = prefixArgs.filter((a) => typeof a === 'string');
+  const fixed = fixedArgs.filter((a) => typeof a === 'string');
+  for (const [label, list] of [['prefixArgs', prefix], ['fixedArgs', fixed]]) {
+    for (const a of list) {
+      for (const m of a.match(PLACEHOLDER_RE) ?? []) {
+        if (!KNOWN_PLACEHOLDERS.has(m)) problems.push(`${label} uses unknown placeholder ${m} (known: ${[...KNOWN_PLACEHOLDERS].join(', ')}).`);
+      }
+    }
+  }
+  if (prefix.some((a) => a.includes(PROMPT_PLACEHOLDER) || a.includes(PROMPT_FILE_PLACEHOLDER))) {
+    problems.push(`prefixArgs must not contain a prompt placeholder (${PROMPT_PLACEHOLDER} and ${PROMPT_FILE_PLACEHOLDER} belong in fixedArgs).`);
+  }
+  const prompts = fixed.reduce((n, a) => n + countOf(a, PROMPT_PLACEHOLDER), 0);
+  const files = fixed.reduce((n, a) => n + countOf(a, PROMPT_FILE_PLACEHOLDER), 0);
+  if (promptTransport === 'prompt-file') {
+    if (files !== 1) problems.push(`promptTransport prompt-file requires exactly one ${PROMPT_FILE_PLACEHOLDER} placeholder in fixedArgs (found ${files}).`);
+    if (prompts !== 0) problems.push(`promptTransport prompt-file must not also pass the prompt text: remove ${PROMPT_PLACEHOLDER} from fixedArgs.`);
+  } else if (promptTransport === 'single-argument') {
+    if (prompts !== 1) problems.push(`promptTransport single-argument requires exactly one ${PROMPT_PLACEHOLDER} placeholder in fixedArgs (found ${prompts}).`);
+    if (files !== 0) problems.push(`promptTransport single-argument must not also pass a prompt file: remove ${PROMPT_FILE_PLACEHOLDER} from fixedArgs.`);
+  } else if (promptTransport === 'stdin') {
+    if (prompts + files !== 0) problems.push(`promptTransport stdin must not contain ${PROMPT_PLACEHOLDER} or ${PROMPT_FILE_PLACEHOLDER} (the prompt is written to the CLI's standard input).`);
+  }
+  return problems;
 }
 
 function extractShellScript(exeBase, allArgs) {
@@ -217,6 +309,7 @@ export function validatePolicyInput(raw, {
   checkExecutableExists = false,
   resolveExecutable = resolvePolicyExecutable,
   allowExtraStoredFields = false,
+  agentOpsRoot = null,
 } = {}) {
   const errors = [];
   if (!isPlainObject(raw)) return { ok: false, errors: ['Policy must be a plain JSON object.'] };
@@ -346,13 +439,35 @@ export function validatePolicyInput(raw, {
     fixedArgs = raw.fixedArgs.slice();
   }
 
+  // promptTransport (required) and the placeholders that go with it
+  for (const problem of promptTransportProblems({ promptTransport: raw.promptTransport, prefixArgs, fixedArgs })) errors.push(problem);
+
+  // versionMeasured (optional): the CLI version the policy's launch form was measured against
+  let versionMeasured = null;
+  if (raw.versionMeasured !== undefined && raw.versionMeasured !== null) {
+    if (typeof raw.versionMeasured !== 'string' || !raw.versionMeasured.trim() || raw.versionMeasured.length > 64 || MULTILINE_CONTROL_RE.test(raw.versionMeasured)) {
+      errors.push('versionMeasured must be a non-empty single-line string (max 64 chars) or null.');
+    } else if (containsPolicySecret(raw.versionMeasured, home)) {
+      errors.push('versionMeasured must not contain secrets.');
+    } else {
+      versionMeasured = raw.versionMeasured.trim();
+    }
+  }
+
   // Args-level safety checks (secrets, codingNever, shell-wrapper restrictions)
   if (prefixArgs.every((a) => typeof a === 'string') && fixedArgs.every((a) => typeof a === 'string')) {
-    const allArgs = [...prefixArgs, ...fixedArgs];
+    // {{AGENTOPS_ROOT}}\<path> stands for a file inside Jarvis's embedded AgentOps folder. Every check below sees the
+    // path it resolves to, so a script named that way is held to the same rules as one named by its full path.
+    const written = [...prefixArgs, ...fixedArgs];
+    const allArgs = written.map((a, i) => {
+      const r = resolveAgentOpsRootToken(a, agentOpsRoot);
+      if (r.problem) errors.push(`${i < prefixArgs.length ? `prefixArgs[${i}]` : `fixedArgs[${i - prefixArgs.length}]`}: ${r.problem}`);
+      return r.value;
+    });
     if (argsContainSecret(allArgs, home)) {
       errors.push('Arguments must not contain secrets, tokens, credentials, or secret file paths.');
     }
-    const strippedForNever = [exeTrim, ...allArgs.map((a) => a.replace(/\{\{PROMPT\}\}/g, 'prompt'))].join(' ');
+    const strippedForNever = [exeTrim, ...allArgs.map((a) => a.replace(/\{\{PROMPT\}\}/g, 'prompt').replace(/\{\{PROMPT_FILE\}\}/g, 'prompt-file'))].join(' ');
     const neverWhy = codingNever(strippedForNever);
     if (neverWhy) errors.push(neverWhy);
 
@@ -431,6 +546,8 @@ export function validatePolicyInput(raw, {
     fallbackModel,
     effort,
     permissionProfile: raw.permissionProfile,
+    promptTransport: raw.promptTransport,
+    versionMeasured,
     prefixArgs,
     fixedArgs,
     scopeNote: raw.scopeNote.trim().replace(/\s+/g, ' '),
@@ -444,8 +561,8 @@ export function validatePolicyInput(raw, {
 /**
  * Validates a persisted policy entry from disk, including approval metadata, timestamps, and tamper-evident digest.
  */
-export function validateStoredPolicy(raw, { home = os.homedir() } = {}) {
-  const base = validatePolicyInput(raw, { home, checkExecutableExists: false, allowExtraStoredFields: true });
+export function validateStoredPolicy(raw, { home = os.homedir(), agentOpsRoot = null } = {}) {
+  const base = validatePolicyInput(raw, { home, checkExecutableExists: false, allowExtraStoredFields: true, agentOpsRoot });
   if (!base.ok) return base;
   const errors = [];
 
@@ -496,7 +613,7 @@ export function validateStoredPolicy(raw, { home = os.homedir() } = {}) {
  * NEVER treats the external file's approval block as Jarvis operator approval: every candidate still
  * requires Jarvis's own strict validation and trusted operator approval before being persisted.
  */
-export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedir() } = {}) {
+export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedir(), agentOpsRoot = null } = {}) {
   if (!isPlainObject(raw)) return { ok: false, error: 'AgentOps registry must be a JSON object.' };
   if (raw.schemaVersion !== 1) return { ok: false, error: `Unsupported AgentOps schemaVersion: ${String(raw.schemaVersion)}.` };
   if (!isPlainObject(raw.agents)) return { ok: false, error: 'AgentOps registry is missing an "agents" object.' };
@@ -520,6 +637,9 @@ export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedi
       fallbackModel: spec.fallbackModel ?? null,
       effort: spec.effort ?? null,
       permissionProfile: spec.permissionProfile,
+      // How the prompt reaches the CLI is part of the entry, never guessed: an entry without it is invalid.
+      promptTransport: spec.promptTransport,
+      versionMeasured: spec.versionMeasured ?? null,
       prefixArgs: spec.prefixArgs ?? [],
       fixedArgs: spec.fixedArgs,
       scopeNote: typeof spec.scopeNote === 'string' && spec.scopeNote.trim() ? spec.scopeNote : registryScope,
@@ -527,26 +647,34 @@ export function parseAgentOpsRegistry(raw, { sourcePath = null, home = os.homedi
       testOnly: spec.testOnly ?? false,
       importedFrom: sourcePath ? String(sourcePath) : null,
     };
-    const v = validatePolicyInput(candidateInput, { home, checkExecutableExists: false });
+    const v = validatePolicyInput(candidateInput, { home, checkExecutableExists: false, agentOpsRoot });
     if (v.ok) candidates.push({ ...v.policy, highAutomation: v.highAutomation });
     else invalid.push({ id, errors: v.errors });
   }
   return { ok: true, registryScope, candidates, invalid };
 }
 
-/** Builds the exact process argument array from an approved policy and prompt (never shell-concatenated). */
-export function buildPolicyArgv(policy, prompt) {
+/**
+ * The argument array a policy launch amounts to, for previews and tests (never shell-concatenated). The launch
+ * itself is built by the embedded AgentOps controller from the same policy data (agentops.mjs).
+ * Placeholders are replaced according to the policy's promptTransport and nothing is ever appended: a policy that
+ * names no place for the prompt (stdin) gets none in its arguments.
+ */
+export function buildPolicyArgv(policy, prompt, { promptFile = '<prompt file>', agentOpsRoot = null } = {}) {
   const p = String(prompt ?? '');
   const prefix = Array.isArray(policy.prefixArgs) ? policy.prefixArgs.map(String) : [];
   const fixed = Array.isArray(policy.fixedArgs) ? policy.fixedArgs.map(String) : [];
-  let replaced = false;
+  const transport = TRANSPORT_SET.has(policy.promptTransport)
+    ? policy.promptTransport
+    : fixed.some((a) => a.includes(PROMPT_FILE_PLACEHOLDER)) ? 'prompt-file'
+      : fixed.some((a) => a.includes(PROMPT_PLACEHOLDER)) ? 'single-argument' : 'stdin';
+  const root = (arg) => resolveAgentOpsRootToken(arg, agentOpsRoot).value;
   const expanded = fixed.map((arg) => {
-    if (arg === '{{PROMPT}}') { replaced = true; return p; }
-    if (arg.includes('{{PROMPT}}')) { replaced = true; return arg.split('{{PROMPT}}').join(p); }
-    return arg;
+    if (transport === 'single-argument' && arg.includes(PROMPT_PLACEHOLDER)) return arg.split(PROMPT_PLACEHOLDER).join(p);
+    if (transport === 'prompt-file' && arg.includes(PROMPT_FILE_PLACEHOLDER)) return arg.split(PROMPT_FILE_PLACEHOLDER).join(String(promptFile));
+    return root(arg);
   });
-  if (!replaced && p) expanded.push(p);
-  return [...prefix, ...expanded];
+  return [...prefix.map(root), ...expanded];
 }
 
 /**
@@ -561,8 +689,9 @@ export function checkPolicyLaunch({
   readOnly = [],
   resolveExecutable = resolvePolicyExecutable,
   requireConfirm = false,
+  agentOpsRoot = null,
 } = {}) {
-  const stored = validateStoredPolicy(policy, { home });
+  const stored = validateStoredPolicy(policy, { home, agentOpsRoot });
   if (!stored.ok) {
     return { level: BLOCK, reason: `Policy failed validation or integrity check: ${stored.errors.join(' ')}` };
   }
@@ -607,7 +736,7 @@ export function checkPolicyLaunch({
   }
   const exeBase = exeBaseName(pol.executable);
   if (SHELLS.has(exeBase)) {
-    const { scriptPath } = extractShellScript(exeBase, [...pol.prefixArgs, ...pol.fixedArgs]);
+    const { scriptPath } = extractShellScript(exeBase, [...pol.prefixArgs, ...pol.fixedArgs].map((a) => resolveAgentOpsRootToken(a, agentOpsRoot).value));
     if (!scriptPath) return { level: BLOCK, reason: `Shell wrapper policy "${pol.id}" is missing its script path.` };
     try {
       if (!fs.statSync(scriptPath).isFile()) return { level: BLOCK, reason: `Policy wrapper script not found: ${scriptPath}` };
@@ -616,7 +745,7 @@ export function checkPolicyLaunch({
     }
   }
 
-  const argv = buildPolicyArgv(pol, prompt);
+  const argv = buildPolicyArgv(pol, prompt, { agentOpsRoot });
 
   if (requireConfirm) {
     return { level: 'confirm_required', reason: 'Explicit confirmation was requested for this launch.', resolvedCwd: folder.path, resolvedExecutable: resolvedExe, argv };
@@ -669,6 +798,7 @@ export function formatPolicyApprovalPrompt(req) {
     `Executable: ${p.executable}`,
     `Model/Effort: ${p.model ?? '(default)'}${p.fallbackModel ? ` (fallback: ${p.fallbackModel})` : ''} / ${p.effort ?? '(default)'}`,
     `Profile: ${p.permissionProfile}${req.highAutomation ? ' [HIGH-AUTOMATION]' : ''}`,
+    `Prompt delivery: ${p.promptTransport}`,
     `Args: ${clippedArgs}`,
     `Scope: ${p.scopeNote}`,
     `Reason: ${req.reason}`,
@@ -739,95 +869,6 @@ export function assertSanctionedDataPath(filePath, rootDir, label = 'policy stor
   return absFile;
 }
 
-/**
- * Spawns an approved policy CLI directly with `shell: false` and `stdin: 'ignore'` (never stalls waiting on stdin).
- * Returns `{ ok, exitCode, signal, stdout, stderr, durationMs, timedOut, aborted }`.
- */
-export function executePolicyLaunch({
-  executable,
-  argv,
-  cwd,
-  env = process.env,
-  timeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
-  signal = null,
-  launchId = '',
-  policyId = '',
-  maxOutputChars = 64_000,
-} = {}) {
-  const capTimeout = Math.max(1_000, Math.min(MAX_LAUNCH_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_LAUNCH_TIMEOUT_MS));
-  const t0 = Date.now();
-  return new Promise((resolve) => {
-    let child = null;
-    let stdout = '';
-    let stderr = '';
-    let done = false;
-    let timedOut = false;
-    let aborted = false;
-    let killTimer = null;
-
-    const finish = (res) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      signal?.removeEventListener('abort', onAbort);
-      resolve({ ...res, stdout, stderr, durationMs: Date.now() - t0, timedOut, aborted });
-    };
-
-    const terminate = () => {
-      if (!child || child.exitCode !== null || child.signalCode !== null) return;
-      try { child.kill('SIGTERM'); } catch {}
-      killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3_000);
-      killTimer.unref?.();
-    };
-    const onAbort = () => { aborted = true; terminate(); };
-    if (signal?.aborted) return finish({ ok: false, exitCode: null, signal: 'ABORT', error: 'Cancelled before launch.' });
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const timer = setTimeout(() => { timedOut = true; terminate(); }, capTimeout);
-    timer.unref?.();
-
-    const appendClipped = (cur, chunk) => {
-      if (cur.length >= maxOutputChars) return cur;
-      const next = cur + chunk;
-      return next.length > maxOutputChars ? next.slice(0, maxOutputChars) : next;
-    };
-
-    try {
-      child = spawn(executable, argv, {
-        cwd,
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: {
-          ...env,
-          ...(policyId ? { JARVIS_AGENT_POLICY_ID: policyId } : {}),
-          ...(launchId ? { JARVIS_POLICY_LAUNCH_ID: launchId } : {}),
-        },
-      });
-    } catch (e) {
-      return finish({ ok: false, exitCode: null, signal: null, error: String(e?.message ?? e) });
-    }
-
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (d) => { stdout = appendClipped(stdout, d); });
-    child.stderr?.on('data', (d) => { stderr = appendClipped(stderr, d); });
-    child.on('error', (e) => finish({ ok: false, exitCode: null, signal: null, error: String(e?.message ?? e) }));
-    child.on('close', (code, sig) => {
-      const ok = !timedOut && !aborted && code === 0;
-      const error = timedOut
-        ? `Timed out after ${Math.round(capTimeout / 1000)}s.`
-        : aborted
-          ? 'Cancelled.'
-          : ok
-            ? null
-            : `Exited with ${code ?? sig}`;
-      finish({ ok, exitCode: code, signal: sig, error });
-    });
-  });
-}
-
 /** Creates the machine-local structured agent-automation policy store, trusted approval gate, and audit logger. */
 export function createAgentPolicyStore({
   dataDir,
@@ -839,6 +880,7 @@ export function createAgentPolicyStore({
   requestTtlMs = POLICY_REQUEST_TTL_MS,
   resolveExecutable = resolvePolicyExecutable,
   onChange = () => {},
+  agentOpsRoot = null,
 } = {}) {
   if (!dataDir || typeof dataDir !== 'string') {
     throw new Error('createAgentPolicyStore requires a sanctioned dataDir.');
@@ -923,7 +965,7 @@ export function createAgentPolicyStore({
     const valid = [];
     const invalid = [];
     for (const [id, entry] of Object.entries(raw.policies)) {
-      const v = validateStoredPolicy(entry, { home });
+      const v = validateStoredPolicy(entry, { home, agentOpsRoot });
       if (v.ok && v.policy.id === id) {
         valid.push(v.policy);
       } else {
@@ -943,7 +985,7 @@ export function createAgentPolicyStore({
     const raw = readStoreRaw();
     const entry = raw.policies[key];
     if (!entry) return null;
-    const v = validateStoredPolicy(entry, { home });
+    const v = validateStoredPolicy(entry, { home, agentOpsRoot });
     if (!v.ok || v.policy.id !== key) {
       const errs = v.ok ? [`Key "${key}" does not match policy.id "${v.policy.id}".`] : v.errors;
       writeAudit('policy_integrity_failed', { policyId: key, errors: errs });
@@ -958,7 +1000,7 @@ export function createAgentPolicyStore({
     const candidate = isPlainObject(policy) && importedFrom && !policy.importedFrom
       ? { ...policy, importedFrom }
       : policy;
-    const v = validatePolicyInput(candidate, { home, checkExecutableExists, resolveExecutable });
+    const v = validatePolicyInput(candidate, { home, checkExecutableExists, resolveExecutable, agentOpsRoot });
     if (!v.ok) {
       writeAudit('policy_validation_failed', {
         policyId: typeof policy?.id === 'string' ? policy.id : '(invalid)',
@@ -1061,7 +1103,7 @@ export function createAgentPolicyStore({
     try { parsed = JSON.parse(fs.readFileSync(readVerdict.path, 'utf8')); } catch (e) {
       return { ok: false, error: `Failed to parse registry JSON: ${e.message}` };
     }
-    const res = parseAgentOpsRegistry(parsed, { sourcePath: readVerdict.path, home });
+    const res = parseAgentOpsRegistry(parsed, { sourcePath: readVerdict.path, home, agentOpsRoot });
     if (!res.ok) return res;
     return { ok: true, sourcePath: readVerdict.path, ...res };
   }
@@ -1226,7 +1268,7 @@ export function createAgentPolicyStore({
       return { ok: false, blocked: true, reason };
     }
 
-    const v = checkPolicyLaunch({ policy: entry, cwd, prompt, home, readOnly, resolveExecutable, requireConfirm });
+    const v = checkPolicyLaunch({ policy: entry, cwd, prompt, home, readOnly, resolveExecutable, requireConfirm, agentOpsRoot });
     if (v.level === BLOCK) {
       writeAudit('use_blocked', {
         policyId: key,
@@ -1285,7 +1327,7 @@ export function createAgentPolicyStore({
       });
     }
 
-    const validated = validateStoredPolicy(entry, { home }).policy;
+    const validated = validateStoredPolicy(entry, { home, agentOpsRoot }).policy;
     const launchId = `pl_${crypto.randomBytes(6).toString('hex')}`;
     writeAudit('use_authorized', {
       launchId,
@@ -1309,6 +1351,7 @@ export function createAgentPolicyStore({
       resolvedCwd: v.resolvedCwd,
       resolvedExecutable: v.resolvedExecutable,
       argv: v.argv,
+      promptTransport: validated.promptTransport,
     };
   }
 
@@ -1327,6 +1370,28 @@ export function createAgentPolicyStore({
     });
   }
 
+  /** Records that an authorized launch was handed to the embedded AgentOps controller and which run it became. */
+  function recordLaunchStarted({ launchId, id, actor = 'chat', runId = '', runDir = '', promptTransport = null } = {}) {
+    writeAudit('use_launched', {
+      launchId: String(launchId ?? ''),
+      policyId: String(id ?? ''),
+      actor,
+      runId: String(runId ?? ''),
+      runDir: String(runDir ?? ''),
+      promptTransport,
+    });
+  }
+
+  /** Records an action taken on an AgentOps run through Jarvis (stop requests and their outcome). */
+  function recordRunAction({ action, runId, actor = 'chat', ok = false, detail = null } = {}) {
+    writeAudit(`run_${String(action ?? 'action').replace(/[^a-z_]/gi, '').slice(0, 24)}`, {
+      runId: String(runId ?? ''),
+      actor,
+      ok: !!ok,
+      ...(detail ? { detail: String(detail) } : {}),
+    });
+  }
+
   /** Compact non-secret summary for live prompt context. */
   function promptSummary() {
     const list = listPolicies();
@@ -1336,6 +1401,7 @@ export function createAgentPolicyStore({
 
   return {
     dataDir: sanctionedRoot,
+    agentOpsRoot,
     storeFile: resolvedStore,
     auditFile: resolvedAudit,
     listPolicies,
@@ -1348,6 +1414,8 @@ export function createAgentPolicyStore({
     cancelApproval,
     authorizeLaunch,
     recordLaunchResult,
+    recordLaunchStarted,
+    recordRunAction,
     promptSummary,
     hasPending: () => { pruneExpired(); return pending.size > 0; },
     pendingCount: () => { pruneExpired(); return pending.size; },

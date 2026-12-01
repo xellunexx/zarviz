@@ -14,6 +14,7 @@ import { DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
+import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
 import { agentSystem, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
@@ -112,12 +113,15 @@ async function run({ agent: a, model: md, content }) {
     auditFile: a.agentPolicies.auditFile,
     home: os.homedir(),
     operatorName: a.userName || 'operator',
+    agentOpsRoot: embeddedAgentOpsRoot(),
   }) : null;
+  // A worker's launches go through the same embedded AgentOps controller and the same Jarvis-owned state as the chat's.
+  const agentOps = agentPolicies ? createEmbeddedAgentOps({ dataDir: a.agentPolicies.dataDir, policyStore: agentPolicies }) : null;
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
-    ...(agentPolicies ? { agentPolicies, allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
+    ...(agentPolicies ? { agentPolicies, agentOps, allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),

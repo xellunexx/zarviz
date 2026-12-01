@@ -48,5 +48,17 @@ for (const name of process.argv.slice(2)) copy(name, process.cwd());
 EOF
 # The recorded beats (beats/make.mjs): the audio and its index, not the script.
 mkdir -p dist/beats && cp beats/index.json beats/*.pcm dist/beats/
+# The embedded AgentOps controller (agentops.mjs finds it as ./agentops beside the bundle): its PowerShell code, tool
+# registry, help captures, seed policy file and brief template. Code only: a policies.json or a runs folder is state,
+# lives in ~/Jarvis/Data/agentops, and is never shipped.
+mkdir -p dist/agentops/briefs
+for f in agentops/*.ps1 agentops/*.json agentops/*.txt agentops/*.md; do
+  [ -f "$f" ] || continue
+  [ "$(basename "$f")" = "policies.json" ] && continue
+  cp "$f" dist/agentops/
+done
+cp agentops/briefs/*.md dist/agentops/briefs/
+[ -f dist/agentops/agentctl.ps1 ] && [ -f dist/agentops/agent-runner.ps1 ] && [ -f dist/agentops/agentops-lib.ps1 ] \
+  || { echo "bundle: the embedded AgentOps controller is missing from dist/agentops" >&2; exit 1; }
 node ../../holo/build-kit.mjs
 echo '{"type":"module"}' > dist/package.json

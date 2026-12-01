@@ -1,10 +1,11 @@
 // Unified running-agents monitor and notification lane for Jarvis.
-// Reads internal Jarvis background agents (agents.mjs) and, read-only, external AgentOps runs
-// (e.g. ~/agentops/runs/*/run.json + stdout.log / stderr.log / DONE.txt / BLOCKED.txt).
+// Reads internal Jarvis background agents (agents.mjs) and Jarvis's own AgentOps sessions: the runs its embedded
+// AgentOps controller started (agentops.mjs), under ~/Jarvis/Data/agentops/runs/<runId>/ (run.json, stdout.log,
+// stderr.log, DONE.txt, BLOCKED.txt). It only reads those folders; the controller is their one writer.
 // Classifies active, finished, blocked/needs-input, failed, timeout, stale/no-output, and quota/rate-limit
-// evidence using general signals, deduplicates unchanged events, tracks operator acknowledgement state,
-// preserves integration with the existing refreshing HTML AgentOps dashboard, and feeds structured
-// internal notifications to Jarvis's chat/live-state layer.
+// evidence using general signals, deduplicates unchanged events, tracks operator acknowledgement state, and feeds
+// structured internal notifications to Jarvis's chat/live-state layer. Everything is shown in Jarvis's own on-screen
+// box: there is no HTML dashboard, no browser and no local server.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -223,11 +224,13 @@ function markerSummary(marker) {
 }
 
 /**
- * Inspects a single external AgentOps run folder (strictly read-only) and classifies its measured state.
+ * Inspects one Jarvis AgentOps run folder (read-only) and classifies its measured state.
+ * `stoppable`: whether Jarvis may end this run through its controller while the run is active.
  */
-export function inspectExternalRun(runDir, meta, {
+export function inspectAgentOpsRun(runDir, meta, {
   now = Date.now(),
   isPidAlive = defaultIsPidAlive,
+  stoppable = false,
   staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
   staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
@@ -347,7 +350,7 @@ export function inspectExternalRun(runDir, meta, {
     attentionKind = null;
     latestActivity = oneLine(meta.reason || latestLogLine || 'Stopped', 140);
     evidence = latestActivity;
-  } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'runner-error' || rawStatus === 'crashed' || (exitCode != null && exitCode !== 0)) {
+  } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'runner-error' || rawStatus === 'runner-lost' || rawStatus === 'launch-error' || rawStatus === 'crashed' || (exitCode != null && exitCode !== 0)) {
     active = false;
     needsAttention = true;
     effectiveStatus = 'failed';
@@ -482,10 +485,10 @@ export function inspectExternalRun(runDir, meta, {
 
   return {
     id: runId,
-    source: 'external',
+    source: 'agentops',
     name: displayName,
     worker: agent,
-    lane: projectBase ? `external · ${agent} (${projectBase})` : `external · ${agent}`,
+    lane: projectBase ? `Jarvis AgentOps · ${agent} (${projectBase})` : `Jarvis AgentOps · ${agent}`,
     state,
     rawStatus,
     effectiveStatus,
@@ -516,7 +519,8 @@ export function inspectExternalRun(runDir, meta, {
     runnerRunning,
     pidAlive,
     exitCode,
-    canStop: false,
+    // Stopping goes through the embedded controller (never by process id); a finished run has nothing to stop.
+    canStop: !!stoppable && active,
     canAnswer: false,
     askQuestion: null,
     canOpenFolder: true,
@@ -666,51 +670,6 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
   };
 }
 
-/**
- * Inspects the existing AgentOps HTML dashboard files (read-only) without exposing secrets/tokens to the DOM.
- */
-export function inspectDashboard(agentOpsRoot, { isPidAlive = defaultIsPidAlive } = {}) {
-  const empty = { available: false, mode: null, liveRunning: false, dataUpdatedAt: null, liveUrl: null, staticHtmlPath: null };
-  if (!agentOpsRoot) return empty;
-  let rootExists = false;
-  try { rootExists = fs.statSync(agentOpsRoot).isDirectory(); } catch { return empty; }
-  if (!rootExists) return empty;
-
-  let liveRunning = false;
-  let liveUrl = null;
-  const pidFile = path.join(agentOpsRoot, 'live-server.pid');
-  const urlFile = path.join(agentOpsRoot, 'live-server.url');
-  try {
-    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-    if (isPidAlive(pid)) {
-      const candidate = fs.readFileSync(urlFile, 'utf8').trim();
-      const parsed = new URL(candidate);
-      if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
-        liveRunning = true;
-        liveUrl = parsed.href;
-      }
-    }
-  } catch {}
-
-  let staticHtmlPath = null;
-  const htmlCandidate = path.join(agentOpsRoot, 'dashboard.html');
-  try {
-    if (fs.statSync(htmlCandidate).isFile()) staticHtmlPath = htmlCandidate;
-  } catch {}
-
-  let dataUpdatedAt = null;
-  for (const name of ['dashboard-data.json', 'dashboard-data.js']) {
-    try {
-      const st = fs.statSync(path.join(agentOpsRoot, name));
-      if (st.isFile()) dataUpdatedAt = Math.max(dataUpdatedAt || 0, Math.trunc(st.mtimeMs));
-    } catch {}
-  }
-
-  const available = !!(liveUrl || staticHtmlPath);
-  const mode = liveUrl ? 'live' : staticHtmlPath ? 'static' : null;
-  return { available, mode, liveRunning, dataUpdatedAt, liveUrl, staticHtmlPath };
-}
-
 function eventSummaryFor(agent) {
   const who = agent.name || agent.worker || agent.id;
   switch (agent.attentionKind) {
@@ -761,8 +720,10 @@ function buildCompactSummary({ activeCount, unreadCount, attentionCount, agents 
  * Creates the unified agent monitor + notification lane.
  *
  * Options:
- * - runsDir: external AgentOps runs directory (read-only; e.g. C:\Users\<user>\agentops\runs).
- * - agentOpsRoot: root folder of AgentOps dashboard (defaults to parent of runsDir).
+ * - runsDir: the runs directory of Jarvis's embedded AgentOps (~/Jarvis/Data/agentops/runs); read, never written.
+ * - canStopRuns: boolean or (runDir, meta) => boolean. Whether an active run may be stopped from Jarvis.
+ * - onStaleRun: (runId) => void. Called once for a run that still says it is in progress although its processes
+ *   are gone, so that the controller can record what happened to it.
  * - internalAgents: () => array of internal agents from agents.mjs.
  * - stateFile: optional Jarvis-owned JSON file for persisting acknowledged event keys (~/Jarvis/Data/...).
  * - onUpdate: (publicSnapshot) => void — called whenever visible state or alerts change.
@@ -774,7 +735,8 @@ function buildCompactSummary({ activeCount, unreadCount, attentionCount, agents 
  */
 export function createAgentMonitor({
   runsDir = '',
-  agentOpsRoot = '',
+  canStopRuns = false,
+  onStaleRun = () => {},
   internalAgents = () => [],
   stateFile = '',
   onUpdate = () => {},
@@ -789,13 +751,12 @@ export function createAgentMonitor({
   alertOnBaselineTerminal = false,
 } = {}) {
   const launchAt = now();
-  const rootDir = agentOpsRoot || (runsDir ? path.dirname(runsDir) : '');
   const ackedKeys = new Set();
   const reportedKeys = new Set();
   const eventsByKey = new Map(); // dedupeKey -> event
   let initialized = false;
   let lastAgents = [];
-  let lastDashboard = { available: false, mode: null, liveRunning: false, dataUpdatedAt: null, liveUrl: null, staticHtmlPath: null };
+  const staleAsked = new Set();
   let lastEmitSig = '';
 
   // Load persisted acknowledgement keys from Jarvis's own Data dir (never touches external runsDir).
@@ -817,7 +778,7 @@ export function createAgentMonitor({
     }
   }
 
-  function scanExternalRuns(t) {
+  function scanAgentOpsRuns(t) {
     if (!runsDir) return [];
     let entries;
     try {
@@ -831,14 +792,20 @@ export function createAgentMonitor({
       const runDir = path.join(runsDir, ent.name);
       const meta = readJsonSafe(path.join(runDir, 'run.json'));
       if (!meta) continue;
-      const inspected = inspectExternalRun(runDir, meta, {
+      const inspected = inspectAgentOpsRun(runDir, meta, {
         now: t,
         isPidAlive,
+        stoppable: typeof canStopRuns === 'function' ? !!canStopRuns(runDir, meta) : !!canStopRuns,
         staleNoOutputMs,
         staleIdleMs,
         startGraceMs,
       });
       if (!inspected) continue;
+      // Still marked in progress, but its processes are gone: have the controller record what is true (once per run).
+      if (inspected.effectiveStatus === 'exited-unread' && !staleAsked.has(inspected.id)) {
+        staleAsked.add(inspected.id);
+        try { onStaleRun(inspected.id); } catch {}
+      }
       // Keep all active runs and terminal runs within the recent window.
       const ref = inspected.endedAt ?? inspected.lastActivityAt ?? inspected.startedAt ?? t;
       if (!inspected.active && t - ref > recentWindowMs) continue;
@@ -1002,13 +969,6 @@ export function createAgentMonitor({
         highestSeverity,
         compactText: buildCompactSummary({ activeCount, unreadCount, attentionCount, agents: enriched }),
       },
-      // Token-safe dashboard metadata for the overlay DOM (actual URL resolved on-demand in sidecar).
-      dashboard: {
-        available: lastDashboard.available,
-        mode: lastDashboard.mode,
-        liveRunning: lastDashboard.liveRunning,
-        dataUpdatedAt: lastDashboard.dataUpdatedAt,
-      },
       agents: enriched.slice(0, 24),
       notifications: visibleNotifs.slice(0, MAX_NOTIFICATIONS),
     };
@@ -1018,8 +978,7 @@ export function createAgentMonitor({
     // Excludes ticking timestamps/elapsedMs so steady running agents don't flood IPC every poll.
     return JSON.stringify({
       summary: snap.summary,
-      dashboard: snap.dashboard,
-      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
+      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.canStop, a.needsAttention, a.attentionKind, a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
       notifications: snap.notifications.map((n) => [n.id, n.acknowledged, n.summary]),
     });
   }
@@ -1028,10 +987,9 @@ export function createAgentMonitor({
     const t = now();
     const isInitial = !initialized;
     initialized = true;
-    const external = scanExternalRuns(t);
+    const sessions = scanAgentOpsRuns(t);
     const internal = scanInternalAgents(t);
-    lastAgents = [...external, ...internal];
-    lastDashboard = inspectDashboard(rootDir, { isPidAlive });
+    lastAgents = [...sessions, ...internal];
     reconcileNotifications(lastAgents, t, isInitial);
 
     const snap = buildSnapshot(t);
@@ -1066,7 +1024,7 @@ export function createAgentMonitor({
 
   /**
    * Structured internal news items for Jarvis's chat layer (newsDesk in sidekick.mjs).
-   * Returns unreported events that agents.news() does not already cover (all external runs,
+   * Returns unreported events that agents.news() does not already cover (all AgentOps sessions,
    * plus internal quota/stale/timeout signals), without repeating unchanged events.
    */
   function pendingNews() {
@@ -1119,7 +1077,7 @@ export function createAgentMonitor({
    * until an agent or notification genuinely changes.
    */
   function liveText() {
-    const ext = lastAgents.filter((a) => a.source === 'external');
+    const ext = lastAgents.filter((a) => a.source === 'agentops');
     const unread = [...eventsByKey.values()].filter((e) => !e.acknowledged);
     if (!ext.length && !unread.length) return '';
     const lines = [];
@@ -1137,58 +1095,11 @@ export function createAgentMonitor({
       }
     }
     if (!lines.length) return '';
-    return `External AgentOps runs & attention alerts (read-only; use agent_monitor to inspect or ack):\n${lines.join('\n')}`;
+    return `Jarvis AgentOps sessions & attention alerts (run_agent_policy with run_id: status, tail, stop; agent_monitor to inspect or ack):\n${lines.join('\n')}`;
   }
 
-  /** Backward-compatible AgentOps dashboard-data.json shape with additive Jarvis fields. */
-  function toDashboardData() {
-    const t = now();
-    const snap = buildSnapshot(t);
-    const ext = lastAgents.filter((a) => a.source === 'external');
-    return {
-      generatedAt: snap.generatedAt,
-      activeCount: ext.filter((r) => r.active).length,
-      attentionCount: snap.summary.attentionCount,
-      unreadCount: snap.summary.unreadCount,
-      runs: ext.map((r) => ({
-        runId: r.id,
-        agent: r.worker,
-        displayName: r.name,
-        status: r.rawStatus,
-        effectiveStatus: r.effectiveStatus,
-        active: r.active,
-        processId: r.processId,
-        runnerPid: r.runnerPid,
-        childRunning: r.childRunning,
-        runnerRunning: r.runnerRunning,
-        exitCode: r.exitCode,
-        projectDir: r.projectDir,
-        model: r.model,
-        effort: r.effort,
-        permissionProfile: r.permissionProfile,
-        done: r.hasDoneMarker,
-        blocked: r.hasBlockedMarker,
-        stdoutTail: r.stdoutTail,
-        stderrTail: r.stderrTail,
-        state: r.state,
-        attentionKind: r.attentionKind,
-        needsAttention: r.needsAttention,
-        elapsedMs: r.elapsedMs,
-        latestActivity: r.latestActivity,
-        evidence: r.evidence,
-      })),
-      notifications: snap.notifications,
-    };
-  }
-
-  /** Resolves a safe open target (dashboard live URL / static HTML or a known scanned runDir). */
+  /** Resolves a safe open target: the folder of a run this monitor has scanned. Nothing else can be opened. */
   function resolveOpenTarget({ kind, id } = {}) {
-    if (kind === 'dashboard') {
-      const d = inspectDashboard(rootDir, { isPidAlive });
-      if (d.liveUrl) return { kind: 'url', target: d.liveUrl };
-      if (d.staticHtmlPath) return { kind: 'file', target: d.staticHtmlPath };
-      return { error: 'No AgentOps HTML dashboard was found.' };
-    }
     if (kind === 'run_dir' && id) {
       const ag = lastAgents.find((a) => a.id === String(id));
       if (!ag?.runDir) return { error: `No folder recorded for agent ${id}.` };
@@ -1212,10 +1123,8 @@ export function createAgentMonitor({
     pendingNews,
     markReported,
     liveText,
-    toDashboardData,
     resolveOpenTarget,
     inspectAgent,
     get runsDir() { return runsDir; },
-    get agentOpsRoot() { return rootDir; },
   };
 }

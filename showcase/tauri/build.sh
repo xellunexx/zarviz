@@ -2,6 +2,8 @@
 # Syncs the shared web files into dist/, then bundles with the Tauri CLI.
 # ./build.sh        release bundle (Jarvis.app on macOS, the installer on Windows, .AppImage/.deb/.rpm on Linux)
 # ./build.sh dev    debug binary only, faster
+# ./build.sh local  release binary and sidecar in target/release, no installers (for running the release build locally)
+# Every mode ends by making target/<profile>/sidecar equal to the sidecar bundle and checking it (sidecar/sync-bundle.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 node ../holo/build-kit.mjs
@@ -47,4 +49,14 @@ if [ "$(uname)" = "Darwin" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
 fi
 # ./build.sh release --target <triple> builds for one target (used by the release workflow).
 MODE="${1:-}"; [ $# -gt 0 ] && shift
-if [ "$MODE" = "dev" ]; then cargo build; else cargo tauri build ${TAURI_BUNDLES:+--bundles $TAURI_BUNDLES} "$@"; fi
+PROFILE=release
+case "$MODE" in
+  dev) cargo build; PROFILE=debug ;;
+  # The release program and its sidecar, without the installers: what to run after a change when the app you start is
+  # target/release/jarvis.exe. Quit Jarvis first on Windows (a running jarvis.exe cannot be replaced).
+  local) cargo tauri build --no-bundle "$@" ;;
+  *) cargo tauri build ${TAURI_BUNDLES:+--bundles $TAURI_BUNDLES} "$@" ;;
+esac
+# The app runs the sidecar copy beside its binary, target/[<triple>/]<profile>/sidecar, not sidecar/dist. That copy is
+# made equal to the bundle here and checked file by file, instead of trusting that cargo re-copied it.
+../sidecar/sync-bundle.sh "../src-tauri/target/${TARGET:+$TARGET/}$PROFILE/sidecar"

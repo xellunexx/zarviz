@@ -4,6 +4,8 @@
 // states (finished, blocked/needs-input, failed, timeout/stale, quota/rate-limit), and clutter-free when
 // zero agents are active and no unacknowledged alerts remain.
 // Follows the overlay surface policy (surface.js): closable, movable, copyable, and obeys --jarvis-opacity.
+// This box is where live sessions are shown: Jarvis's internal agents and the AgentOps sessions Jarvis started.
+// Nothing in it opens a web page, a browser or a local server.
 // Pure helpers work without a DOM (tested in test/agentbox.test.mjs).
 (() => {
   'use strict';
@@ -140,12 +142,6 @@
       selectedId: selectedAgent?.id ?? null,
       selectedAgent,
       filter,
-      dashboard: {
-        available: !!snap?.dashboard?.available,
-        mode: snap?.dashboard?.mode ?? null,
-        liveRunning: !!snap?.dashboard?.liveRunning,
-        dataUpdatedAt: snap?.dashboard?.dataUpdatedAt ?? null,
-      },
     };
   }
 
@@ -377,10 +373,8 @@
   const barText = mk('span', 'agb-bar-text', 'No active agents');
   const barAckBtn = btn('warn agb-bar-ack', 'Ack', 'Acknowledge all notifications');
   barAckBtn.hidden = true;
-  const barDashBtn = btn('agb-bar-dash', 'HTML', 'Open refreshing AgentOps HTML dashboard');
-  barDashBtn.hidden = true;
   const barOpenBtn = btn('primary agb-bar-open', 'Open', 'Expand running agents box');
-  barEl.append(barDot, barText, barAckBtn, barDashBtn, barOpenBtn);
+  barEl.append(barDot, barText, barAckBtn, barOpenBtn);
 
   // Expanded control box.
   const fullEl = mk('div', 'agb-full');
@@ -394,12 +388,10 @@
   titleWrap.append(headDot, titleEl, subEl);
   const ackAllBtn = btn('warn agb-ack-all', 'Ack all', 'Acknowledge all notifications');
   ackAllBtn.hidden = true;
-  const dashBtn = btn('agb-dash', 'Dashboard', 'Open refreshing AgentOps HTML dashboard');
-  dashBtn.hidden = true;
   const copyBtn = btn('agb-copy', 'Copy', 'Copy running agents summary');
   const minBtn = btn('agb-min', '−', 'Collapse running agents box');
   const closeBtn = btn('agb-close', '×', 'Close running agents box');
-  headEl.append(titleWrap, ackAllBtn, dashBtn, copyBtn, minBtn, closeBtn);
+  headEl.append(titleWrap, ackAllBtn, copyBtn, minBtn, closeBtn);
 
   const alertsEl = mk('div', 'agb-alerts');
   alertsEl.hidden = true;
@@ -566,23 +558,18 @@
         clearTimeout(armedTimer);
         stopB.disabled = true;
         stopB.textContent = 'Stopping…';
-        send({ type: 'agent_stop', id: a.id });
+        send({ type: 'agent_stop', id: a.id, source: a.source });
       });
       acts.append(stopB);
     }
     if (a.canOpenFolder) {
-      const openB = btn('', a.source === 'external' ? 'Run folder' : 'Open folder', `Open folder for ${a.name}`);
+      const openB = btn('', a.source === 'agentops' ? 'Run folder' : 'Open folder', `Open folder for ${a.name}`);
       openB.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (a.source === 'external') send({ type: 'agent_monitor_open', kind: 'run_dir', id: a.id });
+        if (a.source === 'agentops') send({ type: 'agent_monitor_open', kind: 'run_dir', id: a.id });
         else send({ type: 'agent_folder', id: a.id });
       });
       acts.append(openB);
-    }
-    if (a.source === 'external' && view.dashboard.available) {
-      const db = btn('', 'HTML Dashboard', 'Open refreshing AgentOps HTML dashboard');
-      db.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'agent_monitor_open', kind: 'dashboard' }); });
-      acts.append(db);
     }
     const cp = btn('', 'Copy details', `Copy status and evidence for ${a.name}`);
     cp.addEventListener('click', (e) => { e.stopPropagation(); R.copyText?.(formatCopySummary(a), cp); });
@@ -615,15 +602,12 @@
     barText.textContent = view.compactText;
     barText.title = view.compactText;
     barAckBtn.hidden = !view.blinking;
-    barDashBtn.hidden = !view.dashboard.available;
 
     // Update expanded header.
     headDot.className = barDot.className;
     subEl.textContent = view.compactText;
     ackAllBtn.hidden = !view.blinking;
     ackAllBtn.textContent = view.unreadCount > 1 ? `Ack all (${view.unreadCount})` : 'Ack';
-    dashBtn.hidden = !view.dashboard.available;
-    dashBtn.title = view.dashboard.liveRunning ? 'Open live refreshing AgentOps HTML dashboard' : 'Open AgentOps HTML dashboard';
 
     // Attention alerts strip.
     if (view.unreadNotifications.length > 0) {
@@ -728,11 +712,9 @@
   // ---------- controls & dragging ----------
   barOpenBtn.addEventListener('click', (e) => { e.stopPropagation(); api.open(); });
   barAckBtn.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'agent_monitor_ack', all: true }); });
-  barDashBtn.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'agent_monitor_open', kind: 'dashboard' }); });
   barEl.addEventListener('click', (e) => { if (!dragging && !e.target.closest?.('button')) api.open(); });
 
   ackAllBtn.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'agent_monitor_ack', all: true }); });
-  dashBtn.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'agent_monitor_open', kind: 'dashboard' }); });
   copyBtn.addEventListener('click', (e) => { e.stopPropagation(); R.copyText?.(formatCopySummary(), copyBtn); });
   minBtn.addEventListener('click', (e) => { e.stopPropagation(); api.collapse(); });
   closeBtn.addEventListener('click', (e) => { e.stopPropagation(); api.close(); });

@@ -12,7 +12,8 @@ import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { approvalChoices, formatApprovalPrompt } from './selfedit.mjs';
-import { PERMISSION_PROFILES, executePolicyLaunch, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
+import { PERMISSION_PROFILES, PROMPT_TRANSPORTS, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
+import { RUN_ID_RE } from './agentops.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
@@ -266,7 +267,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', agentOps = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1339,7 +1340,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
     }] : []),
     ...(agentPolicies ? [{
       name: 'agent_policy',
-      description: 'Manage structured, machine-local operator policies for local agent CLI automation (stored as validated JSON under ~/Jarvis/Data/agent-policies.json, separate from learned skills). Actions: list (list approved policies), get (read one policy by id), save (create/replace a policy; always requires trusted human operator UI approval), delete (remove a policy; requires trusted approval), import_agentops (preview an external AgentOps policies.json when id is omitted, or import one validated entry by id through trusted operator approval). External files are never trusted without validation and fresh operator approval.',
+      description: 'Manage structured, machine-local operator policies for local agent CLI automation (stored as validated JSON under ~/Jarvis/Data/agent-policies.json, separate from learned skills). Actions: list (list approved policies), get (read one policy by id), save (create/replace a policy; always requires trusted human operator UI approval), delete (remove a policy; requires trusted approval), import_agentops (preview a seed or external AgentOps policies.json when id is omitted, or import one validated entry by id through trusted operator approval; source_path "seed" names the seed file shipped with Jarvis). A policy says how its CLI receives the prompt: prompt_transport "prompt-file" (one {{PROMPT_FILE}} in fixed_args), "single-argument" (one {{PROMPT}} in fixed_args) or "stdin" (no placeholder). {{AGENTOPS_ROOT}}\\<path> at the start of an argument names a file of the AgentOps folder embedded in Jarvis. Seed and external files are never trusted without validation and fresh operator approval.',
       parameters: z.object({
         action: z.enum(['list', 'get', 'save', 'delete', 'import_agentops']),
         id: z.string().max(64).optional(),
@@ -1349,6 +1350,8 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         fallback_model: z.string().max(120).optional(),
         effort: z.string().max(32).optional(),
         permission_profile: z.enum(PERMISSION_PROFILES).optional(),
+        prompt_transport: z.enum(PROMPT_TRANSPORTS).optional(),
+        version_measured: z.string().max(64).optional(),
         prefix_args: z.array(z.string().max(500)).max(20).optional(),
         fixed_args: z.array(z.string().max(500)).max(40).optional(),
         scope_note: z.string().max(400).optional(),
@@ -1370,6 +1373,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             fallbackModel: p.fallbackModel,
             effort: p.effort,
             permissionProfile: p.permissionProfile,
+            promptTransport: p.promptTransport,
             highAutomation: p.approval.highAutomation,
             scopeNote: p.scopeNote,
             testOnly: p.testOnly,
@@ -1396,6 +1400,8 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             fallbackModel: args.fallback_model ? args.fallback_model : null,
             effort: args.effort ? args.effort : null,
             permissionProfile: args.permission_profile,
+            promptTransport: args.prompt_transport,
+            ...(args.version_measured ? { versionMeasured: args.version_measured } : {}),
             prefixArgs: args.prefix_args ?? [],
             fixedArgs: args.fixed_args,
             scopeNote: args.scope_note,
@@ -1416,7 +1422,8 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         }
         if (args.action === 'import_agentops') {
           if (!args.source_path) throw new Error('source_path is required for action "import_agentops".');
-          const filePath = at(args.source_path);
+          // "seed": the policy file shipped inside the embedded AgentOps folder. As untrusted as any other file.
+          const filePath = args.source_path.trim().toLowerCase() === 'seed' && agentOps ? path.join(agentOps.codeRoot, 'seed-policies.json') : at(args.source_path);
           if (!args.id) {
             const inspected = agentPolicies.inspectAgentOpsRegistry(filePath);
             if (!inspected.ok) throw new Error(inspected.error);
@@ -1426,7 +1433,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
               note: 'Preview only. Pass id with action="import_agentops" to validate and request trusted operator approval.',
               candidates: inspected.candidates.map((c) => ({
                 id: c.id, displayName: c.displayName, executable: c.executable,
-                model: c.model, effort: c.effort, permissionProfile: c.permissionProfile, highAutomation: c.highAutomation,
+                model: c.model, effort: c.effort, permissionProfile: c.permissionProfile, promptTransport: c.promptTransport, highAutomation: c.highAutomation,
               })),
               invalid: inspected.invalid,
             }, null, 2);
@@ -1440,19 +1447,53 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     }, {
       name: 'run_agent_policy',
-      description: 'Launch an operator-approved local agent CLI policy directly with its fixed argument array (no shell quoting) in a validated local project folder. Routine local launches run without repeated confirmation and record full audit evidence. Never overrides project folder gates, sacred/read-only paths, secrets protections, destructive-command blocks, or remote/VM approval requirements. Set dry_run: true to preview the validated argv without executing.',
+      description: 'Run an operator-approved local agent CLI policy through the AgentOps controller embedded in Jarvis. action "launch" (default) starts the run and returns its run_id at once: the run goes on by itself in its own process tree, shows as a live session in the running-agents box, and is followed with action "status" or "tail" and ended with action "stop" (all three take run_id). action "dry_run" shows the exact launch (arguments, how the prompt is delivered) without starting anything. launch and dry_run take id (the policy), cwd (a local project folder) and prompt. Routine local launches run without repeated confirmation and are fully audited. Never overrides project folder gates, sacred/read-only paths, secrets protections, destructive-command blocks, or remote/VM approval requirements. stop ends only the processes of that run and does nothing to a run that has already finished.',
       parameters: z.object({
-        id: z.string().min(1).max(64),
-        cwd: z.string().min(1).max(500),
-        prompt: z.string().min(1).max(64_000),
+        action: z.enum(['launch', 'dry_run', 'status', 'tail', 'stop']).optional(),
+        id: z.string().min(1).max(64).optional(),
+        cwd: z.string().min(1).max(500).optional(),
+        prompt: z.string().min(1).max(64_000).optional(),
+        run_id: z.string().min(1).max(120).optional(),
+        lines: z.number().int().min(1).max(400).optional(),
         dry_run: z.boolean().optional(),
-        timeout_ms: z.number().int().min(1000).max(600_000).optional(),
         require_confirm: z.boolean().optional(),
       }),
       executionMode: 'sequential',
-      timeoutMs: 610_000,
-      execute: async ({ id, cwd: givenCwd, prompt, dry_run = false, timeout_ms, require_confirm = false }, ctx) => {
+      timeoutMs: 180_000,
+      execute: async ({ action, id, cwd: givenCwd, prompt, run_id, lines, dry_run = false, require_confirm = false }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
+        if (!agentOps) throw new Error('Blocked for safety: agent policies run only through the AgentOps controller embedded in Jarvis, which is not set up here.');
+        const act = action ?? (dry_run ? 'dry_run' : 'launch');
+
+        // ---- an existing run: status, tail, stop (always through the controller, never by process id)
+        if (act === 'status' || act === 'tail' || act === 'stop') {
+          const runId = String(run_id ?? '').trim();
+          if (!RUN_ID_RE.test(runId)) throw new Error(`run_id is required for action "${act}" (as returned by a launch).`);
+          if (act === 'status') {
+            const st = await agentOps.status(runId);
+            if (!st.ok) throw new Error(st.error);
+            const { ok: _ok, ...rest } = st;
+            return clip(JSON.stringify(rest, null, 2), 16_000);
+          }
+          if (act === 'tail') {
+            const t = await agentOps.tail(runId, lines);
+            if (!t.ok) throw new Error(t.error);
+            return clip(t.text.trim() || '(no output yet)', 16_000);
+          }
+          if (!policyConfirmInteractive) {
+            throw new Error('Blocked for safety: only the interactive operator chat can stop an AgentOps run.');
+          }
+          const stopped = await agentOps.stop(runId);
+          agentPolicies.recordRunAction?.({ action: 'stop', runId, actor: policyActor, ok: stopped.ok, detail: stopped.ok ? (stopped.noop ? `no-op: ${stopped.status}` : `stopped via ${stopped.mechanism ?? 'controller'}`) : stopped.error });
+          agentMonitor?.poll?.({ forceEmit: true });
+          if (!stopped.ok) throw new Error(stopped.error);
+          const { ok: _ok, ...rest } = stopped;
+          return clip(JSON.stringify(rest, null, 2), 8_000);
+        }
+
+        // ---- a new run: Jarvis's own safety gate first, then the controller
+        if (!id || !givenCwd || !prompt) throw new Error(`id, cwd and prompt are required for action "${act}".`);
+        const dryRun = act === 'dry_run';
         const resolvedTarget = at(givenCwd);
         let auth = agentPolicies.authorizeLaunch({
           id,
@@ -1460,7 +1501,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
           prompt,
           readOnly: readOnly(),
           actor: policyActor,
-          dryRun: !!dry_run,
+          dryRun,
           requireConfirm: !!require_confirm,
         });
         if (auth.confirmRequired) {
@@ -1488,7 +1529,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
               prompt,
               readOnly: readOnly(),
               actor: policyActor,
-              dryRun: !!dry_run,
+              dryRun,
               requireConfirm: !!require_confirm,
               confirmed: false,
               confirmedTrusted: 'denied',
@@ -1501,57 +1542,51 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             prompt,
             readOnly: readOnly(),
             actor: policyActor,
-            dryRun: !!dry_run,
+            dryRun,
             requireConfirm: !!require_confirm,
             confirmed: true,
             confirmedTrusted: trusted,
           });
         }
         if (!auth.ok) throw new Error(`Blocked for safety: ${auth.reason}`);
-        if (dry_run) {
-          agentPolicies.recordLaunchResult({
-            launchId: auth.launchId,
-            id: auth.policy.id,
-            actor: policyActor,
-            ok: true,
-            exitCode: 0,
-            durationMs: 0,
-            dryRun: true,
-          });
+
+        const t0 = Date.now();
+        const res = await agentOps[dryRun ? 'dryRun' : 'launch']({ agentId: auth.policy.id, cwd: auth.resolvedCwd, prompt, launchId: auth.launchId });
+        if (!res.ok) {
+          agentPolicies.recordLaunchResult({ launchId: auth.launchId, id: auth.policy.id, actor: policyActor, ok: false, durationMs: Date.now() - t0, dryRun, error: res.error });
+          throw new Error(`Policy "${auth.policy.id}" ${dryRun ? 'dry run' : 'launch'} ${auth.launchId} was refused by the AgentOps controller: ${res.error}`);
+        }
+        if (dryRun) {
+          agentPolicies.recordLaunchResult({ launchId: auth.launchId, id: auth.policy.id, actor: policyActor, ok: true, exitCode: 0, durationMs: Date.now() - t0, dryRun: true });
           return JSON.stringify({
             dryRun: true,
             launchId: auth.launchId,
             policyId: auth.policy.id,
             displayName: auth.policy.displayName,
-            executable: auth.resolvedExecutable,
-            cwd: auth.resolvedCwd,
-            args: auth.argv,
+            executable: res.executable,
+            cwd: res.projectDir ?? auth.resolvedCwd,
+            promptTransport: res.promptTransport,
+            stdin: res.stdin,
+            args: res.args,
+            promptChars: res.prompt?.chars,
+            promptSha256: res.prompt?.sha256,
+            warnings: res.warnings ?? [],
             permissionProfile: auth.policy.permissionProfile,
             policyDigest: auth.policy.approval.policyDigest,
           }, null, 2);
         }
-        const res = await runPolicyLaunch({
-          executable: auth.resolvedExecutable,
-          argv: auth.argv,
-          cwd: auth.resolvedCwd,
-          timeoutMs: timeout_ms,
-          signal: ctx?.signal,
+        agentPolicies.recordLaunchStarted?.({ launchId: auth.launchId, id: auth.policy.id, actor: policyActor, runId: res.runId, runDir: res.runDir, promptTransport: res.promptTransport });
+        agentMonitor?.poll?.({ forceEmit: true });
+        return JSON.stringify({
+          launched: true,
+          runId: res.runId,
           launchId: auth.launchId,
           policyId: auth.policy.id,
-        });
-        agentPolicies.recordLaunchResult({
-          launchId: auth.launchId,
-          id: auth.policy.id,
-          actor: policyActor,
-          ok: res.ok,
-          exitCode: res.exitCode,
-          signal: res.signal,
-          durationMs: res.durationMs,
-          error: res.error,
-        });
-        const out = clip((res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : '')).trim() || '(no output)', 16_000);
-        if (!res.ok) throw new Error(`Policy "${auth.policy.id}" launch ${auth.launchId} failed (${res.error ?? `exit ${res.exitCode}`}):\n${out}`);
-        return out;
+          status: res.status,
+          promptTransport: res.promptTransport,
+          warnings: res.warnings ?? [],
+          next: 'The run continues by itself and shows in the running-agents box. Use run_agent_policy with run_id and action "status", "tail" or "stop".',
+        }, null, 2);
       },
     }] : []),
     ...(capabilityRegistry || projectMap ? [{
@@ -1577,7 +1612,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
     }] : []),
     ...(agentMonitor ? [{
       name: 'agent_monitor',
-      description: 'Read-only status, evidence, and attention notifications for running internal Jarvis agents and external AgentOps CLI runs, plus acknowledging notifications. Actions: status (active runs + unread notifications), inspect (detailed evidence/log tail for one agent or run id), ack (acknowledge one notification event_id, one agent id, or all: true).',
+      description: 'Status, evidence, and attention notifications for running internal Jarvis agents and for the AgentOps sessions Jarvis started (run_agent_policy), plus acknowledging notifications. It never starts or stops anything. Actions: status (active runs + unread notifications), inspect (detailed evidence/log tail for one agent or run id), ack (acknowledge one notification event_id, one agent id, or all: true).',
       parameters: z.object({
         action: z.enum(['status', 'inspect', 'ack']),
         id: z.string().max(120).optional(),

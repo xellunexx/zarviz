@@ -15,6 +15,7 @@ import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLink, checkMcpCall, check
 import { createSelfEditGate } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { createAgentMonitor } from './agentmonitor.mjs';
+import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
@@ -813,26 +814,44 @@ const userName = (() => {
 })();
 
 // Structured, operator-approved local agent CLI policy store (~/Jarvis/Data/agent-policies.json; separate from learned skills).
+// AgentOps is part of Jarvis: the controller's code ships beside this file (./agentops, never written to), and
+// everything it writes lives in Jarvis's own data, ~/Jarvis/Data/agentops (agentops.mjs).
+const AGENTOPS_CODE_ROOT = embeddedAgentOpsRoot();
 const agentPolicies = createAgentPolicyStore({
   dataDir: DATA_DIR,
   home: HOME,
   operatorName: userName,
+  agentOpsRoot: AGENTOPS_CODE_ROOT,
   onChange: () => { if (typeof panel === 'function' && panelOpen) panel(); },
 });
+// Every agent-policy launch goes through this controller, after Jarvis's own safety gate (run_agent_policy).
+const agentOps = createEmbeddedAgentOps({
+  codeRoot: AGENTOPS_CODE_ROOT,
+  dataDir: DATA_DIR,
+  policyStore: agentPolicies,
+  log: (kind, data) => logLine(kind, data),
+});
 
-// Unified running-agents monitor & notification lane: tracks internal Jarvis agents + read-only external AgentOps runs.
+// Unified running-agents monitor & notification lane: internal Jarvis agents + Jarvis's own AgentOps sessions.
 let internalAgentsList = () => [];
-const AGENTOPS_ROOT = process.env.AGENTOPS_ROOT || path.join(HOME, 'agentops');
-const AGENTOPS_RUNS_DIR = process.env.AGENTOPS_RUNS_DIR || path.join(AGENTOPS_ROOT, 'runs');
 let agentMonitorTimer = null;
 const agentMonitor = createAgentMonitor({
-  runsDir: AGENTOPS_RUNS_DIR,
-  agentOpsRoot: AGENTOPS_ROOT,
+  runsDir: agentOps.runsDir,
+  canStopRuns: (runDir) => agentOps.availability().ok && agentOps.ownsRunDir(runDir),
+  // A run still marked in progress whose processes are gone: the controller's status records what happened.
+  onStaleRun: (runId) => { agentOps.status(runId).then(() => agentMonitor.poll({ forceEmit: false })).catch(() => {}); },
   internalAgents: () => internalAgentsList(),
   stateFile: path.join(DATA_DIR, 'agent-monitor-state.json'),
   onUpdate: (snap) => ui({ kind: 'agent_monitor', ...snap }),
   log: (kind, data) => logLine(kind, data),
 });
+// Stop from the running-agents box: the run's own process tree, through the controller, and audited.
+async function stopAgentOpsSession(row) {
+  if (!row || row.source !== 'agentops' || !agentOps.ownsRunDir(row.runDir)) return;
+  const res = await agentOps.stop(row.id);
+  agentPolicies.recordRunAction({ action: 'stop', runId: row.id, actor: 'operator_ui', ok: res.ok, detail: res.ok ? (res.noop ? `no-op: ${res.status}` : `stopped via ${res.mechanism ?? 'controller'}`) : res.error });
+  agentMonitor.poll({ forceEmit: true });
+}
 
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
@@ -869,7 +888,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
-  agentPolicies, agentMonitor, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, agentOps, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -3553,12 +3572,19 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // An output box's Cancel and Copy, and the opacity and thought-process settings (uiwire.mjs).
   else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
-  else if (m.type === 'agent_stop') agents.stop(String(m.id));
+  else if (m.type === 'agent_stop') {
+    // A Jarvis AgentOps session is stopped through its controller; an internal agent by agents.mjs. Which one a row
+    // is comes from the monitor's own scan, not from the message.
+    const row = m.source === 'agentops' ? agentMonitor.inspectAgent(String(m.id)) : null;
+    if (row?.source === 'agentops') stopAgentOpsSession(row).catch((e) => console.error('agentops stop', e?.message ?? e));
+    else agents.stop(String(m.id));
+  }
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true);
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
-  // Running-agents monitor & notification lane: ack alerts, refresh, and safely open HTML dashboard or run folder.
+  // Running-agents monitor & notification lane: ack alerts, refresh, and open a session's run folder. It never
+  // opens a web page or a browser: the sessions are shown in Jarvis's own box.
   else if (m.type === 'agent_monitor_ack') {
     agentMonitor.acknowledge({ id: m.id ? String(m.id) : null, agentId: m.agentId ? String(m.agentId) : null, all: m.all === true });
   } else if (m.type === 'agent_monitor_refresh') {
@@ -3568,11 +3594,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const resolved = agentMonitor.resolveOpenTarget({ kind: reqKind, id: m.id ? String(m.id) : null });
     if (resolved?.error) {
       logLine('agent_monitor_open', { kind: reqKind, ok: false, error: resolved.error });
-    } else if (resolved?.kind === 'url') {
-      const v = checkLink(resolved.target);
-      if (v.level === SAFE) { openUrl(resolved.target); logLine('agent_monitor_open', { kind: reqKind, mode: 'url', ok: true }); }
-      else logLine('agent_monitor_open', { kind: reqKind, mode: 'url', ok: false, blocked: true });
-    } else if (resolved?.target) {
+    } else if (resolved?.kind === 'folder' && resolved.target) {
       const v = checkOpen(resolved.target, HOME);
       if (v.level === SAFE) {
         const p = resolved.target;
@@ -3697,7 +3719,7 @@ if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() =>
 // News from background agents (done, couldn't finish, waiting for a yes): one system turn for all of it, only when
 // the chat is free and it has been quiet a moment. Ended before this launch: kept for their next message instead.
 setInterval(() => desk.tick(), 1000).unref?.();
-// Read-only poll of external AgentOps runs + internal agent state for the running-agents box & notifications lane.
+// Poll of Jarvis's AgentOps sessions + internal agent state for the running-agents box & notifications lane.
 try { agentMonitor.poll({ forceEmit: false }); } catch (e) { console.error('agent_monitor', e?.message ?? e); }
 agentMonitorTimer = setInterval(() => {
   try { agentMonitor.poll(); } catch (e) { console.error('agent_monitor', e?.message ?? e); }
