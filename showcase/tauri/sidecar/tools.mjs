@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { approvalChoices, formatApprovalPrompt } from './selfedit.mjs';
+import { PERMISSION_PROFILES, executePolicyLaunch, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
@@ -24,7 +25,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
-export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'run_command', 'search_files', 'list_windows', 'holo_spawn', 'holo_inspect']);
+export const SLOW_TOOLS = new Set(['web_search', 'web_fetch', 'see_photo', 'take_screenshot', 'read_window', 'act_in_app', 'run_command', 'run_agent_policy', 'search_files', 'list_windows', 'holo_spawn', 'holo_inspect']);
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -265,7 +266,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -360,12 +361,35 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
   }
-  // Anti-self-approval: while a self-edit approval prompt is open, refuse all UI automation (click/type)
-  // so the agent can never drive its own approval UI.
+  // Anti-self-approval: while a self-edit or agent-policy approval prompt is open, refuse all UI automation
+  // (click/type) so the agent can never drive its own approval UI.
+  let pendingPolicyConfirm = false;
   function ensureNoPendingApproval() {
-    if (selfEditGate?.hasPending()) {
+    if (selfEditGate?.hasPending() || agentPolicies?.hasPending?.() || pendingPolicyConfirm) {
       throw new Error('Blocked for safety: an operator approval prompt is waiting for human input. Never click or type to approve your own edit.');
     }
+  }
+  // Trusted operator approval for agent-automation policy creation, replacement, import, or deletion.
+  // Never bypassed by `skipAllow`; always requires explicit trusted operator UI input (`trusted: true`).
+  async function requestPolicyApproval(req, ctx) {
+    const { choices, choiceValues } = policyApprovalChoices(req);
+    let ans = null;
+    try {
+      ans = await ask({ placeholder: formatPolicyApprovalPrompt(req), choices, choiceValues, trustedOnly: true }, ctx?.signal);
+    } catch (e) {
+      agentPolicies.cancelApproval(req.id, 'error');
+      throw e;
+    }
+    if (ans == null) {
+      agentPolicies.cancelApproval(req.id, 'cancelled');
+      throw new Error(`${userName} did not approve this agent policy change.`);
+    }
+    const decision = typeof ans === 'object' ? ans.text : String(ans);
+    const trusted = typeof ans === 'object' && ans.trusted === true;
+    const res = agentPolicies.resolveApproval({ id: req.id, decision, trusted });
+    if (!res.ok) throw new Error(`Blocked for safety: ${res.error}`);
+    if (!res.approved) throw new Error(`${userName} denied this agent policy change.`);
+    return res;
   }
   // Operator-controlled approval for Jarvis self_write mutations (`selfedit.mjs`).
   // Never bypassed by `skipAllow`; always requires explicit trusted operator UI input (`trusted: true`).
@@ -1311,6 +1335,223 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         return grant.scope === 'session'
           ? `Approved for session under ${grant.scopeRoot} until ${exp} (grant ${grant.id}; excludes safety-policy files).`
           : `Approved once-only for ${grant.files.join(', ')} until ${exp} (grant ${grant.id}${grant.policyEdit ? '; policy edit — all grants revoke immediately after applying' : ''}).`;
+      },
+    }] : []),
+    ...(agentPolicies ? [{
+      name: 'agent_policy',
+      description: 'Manage structured, machine-local operator policies for local agent CLI automation (stored as validated JSON under ~/Jarvis/Data/agent-policies.json, separate from learned skills). Actions: list (list approved policies), get (read one policy by id), save (create/replace a policy; always requires trusted human operator UI approval), delete (remove a policy; requires trusted approval), import_agentops (preview an external AgentOps policies.json when id is omitted, or import one validated entry by id through trusted operator approval). External files are never trusted without validation and fresh operator approval.',
+      parameters: z.object({
+        action: z.enum(['list', 'get', 'save', 'delete', 'import_agentops']),
+        id: z.string().max(64).optional(),
+        display_name: z.string().max(120).optional(),
+        executable: z.string().max(500).optional(),
+        model: z.string().max(120).optional(),
+        fallback_model: z.string().max(120).optional(),
+        effort: z.string().max(32).optional(),
+        permission_profile: z.enum(PERMISSION_PROFILES).optional(),
+        prefix_args: z.array(z.string().max(500)).max(20).optional(),
+        fixed_args: z.array(z.string().max(500)).max(40).optional(),
+        scope_note: z.string().max(400).optional(),
+        notes: z.string().max(400).optional(),
+        test_only: z.boolean().optional(),
+        source_path: z.string().max(500).optional(),
+        reason: z.string().max(240).optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async (args, ctx) => {
+        if (args.action === 'list') {
+          const list = agentPolicies.listPolicies();
+          if (!list.length) return 'No operator-approved local agent CLI policies are saved yet.';
+          return JSON.stringify(list.map((p) => ({
+            id: p.id,
+            displayName: p.displayName,
+            executable: p.executable,
+            model: p.model,
+            fallbackModel: p.fallbackModel,
+            effort: p.effort,
+            permissionProfile: p.permissionProfile,
+            highAutomation: p.approval.highAutomation,
+            scopeNote: p.scopeNote,
+            testOnly: p.testOnly,
+            approvedBy: p.approval.approvedBy,
+            approvedAt: p.approval.approvedAt,
+            updatedAt: p.updatedAt,
+          })), null, 2);
+        }
+        if (args.action === 'get') {
+          if (!args.id) throw new Error('id is required for action "get".');
+          const p = agentPolicies.getPolicy(args.id);
+          if (!p) throw new Error(`No approved agent policy found with id "${args.id}".`);
+          return JSON.stringify(p, null, 2);
+        }
+        if (!allowPolicyMutate) {
+          throw new Error('Blocked for safety: only the interactive operator chat can create, update, import, or delete agent-automation policies.');
+        }
+        if (args.action === 'save') {
+          const policyInput = {
+            id: args.id,
+            displayName: args.display_name,
+            executable: args.executable,
+            model: args.model ? args.model : null,
+            fallbackModel: args.fallback_model ? args.fallback_model : null,
+            effort: args.effort ? args.effort : null,
+            permissionProfile: args.permission_profile,
+            prefixArgs: args.prefix_args ?? [],
+            fixedArgs: args.fixed_args,
+            scopeNote: args.scope_note,
+            notes: args.notes ?? '',
+            testOnly: args.test_only ?? false,
+          };
+          const prep = agentPolicies.prepareSave({ policy: policyInput, reason: args.reason, source: 'agent_policy_tool' });
+          if (!prep.ok) throw new Error(`Invalid agent policy: ${prep.error}`);
+          const res = await requestPolicyApproval(prep.request, ctx);
+          return `${res.created ? 'Saved' : 'Updated'} operator-approved agent policy "${res.policy.id}" (${res.policy.displayName}, profile=${res.policy.permissionProfile}, digest=${res.policy.approval.policyDigest.slice(0, 19)}…).`;
+        }
+        if (args.action === 'delete') {
+          if (!args.id) throw new Error('id is required for action "delete".');
+          const prep = agentPolicies.prepareDelete({ id: args.id, reason: args.reason, source: 'agent_policy_tool' });
+          if (!prep.ok) throw new Error(prep.error);
+          await requestPolicyApproval(prep.request, ctx);
+          return `Deleted agent policy "${args.id}".`;
+        }
+        if (args.action === 'import_agentops') {
+          if (!args.source_path) throw new Error('source_path is required for action "import_agentops".');
+          const filePath = at(args.source_path);
+          if (!args.id) {
+            const inspected = agentPolicies.inspectAgentOpsRegistry(filePath);
+            if (!inspected.ok) throw new Error(inspected.error);
+            return JSON.stringify({
+              sourcePath: inspected.sourcePath,
+              trusted: false,
+              note: 'Preview only. Pass id with action="import_agentops" to validate and request trusted operator approval.',
+              candidates: inspected.candidates.map((c) => ({
+                id: c.id, displayName: c.displayName, executable: c.executable,
+                model: c.model, effort: c.effort, permissionProfile: c.permissionProfile, highAutomation: c.highAutomation,
+              })),
+              invalid: inspected.invalid,
+            }, null, 2);
+          }
+          const prep = agentPolicies.prepareImportFromAgentOps({ filePath, agentId: args.id, reason: args.reason });
+          if (!prep.ok) throw new Error(prep.error);
+          const res = await requestPolicyApproval(prep.request, ctx);
+          return `Imported and approved agent policy "${res.policy.id}" from ${res.policy.importedFrom} (profile=${res.policy.permissionProfile}, digest=${res.policy.approval.policyDigest.slice(0, 19)}…).`;
+        }
+        throw new Error(`Unknown agent_policy action "${args.action}".`);
+      },
+    }, {
+      name: 'run_agent_policy',
+      description: 'Launch an operator-approved local agent CLI policy directly with its fixed argument array (no shell quoting) in a validated local project folder. Routine local launches run without repeated confirmation and record full audit evidence. Never overrides project folder gates, sacred/read-only paths, secrets protections, destructive-command blocks, or remote/VM approval requirements. Set dry_run: true to preview the validated argv without executing.',
+      parameters: z.object({
+        id: z.string().min(1).max(64),
+        cwd: z.string().min(1).max(500),
+        prompt: z.string().min(1).max(64_000),
+        dry_run: z.boolean().optional(),
+        timeout_ms: z.number().int().min(1000).max(600_000).optional(),
+        require_confirm: z.boolean().optional(),
+      }),
+      executionMode: 'sequential',
+      timeoutMs: 610_000,
+      execute: async ({ id, cwd: givenCwd, prompt, dry_run = false, timeout_ms, require_confirm = false }, ctx) => {
+        if (!allowActions()) throw new Error(actionsOff);
+        const resolvedTarget = at(givenCwd);
+        let auth = agentPolicies.authorizeLaunch({
+          id,
+          cwd: resolvedTarget,
+          prompt,
+          readOnly: readOnly(),
+          actor: policyActor,
+          dryRun: !!dry_run,
+          requireConfirm: !!require_confirm,
+        });
+        if (auth.confirmRequired) {
+          if (!policyConfirmInteractive) {
+            throw new Error(`Blocked for safety: ${auth.reason} Non-interactive workers cannot approve boundary-crossing launches.`);
+          }
+          let ans = null;
+          pendingPolicyConfirm = true;
+          try {
+            ans = await ask({
+              placeholder: `POLICY BOUNDARY CONFIRMATION\nPolicy: ${id}\nFolder: ${auth.resolvedCwd}\nReason: ${auth.reason}`,
+              choices: ['Run once', 'Deny'],
+              choiceValues: ['approve', 'deny'],
+              trustedOnly: true,
+            }, ctx?.signal);
+          } finally {
+            pendingPolicyConfirm = false;
+          }
+          const decision = typeof ans === 'object' && ans !== null ? ans.text : String(ans ?? '');
+          const trusted = typeof ans === 'object' && ans !== null && ans.trusted === true;
+          if (decision !== 'approve') {
+            agentPolicies.authorizeLaunch({
+              id,
+              cwd: resolvedTarget,
+              prompt,
+              readOnly: readOnly(),
+              actor: policyActor,
+              dryRun: !!dry_run,
+              requireConfirm: !!require_confirm,
+              confirmed: false,
+              confirmedTrusted: 'denied',
+            });
+            throw new Error(`${userName} denied this boundary-crossing policy launch.`);
+          }
+          auth = agentPolicies.authorizeLaunch({
+            id,
+            cwd: resolvedTarget,
+            prompt,
+            readOnly: readOnly(),
+            actor: policyActor,
+            dryRun: !!dry_run,
+            requireConfirm: !!require_confirm,
+            confirmed: true,
+            confirmedTrusted: trusted,
+          });
+        }
+        if (!auth.ok) throw new Error(`Blocked for safety: ${auth.reason}`);
+        if (dry_run) {
+          agentPolicies.recordLaunchResult({
+            launchId: auth.launchId,
+            id: auth.policy.id,
+            actor: policyActor,
+            ok: true,
+            exitCode: 0,
+            durationMs: 0,
+            dryRun: true,
+          });
+          return JSON.stringify({
+            dryRun: true,
+            launchId: auth.launchId,
+            policyId: auth.policy.id,
+            displayName: auth.policy.displayName,
+            executable: auth.resolvedExecutable,
+            cwd: auth.resolvedCwd,
+            args: auth.argv,
+            permissionProfile: auth.policy.permissionProfile,
+            policyDigest: auth.policy.approval.policyDigest,
+          }, null, 2);
+        }
+        const res = await runPolicyLaunch({
+          executable: auth.resolvedExecutable,
+          argv: auth.argv,
+          cwd: auth.resolvedCwd,
+          timeoutMs: timeout_ms,
+          signal: ctx?.signal,
+          launchId: auth.launchId,
+          policyId: auth.policy.id,
+        });
+        agentPolicies.recordLaunchResult({
+          launchId: auth.launchId,
+          id: auth.policy.id,
+          actor: policyActor,
+          ok: res.ok,
+          exitCode: res.exitCode,
+          signal: res.signal,
+          durationMs: res.durationMs,
+          error: res.error,
+        });
+        const out = clip((res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : '')).trim() || '(no output)', 16_000);
+        if (!res.ok) throw new Error(`Policy "${auth.policy.id}" launch ${auth.launchId} failed (${res.error ?? `exit ${res.exitCode}`}):\n${out}`);
+        return out;
       },
     }] : []),
     ...(capabilityRegistry || projectMap ? [{

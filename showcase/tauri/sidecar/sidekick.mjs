@@ -13,6 +13,7 @@ import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createSelfEditGate } from './selfedit.mjs';
+import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
@@ -810,6 +811,14 @@ const userName = (() => {
   return os.userInfo().username;
 })();
 
+// Structured, operator-approved local agent CLI policy store (~/Jarvis/Data/agent-policies.json; separate from learned skills).
+const agentPolicies = createAgentPolicyStore({
+  dataDir: DATA_DIR,
+  home: HOME,
+  operatorName: userName,
+  onChange: () => { if (typeof panel === 'function' && panelOpen) panel(); },
+});
+
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
@@ -845,6 +854,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
+  agentPolicies, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -876,6 +886,7 @@ const agents = createAgents({
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
+    agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile },
     // { ok, error }: the box that asked shows how it went (agents.mjs answerOpen). A failure used to be dropped here.
     open: (p) => (process.platform === 'win32'
       ? winOpen(p).then((r) => ({ ok: !r.err, error: r.err ? (r.stderr.trim() || String(r.err.message ?? r.err)).slice(0, 200) : null }))
@@ -968,6 +979,8 @@ function anim(name, args = {}) {
     case 'edit_file': return { tool: 'write', variant: 'edit', label: 'editing', detail: base(args.path) };
     case 'write_file': { const edit = existsSync(expand(args.path ?? '')); return { tool: 'write', variant: edit ? 'edit' : 'create', label: edit ? 'editing' : 'creating', detail: base(args.path) }; }
     case 'request_self_edit_approval': return { tool: 'write', variant: 'edit', label: 'requesting approval', detail: 'in-house edit' };
+    case 'agent_policy': return { tool: args.action === 'list' || args.action === 'get' ? 'read' : 'write', variant: args.action === 'list' || args.action === 'get' ? 'search' : 'edit', label: args.action === 'list' || args.action === 'get' ? 'checking' : 'updating', detail: args.id ? `policy ${String(args.id).slice(0, 24)}` : 'agent policies' };
+    case 'run_agent_policy': return { tool: 'run', variant: 'progress', label: args.dry_run ? 'checking' : 'running', detail: `policy ${String(args.id ?? '').slice(0, 28)}` };
     case 'local_lookup': return { tool: 'read', variant: 'search', label: 'checking', detail: String(args.query || args.section || 'local tools').slice(0, 24) };
     case 'run_command': return { tool: 'run', variant: 'progress', label: 'running', detail: String(args.command).slice(0, 40) };
     case 'web_fetch': return { tool: 'web', variant: 'fetch', label: 'reading', detail: host(args.url) };
@@ -1049,11 +1062,13 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const facts = pickFacts(context, 40), total = listFacts().length;
   if (!live) lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText(), linkedTools = mcp.toolIndexText();
+  const approvedPolicies = agentPolicies.promptSummary();
   const se = selfEditGate.status();
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
+  const policyLine = approvedPolicies ? `\n- Approved local agent CLI policies (run_agent_policy runs routine local launches without re-asking; agent_policy manages via trusted approval):\n${approvedPolicies}` : '';
   const turn = `Live state (current as of this moment):
 ${frontNow ? `${frontNow}\n` : ''}${windowsLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
-${selfEditLine}
+${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
@@ -1068,7 +1083,7 @@ const localContextBlock = () => {
   const cap = capabilities.promptSummary();
   if (!pm && !cap) return '';
   return `\n\nJarvis self-access & local tool cache (use local_lookup for full details or refresh:true — do not scan the filesystem to rediscover known tools or Jarvis paths):\n`
-    + `For Jarvis diagnostics (logs, crash dumps, PDBs, source inspection, git status/diff), use read_file (with tail_lines for logs), find_files, search_files, local_lookup, or read-only run_command directly. Never bypass safety.mjs or approve your own edits. For any in-house edit to Jarvis files, prepare a plan with request_self_edit_approval or pass reason/test_command/rollback to edit_file/write_file so the human operator approves explicitly.\n`
+    + `For Jarvis diagnostics (logs, crash dumps, PDBs, source inspection, git status/diff), use read_file (with tail_lines for logs), find_files, search_files, local_lookup, or read-only run_command directly. Never bypass safety.mjs or approve your own edits. For any in-house edit to Jarvis files, prepare a plan with request_self_edit_approval or pass reason/test_command/rollback to edit_file/write_file so the human operator approves explicitly. Local agent CLI automation configs belong in the structured operator policy lane (agent_policy / run_agent_policy), never in learned skills.\n`
     + [pm, cap].filter(Boolean).join('\n');
 };
 // The second brain's part (its path, how to use it, its AGENTS.md capped) goes last, so the rest stays the same.

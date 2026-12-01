@@ -25,7 +25,7 @@ const returnsOf = (a) => (RETURNS.includes(a?.returns) ? a.returns : DEFAULT_RET
 // Every type works with files, commands and the web; the screen and the user's lists stay the chat's. The operator is
 // the exception: a long task in other apps, handed over from a Live call, with the chat's own screen tools (their
 // allowActions and Allow prompts come with them, through agentrun.mjs) and nothing else.
-const WORK_TOOLS = ['read_file', 'list_files', 'find_files', 'search_files', 'edit_file', 'write_file', 'run_command', 'web_search', 'web_fetch'];
+const WORK_TOOLS = ['read_file', 'list_files', 'find_files', 'search_files', 'edit_file', 'write_file', 'run_command', 'agent_policy', 'run_agent_policy', 'web_search', 'web_fetch'];
 export const OPERATOR_TOOLS = ['take_screenshot', 'list_windows', 'read_window', 'act_in_app', 'open'];
 // claude_code works with Claude Code's own tools; of Jarvis's it gets only plan and finish (agentrun.mjs).
 export const TYPE_TOOLS = { maker: WORK_TOOLS, researcher: WORK_TOOLS, organizer: WORK_TOOLS, operator: OPERATOR_TOOLS, claude_code: [] };
@@ -277,7 +277,7 @@ const LIMITS = { running: 3, local: 1, workMs: 30 * 60_000, turns: 80, beatMs: 6
 const CLAUDE_CODE_LIMITS = { ...LIMITS, workMs: 2 * 3600_000, turns: Infinity, stuckMs: 15 * 60_000 };
 const limitsOf = (a) => (a?.type === 'claude_code' ? CLAUDE_CODE_LIMITS : LIMITS);
 const minutes = (ms) => (ms >= 3600_000 ? `${ms / 3600_000} hour${ms === 3600_000 ? '' : 's'}` : `${ms / 60_000} minutes`);
-const GLYPH = { act_in_app: 'gear', read_window: 'eye', take_screenshot: 'eye', list_windows: 'eye', write_file: 'pen', web_fetch: 'lens', web_search: 'lens', run_command: 'gear', read_file: 'eye', list_files: 'eye', search_files: 'eye' };
+const GLYPH = { act_in_app: 'gear', read_window: 'eye', take_screenshot: 'eye', list_windows: 'eye', write_file: 'pen', web_fetch: 'lens', web_search: 'lens', run_command: 'gear', run_agent_policy: 'gear', agent_policy: 'eye', read_file: 'eye', list_files: 'eye', search_files: 'eye' };
 const IMAGE = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const one = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
@@ -414,7 +414,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const content = images.length ? [{ type: 'text', text }, ...images] : text;
     await saveState(a);
     agents.set(a.id, a);
-    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns }, model: md, content });
+    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns, ...(config.agentPolicies ? { agentPolicies: config.agentPolicies } : {}) }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
     return a;

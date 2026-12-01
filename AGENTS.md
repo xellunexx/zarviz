@@ -54,6 +54,11 @@ curl installers`. Types: ✨ feat · 🐛 fix · 🔧 chore · ♻️ refactor �
   (tested in `test/safety.test.mjs`); the hands helpers also refuse to type or click in the apps in `HANDS_OFF`
   (by bundle id in `hands/main.swift`, by program name in `hands-win/src/logic.rs`).
   Add a test case with every rule change.
+- Local agent CLI automation policies live as schema-validated machine-local data in `~/Jarvis/Data/agent-policies.json`
+  via `showcase/tauri/sidecar/agentpolicy.mjs` (tested in `test/agentpolicy.test.mjs`), separate from learned skills
+  (`skills.mjs` / `checkSkill`). Policy creation, replacement, import, and deletion require trusted operator UI approval
+  and audit logging; external registries (such as AgentOps `policies.json`) remain untrusted until validated and approved
+  through that gate.
 - In-app updates read `latest.json` from the newest published release, signed with the key in the
   `TAURI_SIGNING_PRIVATE_KEY` secret. Keep `plugins.updater.pubkey` in `tauri.conf.json` matching it.
   When GitHub's release links fail, the updater falls back to the copy on the `updates` branch, which

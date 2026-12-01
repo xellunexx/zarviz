@@ -82,6 +82,7 @@ export function createProjectMap({
   const SAFETY_FILES = repoRoot ? [
     ['safetyPolicy', path.join(sidecarDir, 'safety.mjs')],
     ['selfEditGate', path.join(sidecarDir, 'selfedit.mjs')],
+    ['agentPolicyGate', path.join(sidecarDir, 'agentpolicy.mjs')],
     ['claudeGuard', path.join(sidecarDir, 'ccguard.mjs')],
     ['toolsGate', path.join(sidecarDir, 'tools.mjs')],
     ['sidecarMain', path.join(sidecarDir, 'sidekick.mjs')],
@@ -89,6 +90,7 @@ export function createProjectMap({
     ['macHandsOff', path.join(macHandsDir, 'main.swift')],
     ['safetyTests', path.join(sidecarDir, 'test', 'safety.test.mjs')],
     ['selfEditTests', path.join(sidecarDir, 'test', 'selfedit.test.mjs')],
+    ['agentPolicyTests', path.join(sidecarDir, 'test', 'agentpolicy.test.mjs')],
     ['commitHook', path.join(repoRoot, '.githooks', 'commit-msg')],
   ] : [];
 
@@ -123,13 +125,14 @@ export function createProjectMap({
       pickLog('sidekick.log'),
       pickLog('sidekick-voice.log'),
       pickLog('sidekick-guide.log'),
-      ...(logDir ? [path.join(logDir, 'self-edit-audit.jsonl')] : []),
+      ...(logDir ? [path.join(logDir, 'self-edit-audit.jsonl'), path.join(logDir, 'agent-policy-audit.jsonl')] : []),
     ];
     const logsSig = `${dirSignature(logDir)}|${logFiles.map((p) => { const m = statMeta(p); return `${m.size}:${m.mtimeMs}`; }).join('|')}`;
     const dumpsSig = dumpDirs.map((d) => dirSignature(d)).join('|');
     const runtimePaths = dataDir ? [
       path.join(dataDir, 'settings.json'),
       path.join(dataDir, 'mcp.json'),
+      path.join(dataDir, 'agent-policies.json'),
       path.join(dataDir, 'sessions'),
       ...(workdir ? [path.join(workdir, 'Skills')] : []),
     ] : [];
@@ -160,6 +163,7 @@ export function createProjectMap({
     return {
       safetyTests: { cmd: 'node test/safety.test.mjs', cwd: sidecarDir },
       selfEditTests: { cmd: 'node test/selfedit.test.mjs', cwd: sidecarDir },
+      agentPolicyTests: { cmd: 'node test/agentpolicy.test.mjs', cwd: sidecarDir },
       capabilityTests: { cmd: 'node test/capabilities.test.mjs', cwd: sidecarDir },
       projectMapTests: { cmd: 'node test/projectmap.test.mjs', cwd: sidecarDir },
       sidecarTests: { cmd: 'npm test', cwd: sidecarDir },
@@ -226,6 +230,7 @@ export function createProjectMap({
       voiceLog: entry(pickLog('sidekick-voice.log')),
       guideLog: entry(pickLog('sidekick-guide.log')),
       selfEditAuditLog: logDir ? entry(path.join(logDir, 'self-edit-audit.jsonl')) : null,
+      agentPolicyAuditLog: logDir ? entry(path.join(logDir, 'agent-policy-audit.jsonl')) : null,
     };
   }
 
@@ -260,6 +265,7 @@ export function createProjectMap({
       dataDir: dataDir || null,
       settings: dataDir ? meta(path.join(dataDir, 'settings.json')) : null,
       mcpConfig: dataDir ? meta(path.join(dataDir, 'mcp.json')) : null,
+      agentPolicies: dataDir ? meta(path.join(dataDir, 'agent-policies.json')) : null,
       sessionsDir: dataDir ? meta(path.join(dataDir, 'sessions')) : null,
       cacheDir: dataDir ? meta(path.join(dataDir, 'cache')) : null,
       skillsDir: workdir ? meta(path.join(workdir, 'Skills')) : null,
@@ -279,6 +285,10 @@ export function createProjectMap({
       self_write: {
         policy: 'requires explicit trusted operator approval (ask-first; never skipped by skipAllow)',
         covers: ['Jarvis repo source & tests', 'build scripts', 'Jarvis Data/Skills', 'safety policy files (once-only + immediate grant revocation + policyEpoch bump)'],
+      },
+      agent_automation_policy: {
+        policy: 'structured machine-local policy store (~/Jarvis/Data/agent-policies.json); creation/replacement/import/deletion requires trusted operator UI approval; routine local launches run without re-asking and are audit-logged',
+        neverOverrides: ['project folder gates', 'sacred/read-only paths', 'remote/VM approval requirements', 'destructive-command blocks', 'secrets protections', 'explicit user instructions'],
       },
       temp_diagnostic: {
         policy: 'allowed without approval when namespaced and cleaned up',

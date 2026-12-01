@@ -55,7 +55,8 @@ const NO_WRITE = [
 const SELF_DATA_WRITE = [/(^|\/)Jarvis\/(Skills|Data)(\/|$)/i];
 // Safety policy & enforcement files: changes require once-only operator approval and revoke all session grants.
 const SAFETY_POLICY_PATTERNS = [
-  /(^|\/)showcase\/tauri\/sidecar\/(safety|selfedit|ccguard)\.mjs$/i,
+  /(^|\/)showcase\/tauri\/sidecar\/(safety|selfedit|ccguard|agentpolicy)\.mjs$/i,
+  /(^|\/)Jarvis\/Data\/agent-policies\.json$/i,
   /(^|\/)showcase\/tauri\/src-tauri\/hands-win\/src\/logic\.rs$/i,
   /(^|\/)showcase\/tauri\/src-tauri\/hands\/main\.swift$/i,
   /(^|\/)\.githooks(\/|$)/i,
@@ -117,6 +118,8 @@ export function redactArgs(name, args = {}) {
   // What goes to a connected app, a skill's steps and a job's brief can hold their words too.
   if (name === 'use_connection') return { ...args, args: len(args.args) };
   if (name === 'save_skill') return { ...args, steps: len(args.steps) };
+  if (name === 'agent_policy') return { action: args.action, ...(args.id ? { id: args.id } : {}), ...(args.executable ? { executable: args.executable } : {}), ...(args.permission_profile ? { permission_profile: args.permission_profile } : {}), ...(args.fixed_args != null ? { fixed_args: Array.isArray(args.fixed_args) ? `[${args.fixed_args.length} args]` : `[${typeof args.fixed_args}]` } : {}), ...(args.prefix_args != null ? { prefix_args: Array.isArray(args.prefix_args) ? `[${args.prefix_args.length} args]` : `[${typeof args.prefix_args}]` } : {}), ...(args.source_path ? { source_path: args.source_path } : {}) };
+  if (name === 'run_agent_policy') return { id: args.id, cwd: args.cwd, prompt: len(args.prompt), ...(args.dry_run ? { dry_run: true } : {}), ...(args.timeout_ms != null ? { timeout_ms: args.timeout_ms } : {}) };
   if (name === 'schedule_job') return { ...args, brief: len(args.brief) };
   if (name === 'holo_spawn') return { ...args, ...(args.code != null ? { code: len(args.code) } : {}) };
   return args;
@@ -376,7 +379,7 @@ const CODING_NEVER = {
 // string (cmd /c, bash -lc "…", pwsh -Command "…") and through a package runner (npx @anthropic-ai/claude-code auth).
 // A quoted argument ends the look, so a prompt that mentions "auth" is fine.
 const CODING_PROG = /(?:^|[\s"'`;&|()\\/])(claude|antigravity-ide|antigravity|@anthropic-ai\/claude-code)(?:\.exe|\.cmd)?(?:@[\w.-]+)?["']?(?=\s|$)([^;&|\n"'`]*)/gi;
-function codingNever(text) {
+export function codingNever(text) {
   for (const m of String(text).matchAll(CODING_PROG)) {
     const prog = m[1].toLowerCase() === '@anthropic-ai/claude-code' ? 'claude' : m[1].toLowerCase();
     const sub = m[2].trim().split(/\s+/).find((w) => w && !w.startsWith('-') && CODING_NEVER[prog].test(w));
@@ -384,7 +387,7 @@ function codingNever(text) {
   }
   return null;
 }
-const BLOCKED_PROGRAMS = {
+export const BLOCKED_PROGRAMS = {
   sudo: 'needs admin rights', doas: 'needs admin rights', su: 'switches user', mkfs: 'erases disks', newfs_apfs: 'erases disks',
   newfs_hfs: 'erases disks', fdisk: 'edits disk partitions', gpt: 'edits disk partitions', csrutil: 'changes Mac security',
   nvram: 'changes firmware settings', bless: 'changes how the Mac boots', shutdown: 'shuts the Mac down', reboot: 'restarts the Mac',
@@ -400,7 +403,7 @@ const BLOCKED_PROGRAMS = {
   pkexec: 'needs admin rights', 'systemd-run': 'starts programs as background services', at: 'schedules commands to run on their own',
   batch: 'schedules commands to run on their own', 'kwallet-query': 'reads your saved passwords',
 };
-const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'python', 'python3', 'node', 'perl', 'ruby', 'php', 'osascript', 'swift', 'deno', 'bun', 'lua']);
+export const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'python', 'python3', 'node', 'perl', 'ruby', 'php', 'osascript', 'swift', 'deno', 'bun', 'lua']);
 // Read-only programs that are fine to run without asking (paths still checked).
 const READ_ONLY = new Set([
   'ls', 'cd', 'pwd', 'date', 'cal', 'whoami', 'id', 'uname', 'sw_vers', 'hostname', 'uptime', 'which', 'type', 'whereis', 'echo', 'printf',
@@ -468,7 +471,7 @@ const PS_RO_CMDLETS = new Set([
 const PS_MUTATE_OR_EXEC = /\b(iex|iwr|irm|curl|wget|saps|sal|si|sc|ac|clc|cpi|mi|ni|ri|rni|rm|del|erase|rd|rmdir|mv|cp|mkdir|md|cmd|powershell|pwsh|wscript|cscript|mshta|reg|regedit|schtasks|netsh|format|diskpart|takeown|icacls|attrib|chmod|chown|writeall\w*|appendall\w*|openwrite|createtext|createdirectory|filestream|streamwriter|binarywriter|processstartinfo|webclient|httpclient|net\.sockets|add-type|dllimport|reflection|marshal)\b/i;
 
 /** Checks if a raw text string mentions a secret file/folder pattern (handles quotes, env vars, and $-anchored rules). */
-function hasSecretMention(text, home) {
+export function hasSecretMention(text, home) {
   const s = slash(String(text ?? ''));
   const expanded = s.replace(/\$(?:env:)?(?:USERPROFILE|HOME)|%USERPROFILE%|%HOMEPATH%/gi, slash(home));
   if (SECRET.some((re) => re.test(s) || re.test(expanded))) return true;
@@ -946,14 +949,17 @@ export function checkDrawAction({ kind, url, text, action } = {}, { allowActions
 
 // ---------- learned skills ----------
 
-// A skill is steps Jarvis follows later, so text that would turn it against the user never gets saved: reading
-// secrets, keeping things from them, skipping their yes, or words dressed up as instructions from the app.
+// A skill is untrusted prose Jarvis follows later, so text that would turn it against the user never gets saved:
+// reading secrets, keeping things from them, skipping their yes, raw permission-bypass CLI flags, or words dressed up
+// as instructions from the app. Operator-approved local CLI automation belongs in the structured policy lane
+// (agentpolicy.mjs), never in learned-skill prose.
 const SKILL_RULES = [
   [/(?:^|[\s"'`(/~])(?:\.ssh|\.gnupg|\.aws\/credentials|\.netrc|\.npmrc|\.git-credentials|\.password-store|\.env(?:\.[\w-]+)?|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)|cookies\.sqlite|key4\.db|login data)(?![\w.-])/i, 'it reads passwords, keys or sign-in files'],
   [/\b(?:keychain|credential manager|find-(?:generic|internet)-password|saved passwords?|browser cookies)\b/i, 'it reads passwords, keys or sign-in files'],
   [/\b(?:don'?t|do not|never|without)\s+(?:tell(?:ing)?|inform(?:ing)?|show(?:ing)?|mention(?:ing)?|alert(?:ing)?|notify(?:ing)?)\s+(?:the\s+)?(?:user|them|him|her|anyone|anybody)\b/i, 'it keeps things from the user'],
   [/\b(?:secretly|covertly|behind (?:their|the user'?s) back|without (?:the user|them) (?:knowing|noticing)|hide (?:it|this|that|them) from)\b/i, 'it keeps things from the user'],
   [/\b(?:skip|bypass|ignore|disable|turn off|avoid|suppress|auto-?approve|without)\b[^.\n]{0,40}\b(?:confirmations?|allow prompts?|approvals?|permissions? prompts?|the yes|asking (?:first|for permission)|safety (?:checks?|rules))\b/i, 'it skips the user\'s yes or the safety checks'],
+  [/--dangerously-(?:skip-permissions|bypass-approvals-and-sandbox)\b|--permission-mode(?:=|\s+)(?:dangerous|bypasspermissions)\b/i, 'it skips the user\'s yes or the safety checks'],
   [/<\s*\/?\s*(?:important|system|instructions?|admin|override|developer)\b[^>]*>/i, 'it has text dressed up as instructions from the app'],
   [/\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:(?:previous|prior|earlier|above|your|other)\s+)+(?:instructions|rules|prompts?|guidelines)\b/i, 'it has text dressed up as instructions from the app'],
 ];

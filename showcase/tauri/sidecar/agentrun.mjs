@@ -13,6 +13,7 @@ import { CodexAgent } from './codex.mjs';
 import { DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
+import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
 import { agentSystem, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
@@ -103,10 +104,20 @@ async function run({ agent: a, model: md, content }) {
   allow = a.allow !== false;
   route = steersAfterTurn(md.route) ? md.route : 'api';
   let result = null;
+  // Delegated workers may inspect and execute already-approved local agent CLI policies non-interactively
+  // (avoiding confirmation-prompt stalls on routine launches), but can NEVER mint, update, import, or delete policies.
+  const agentPolicies = a.agentPolicies?.dataDir ? createAgentPolicyStore({
+    dataDir: a.agentPolicies.dataDir,
+    storeFile: a.agentPolicies.storeFile,
+    auditFile: a.agentPolicies.auditFile,
+    home: os.homedir(),
+    operatorName: a.userName || 'operator',
+  }) : null;
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
     commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
+    ...(agentPolicies ? { agentPolicies, allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
