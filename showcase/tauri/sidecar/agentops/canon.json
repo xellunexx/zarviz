@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "about": "Operator canon for agent launches on this machine. Data, not code: agentops-lib.ps1 reads it, and validate, forms, dry-run, launch, the runner and register-lane apply it. Sources: the routing canon of the delegation briefs (2026-12-01) and PATH-STANDARDIZATION.md (2026-12-01).",
+  "routing": {
+    "forbiddenRoutes": [
+      {
+        "provider": "anthropic",
+        "route": "api",
+        "message": "Metered Anthropic API route (provider=anthropic, route=api) is forbidden in all launcher paths."
+      }
+    ],
+    "families": [
+      {
+        "id": "agy",
+        "agentIdPattern": "^(agy|gemini)",
+        "provider": "google",
+        "route": "agy-cli",
+        "model": "gemini-4-neon-xhigh",
+        "effort": "xhigh",
+        "requiredArgs": ["--dangerously-skip-permissions"],
+        "promptArgument": "--print={{PROMPT}}",
+        "removeEnvironment": []
+      },
+      {
+        "id": "devin",
+        "agentIdPattern": "^devin",
+        "provider": "devin",
+        "route": "devin-cli",
+        "model": "swe-2-1-max",
+        "effort": null,
+        "requiredArgs": [],
+        "promptArgument": null,
+        "removeEnvironment": []
+      },
+      {
+        "id": "claude",
+        "agentIdPattern": "^claude",
+        "provider": "anthropic",
+        "route": "claude-cli",
+        "model": null,
+        "effort": null,
+        "requiredArgs": [],
+        "promptArgument": null,
+        "removeEnvironment": [
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN",
+          "ANTHROPIC_BASE_URL",
+          "CLAUDE_CODE_USE_BEDROCK",
+          "CLAUDE_CODE_USE_VERTEX"
+        ]
+      },
+      {
+        "id": "codex",
+        "agentIdPattern": "^codex",
+        "provider": "openai",
+        "route": "codex-cli",
+        "model": null,
+        "effort": null,
+        "requiredArgs": [],
+        "promptArgument": null,
+        "removeEnvironment": []
+      },
+      {
+        "id": "agentops-test",
+        "agentIdPattern": "^agentops-test",
+        "provider": "local",
+        "route": "agentops-test",
+        "model": null,
+        "effort": null,
+        "requiredArgs": [],
+        "promptArgument": null,
+        "removeEnvironment": []
+      }
+    ]
+  },
+  "path": {
+    "about": "Directories put in front of an agent's PATH, in this order, when they exist. Environment variables in %NAME% form are expanded. The nvm entry is the versionless active-node shim, never a versioned install folder.",
+    "prepend": [
+      "C:\\Program Files\\Git\\cmd",
+      "C:\\Program Files\\Git\\bin",
+      "%LOCALAPPDATA%\\Author Software\\nvm",
+      "%LOCALAPPDATA%\\Author Software\\nvm\\.nodejs",
+      "%USERPROFILE%\\.local\\bin",
+      "%USERPROFILE%\\.cargo\\bin",
+      "%APPDATA%\\npm",
+      "C:\\Python312\\Scripts",
+      "C:\\Python312",
+      "C:\\Program Files\\Eclipse Adoptium\\jdk-25.0.5.10002-hotspot\\bin"
+    ],
+    "tools": {
+      "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "bash": "C:\\Program Files\\Git\\bin\\bash.exe",
+      "node": "%LOCALAPPDATA%\\Author Software\\nvm\\.nodejs\\node.exe",
+      "npm": "%LOCALAPPDATA%\\Author Software\\nvm\\.nodejs\\npm.exe",
+      "cargo": "%USERPROFILE%\\.cargo\\bin\\cargo.exe",
+      "rustc": "%USERPROFILE%\\.cargo\\bin\\rustc.exe",
+      "python": "C:\\Python312\\python.exe",
+      "py": "C:\\Windows\\py.exe",
+      "java": "C:\\Program Files\\Eclipse Adoptium\\jdk-25.0.5.10002-hotspot\\bin\\java.exe"
+    }
+  }
+}

@@ -86,59 +86,83 @@ function New-LaneRunId([string]$AgentSlug) {
   return "$clean-$stamp-$rand"
 }
 
-function Resolve-LaneExecutable([string]$AgentId, [string]$Explicit) {
+function Resolve-LaneExecutable([string]$AgentId, [string]$Explicit, [string]$FromForm) {
+  # The executable of a manual lane: the one the caller names, else the one of the agent's launch form
+  # (seed-policies.json), else the agent id looked up as a command. No path is written out in this file.
   if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
     if (Test-Path -LiteralPath $Explicit -PathType Leaf) { return (Resolve-Path -LiteralPath $Explicit).Path }
     $cmd = Get-Command $Explicit -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return [System.IO.Path]::GetFullPath($cmd.Source) }
     throw "Executable not found: $Explicit"
   }
-  $homeDir = [Environment]::GetFolderPath('UserProfile')
-  $candidates = switch ($AgentId.ToLowerInvariant()) {
-    'agy'    { @((Join-Path $homeDir 'AppData\Local\agy\bin\agy.exe'), 'agy.exe', 'agy') }
-    'gemini' { @((Join-Path $homeDir 'AppData\Local\agy\bin\agy.exe'), 'agy.exe', 'agy') }
-    'devin'  { @((Join-Path $homeDir 'AppData\Local\Programs\Devin\resources\app\extensions\windsurf\devin\bin\devin.exe'), 'devin.exe', 'devin') }
-    'claude' { @((Join-Path $homeDir '.local\bin\claude.exe'), 'claude.exe', 'claude') }
-    'codex'  { @((Join-Path $homeDir 'AppData\Roaming\npm\node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'), 'codex.exe', 'codex') }
-    default  { @($AgentId) }
+  if (-not [string]::IsNullOrWhiteSpace($FromForm)) {
+    if (Test-Path -LiteralPath $FromForm -PathType Leaf) { return (Resolve-Path -LiteralPath $FromForm).Path }
+    throw "The executable of the launch form for agent '$AgentId' does not exist: $FromForm. Pass -Executable <path>, or correct seed-policies.json."
   }
-  foreach ($cand in $candidates) {
-    if ([string]::IsNullOrWhiteSpace($cand)) { continue }
-    if (Test-Path -LiteralPath $cand -PathType Leaf) { return (Resolve-Path -LiteralPath $cand).Path }
-    $cmd = Get-Command $cand -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return [System.IO.Path]::GetFullPath($cmd.Source) }
-  }
+  $cmd = Get-Command $AgentId -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($cmd) { return [System.IO.Path]::GetFullPath($cmd.Source) }
   throw "Could not resolve executable for agent '$AgentId'. Pass -Executable <path>."
 }
 
-function Get-CanonDefaults([string]$AgentId, [string]$GivenModel, [string]$GivenEffort, [string]$PromptText, [string]$PromptCopyPath, [string[]]$GivenArgs) {
-  $id = $AgentId.Trim().ToLowerInvariant()
-  $m = $GivenModel
-  $e = $GivenEffort
+function Get-CanonDefaults([string]$AgentId, [string]$GivenModel, [string]$GivenEffort, $Prompt, [string]$PromptCopyPath, [string[]]$GivenArgs, [switch]$ForLaunch) {
+  # Model, effort and - when the caller passes no arguments of its own - the launch form of a manual lane.
+  # No form is written out here. A form is the fixedArgs of the agent's entry in seed-policies.json: the same data,
+  # built by the same function (New-AgentOpsLaunchPlan), as every controller launch. The canon (canon.json) says
+  # which family an agent id belongs to and fixes the model and effort where it has a rule.
+  # For a lane this helper only records (attach, retro) the given model and effort are taken as stated: the record
+  # says what really ran. For a lane it starts (-ForLaunch) they may not contradict the canon.
   $argv = @($GivenArgs | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-  if ($id -ceq 'agy' -or $id -ceq 'gemini') {
-    if ([string]::IsNullOrWhiteSpace($m)) { $m = 'gemini-4-neon-xhigh' }
-    if ([string]::IsNullOrWhiteSpace($e)) { $e = 'xhigh' }
-    if ($argv.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($PromptText)) {
-      $argv = @('--model', $m, '--effort', $e, '--mode', 'auto', '--dangerously-skip-permissions', '--print-timeout', '0', "--print=$PromptText")
-    }
-  } elseif ($id -ceq 'devin') {
-    if ([string]::IsNullOrWhiteSpace($m)) { $m = 'swe-2-1-max' }
-    if ([string]::IsNullOrWhiteSpace($e)) { $e = 'max' }
-    if ($argv.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($PromptCopyPath)) {
-      $argv = @('--print', '--process-model=in-process', '--model', $m, '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false', '--prompt-file', $PromptCopyPath)
-    }
-  } elseif ($id -ceq 'claude') {
-    if ([string]::IsNullOrWhiteSpace($m)) { $m = 'fable' }
-    if ([string]::IsNullOrWhiteSpace($e)) { $e = 'xhigh' }
-    if ($argv.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($PromptText)) {
-      $argv = @('--print', '--model', $m, '--fallback-model', 'opus', '--effort', $e, '--dangerously-skip-permissions', $PromptText)
+  $family = Get-AgentOpsCanonFamily $AgentId
+  $spec = $null
+  if ($family) {
+    $seedPath = Join-Path $Root 'seed-policies.json'
+    if (Test-Path -LiteralPath $seedPath -PathType Leaf) {
+      $seed = Read-AgentOpsJson $seedPath -Strict
+      if ($seed -is [System.Collections.IDictionary] -and $seed['agents'] -is [System.Collections.IDictionary] -and $seed['agents'].Contains([string]$family['id'])) { $spec = $seed['agents'][[string]$family['id']] }
     }
   }
-  return [ordered]@{ model = $m; effort = $e; argv = $argv }
+  $m = $GivenModel
+  $e = $GivenEffort
+  foreach ($source in @($family, $spec)) {
+    if ($source -isnot [System.Collections.IDictionary]) { continue }
+    if ([string]::IsNullOrWhiteSpace($m) -and $source['model'] -is [string]) { $m = $source['model'] }
+    if ([string]::IsNullOrWhiteSpace($e) -and $source['effort'] -is [string]) { $e = $source['effort'] }
+  }
+  $plan = $null
+  $form = $null
+  $note = $null
+  if ($ForLaunch) { $form = 'caller-arguments' }
+  if ($ForLaunch -and $family) {
+    foreach ($pair in @(@('model', $m), @('effort', $e))) {
+      if ($family[$pair[0]] -is [string] -and [string]$pair[1] -cne $family[$pair[0]]) {
+        throw "A '$($family['id'])' lane runs with $($pair[0]) '$($family[$pair[0]])' (canon.json); $($pair[0]) '$($pair[1])' was asked for."
+      }
+    }
+    if ($argv.Count -gt 0) {
+      # Arguments of the caller's own are started as given. Whether they carry what the canon fixes for this family
+      # is checked and put on record: the run then says that its model label is the family's default, not something
+      # this helper saw on the command line.
+      $absent = @(@($family['model']) + @($family['requiredArgs']) | Where-Object { $_ -is [string] -and $_.Length -gt 0 -and $argv -cnotcontains $_ })
+      if ($absent.Count) { $note = "The arguments were supplied by the caller and do not contain $(@($absent | ForEach-Object { "'$_'" }) -join ', '), which the canon fixes for '$($family['id'])' agents; model and effort on this record are that family's defaults, not read from the command line." }
+    } elseif ($spec -is [System.Collections.IDictionary] -and $Prompt) {
+      $plan = New-AgentOpsLaunchPlan -AgentName ([string]$family['id']) -Spec $spec -Prompt $Prompt -PromptFilePath $PromptCopyPath -HostPath $HostPath -Root $Root
+      if ($plan.stdin -cne 'inherited') { throw "The launch form of '$($family['id'])' sends the prompt to the agent's standard input, which this helper does not do. Start it with agentctl.ps1 launch instead." }
+      $argv = @($plan.argv)
+      $form = 'seed-policies.json'
+    }
+  }
+  $formExecutable = $null
+  if ($plan) { $formExecutable = [string]$plan.executable }
+  elseif ($spec -is [System.Collections.IDictionary] -and $spec['executable'] -is [string]) { $formExecutable = $(if ($spec['executable'] -ceq 'pwsh') { $HostPath } else { $spec['executable'] }) }
+  return [ordered]@{ model = $m; effort = $e; argv = $argv; executable = $formExecutable; launchForm = $form; canonNote = $note }
 }
 
 function Invoke-WatchExistingRun([string]$RunDir) {
+  # Records the end of a process this helper did not start. The process is opened by id at once and its creation time
+  # is compared with the one on record, so the handle held from then on is that very process; when it ends, its real
+  # exit code is read through the handle. When the process cannot be opened any more (it ended before the watcher got
+  # there, or it belongs to another account) the exit code is unknown, and that is what gets recorded: a lane is
+  # never called completed on no evidence.
   $meta = Read-AgentOpsRunMeta $RunDir
   $self = [System.Diagnostics.Process]::GetCurrentProcess()
   try {
@@ -147,30 +171,34 @@ function Invoke-WatchExistingRun([string]$RunDir) {
       runnerStartTicks = [string]$self.StartTime.ToFileTimeUtc()
     })
   } catch { }
-  while ($true) {
-    $current = Read-AgentOpsRunMeta $RunDir
-    if (Test-AgentOpsTerminalStatus ([string]$current['status'])) { exit 0 }
-    $st = Get-AgentOpsRunProcessState $current
-    if ($st.child -cne 'match') {
-      $doneFile = Join-Path $RunDir 'DONE.txt'
-      $blockedFile = Join-Path $RunDir 'BLOCKED.txt'
-      $finalStatus = if (Test-Path -LiteralPath $blockedFile -PathType Leaf) {
-        'blocked'
-      } elseif (Test-Path -LiteralPath $doneFile -PathType Leaf) {
-        'completed'
-      } elseif ($st.child -ceq 'reused') {
-        'completed'
-      } else {
-        'completed'
+  $target = $null
+  try {
+    $candidate = [System.Diagnostics.Process]::GetProcessById([int]"$($meta['processId'])")
+    [void]$candidate.SafeHandle
+    if ([string]$candidate.StartTime.ToFileTimeUtc() -ceq [string]$meta['processStartTicks']) { $target = $candidate } else { $candidate.Dispose() }
+  } catch { }
+  $exitCode = $null
+  if ($target) {
+    try {
+      while (-not $target.WaitForExit(500)) {
+        # Someone else may finish the run meanwhile (a stop, a correction by hand): then there is nothing to record.
+        if (Test-AgentOpsTerminalStatus ([string](Read-AgentOpsRunMeta $RunDir)['status'])) { return }
       }
-      [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'watcher' -TimeoutMs 60000 -Set @{
-        status = $finalStatus
-        completedAt = (Get-Date).ToString('o')
-      })
-      exit 0
-    }
-    Start-Sleep -Milliseconds 500
+      $exitCode = $target.ExitCode
+    } catch { } finally { $target.Dispose() }
   }
+  $now = (Get-Date).ToString('o')
+  $patch = $null
+  if ($null -ne $exitCode) { $patch = Get-AgentOpsExitPatch -ExitCode ([int]$exitCode) -StderrPath ([string]$meta['stderrPath']) }
+  elseif (Test-Path -LiteralPath (Join-Path $RunDir 'BLOCKED.txt') -PathType Leaf) { $patch = [ordered]@{ status = 'blocked'; completedAt = $now; completionEvidence = 'BLOCKED.txt' } }
+  elseif (Test-Path -LiteralPath (Join-Path $RunDir 'DONE.txt') -PathType Leaf) { $patch = [ordered]@{ status = 'completed'; completedAt = $now; completionEvidence = 'DONE.txt' } }
+  else {
+    $patch = [ordered]@{
+      status = 'failed'; failureKind = 'exit-code-unknown'; completedAt = $now
+      error = 'The attached process has ended, its exit code could not be read, and it left no DONE.txt: the outcome is unknown.'
+    }
+  }
+  [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'watcher' -TimeoutMs 60000 -Set $patch)
 }
 
 function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
@@ -221,6 +249,8 @@ function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
     $psi.CreateNoWindow = $true
     $psi.Environment['AGENTOPS_RUN_DIR'] = $RunDir
     $psi.Environment['AGENTOPS_RUN_ID'] = [string]$meta['runId']
+    # Same rule as agent-runner.ps1: the canon decides what the agent's environment may carry and what leads PATH.
+    $environment = Set-AgentOpsChildEnvironment -StartInfo $psi -AgentName ([string]$meta['agent'])
     foreach ($a in $argv) { [void]$psi.ArgumentList.Add([string]$a) }
 
     $process = [System.Diagnostics.Process]::new()
@@ -232,6 +262,7 @@ function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
       [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'register-lane' -Set @{
         processId = $process.Id
         processStartTicks = [string]$agentTicks
+        environment = $environment
       })
     } catch { }
 
@@ -243,14 +274,16 @@ function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
     try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask), $script:AgentOpsOutputDrainMs) } catch { $drained = ($outTask.IsCompleted -and $errTask.IsCompleted) }
     try { $outStream.Flush(); $errStream.Flush() } catch { }
 
-    [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'register-lane' -TimeoutMs 60000 -Set ([ordered]@{
-      exitCode = $exitCode
-      status = $(if ($exitCode -eq 0) { 'completed' } else { 'failed' })
-      completedAt = (Get-Date).ToString('o')
-      processId = $process.Id
-      processStartTicks = [string]$agentTicks
-      outputDrain = $(if ($drained) { 'complete' } else { 'abandoned' })
-    }))
+    # Same order as agent-runner.ps1: the log files are closed first, the result is recorded second.
+    Close-AgentOpsLogStreams @($outStream, $errStream)
+    $outStream = $null
+    $errStream = $null
+    $final = Get-AgentOpsExitPatch -ExitCode $exitCode -StderrPath $stderrFile
+    $final['processId'] = $process.Id
+    $final['processStartTicks'] = [string]$agentTicks
+    $final['environment'] = $environment
+    $final['outputDrain'] = $(if ($drained) { 'complete' } else { 'abandoned' })
+    [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'register-lane' -TimeoutMs 60000 -Set $final)
 
     if ($EchoToConsole) {
       if (Test-Path -LiteralPath $stdoutFile -PathType Leaf) {
@@ -265,9 +298,13 @@ function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
     exit $exitCode
   } catch {
     $msg = $_.Exception.GetBaseException().Message
+    Close-AgentOpsLogStreams @($outStream, $errStream)
+    $outStream = $null
+    $errStream = $null
     try {
       [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'register-lane' -TimeoutMs 60000 -Set @{
         status = 'runner-error'
+        failureKind = 'runner-error'
         error = $msg
         completedAt = (Get-Date).ToString('o')
       })
@@ -280,12 +317,15 @@ function Invoke-ExecutePreparedRun([string]$RunDir, [bool]$EchoToConsole) {
   }
 }
 
-# Internal child-watcher / detached-runner entrypoints.
+# Internal child-watcher / detached-runner entrypoints. Both are processes of their own, started in the project
+# folder; they leave it at once so that they never keep it locked (see Exit-AgentOpsProjectDirectory).
 if (-not [string]::IsNullOrWhiteSpace($WatchRunDir)) {
+  Exit-AgentOpsProjectDirectory
   Invoke-WatchExistingRun $WatchRunDir
   exit 0
 }
 if (-not [string]::IsNullOrWhiteSpace($ExecuteRunDir)) {
+  Exit-AgentOpsProjectDirectory
   Invoke-ExecutePreparedRun $ExecuteRunDir $false
   exit 0
 }
@@ -309,7 +349,7 @@ $label = if ([string]::IsNullOrWhiteSpace($DisplayName)) { "$agentSlug CLI ($pro
 
 # Mode 3: Retro-register an already-ended run atomically.
 if ($Retro) {
-  $canon = Get-CanonDefaults $agentSlug $Model $Effort '' '' @()
+  $canon = Get-CanonDefaults $agentSlug $Model $Effort $null '' @()
   $nowIso = (Get-Date).ToString('o')
   $meta = [ordered]@{
     runId = $id
@@ -354,7 +394,7 @@ if ($AttachPid -gt 0) {
   if ([string]::IsNullOrWhiteSpace($exePath)) {
     try { $exePath = $proc.MainModule.FileName } catch { $exePath = $proc.ProcessName }
   }
-  $canon = Get-CanonDefaults $agentSlug $Model $Effort '' '' @()
+  $canon = Get-CanonDefaults $agentSlug $Model $Effort $null '' @()
   $startIso = try { $proc.StartTime.ToString('o') } catch { (Get-Date).ToString('o') }
   $meta = [ordered]@{
     runId = $id
@@ -409,10 +449,10 @@ if ($AttachPid -gt 0) {
 }
 
 # Mode 1: Launch & wrap (mint run.json atomically at birth, stream logs, update on exit).
-$exeResolved = Resolve-LaneExecutable $agentSlug $Executable
 $promptText = ''
 $promptCopy = $null
 $resolvedPromptFile = $null
+$pObj = $null
 if (-not [string]::IsNullOrWhiteSpace($PromptFile)) {
   $pObj = Read-AgentOpsPrompt $PromptFile
   $promptText = $pObj.text
@@ -437,10 +477,11 @@ if (-not [string]::IsNullOrWhiteSpace($ArgsJson)) {
   }
 }
 
-$canon = Get-CanonDefaults $agentSlug $Model $Effort $promptText $promptCopy $explicitArgs
+$canon = Get-CanonDefaults $agentSlug $Model $Effort $pObj $promptCopy $explicitArgs -ForLaunch
 if ($canon.argv.Count -eq 0) {
-  throw 'Provide -PromptFile <file> (for canonical agy/devin/claude args), -ArgsJson <file>, or trailing args after --.'
+  throw 'Provide -PromptFile <file> (for an agent that has a launch form in seed-policies.json), -ArgsJson <file>, or trailing args after --.'
 }
+$exeResolved = Resolve-LaneExecutable $agentSlug $Executable $canon.executable
 
 Write-AgentOpsJson $canon.argv (Join-Path $runDir 'args.json')
 $meta = [ordered]@{
@@ -469,6 +510,8 @@ $meta = [ordered]@{
   model = $(if ($canon.model) { $canon.model } else { $null })
   effort = $(if ($canon.effort) { $canon.effort } else { $null })
   registeredVia = 'register-lane:launch'
+  launchForm = $canon.launchForm
+  canonNote = $canon.canonNote
 }
 
 $lock = Enter-AgentOpsRunLock $runDir

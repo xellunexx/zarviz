@@ -824,11 +824,15 @@ function Get-AgentOpsAgentProblems([string]$Name, $Spec, [string]$Root) {
   foreach ($key in 'versionMeasured', 'shimObserved', 'provider', 'route', 'model', 'fallbackModel', 'effort', 'scopeNote', 'notes') {
     if ($Spec.Contains($key) -and $null -ne $Spec[$key] -and $Spec[$key] -isnot [string]) { $problems.Add("$Name $key must be a string or null") }
   }
-  $declProvider = if ($Spec.Contains('provider') -and $Spec['provider'] -is [string]) { $Spec['provider'].Trim().ToLowerInvariant() } else { '' }
-  $declRoute = if ($Spec.Contains('route') -and $Spec['route'] -is [string]) { $Spec['route'].Trim().ToLowerInvariant() } else { '' }
-  if ($declProvider -ceq 'anthropic' -and $declRoute -ceq 'api') {
-    $problems.Add("$Name uses forbidden metered Anthropic API route (provider=anthropic, route=api); Claude must run via signed-in desktop/CLI session only")
-  }
+  # The canon (canon.json): no forbidden route, and for an agent id of a canon family that family's route, model,
+  # effort, required arguments and prompt form. A canon that cannot be read is a problem of every agent.
+  try {
+    $declProvider = if ($Spec.Contains('provider') -and $Spec['provider'] -is [string]) { $Spec['provider'].Trim().ToLowerInvariant() } else { '' }
+    $declRoute = if ($Spec.Contains('route') -and $Spec['route'] -is [string]) { $Spec['route'].Trim().ToLowerInvariant() } else { '' }
+    $forbidden = Get-AgentOpsForbiddenRouteMessage $declProvider $declRoute
+    if ($forbidden) { $problems.Add("$Name uses a forbidden route: $forbidden") }
+    foreach ($problem in (Get-AgentOpsCanonAgentProblems $Name $Spec)) { $problems.Add($problem) }
+  } catch { $problems.Add("$Name cannot be checked against the canon: $($_.Exception.GetBaseException().Message)") }
   if ($Spec.Contains('testOnly') -and $Spec['testOnly'] -isnot [bool]) { $problems.Add("$Name testOnly must be true or false") }
   $permission = $Spec['permissionProfile']
   if ($permission -is [string] -and -not [string]::IsNullOrWhiteSpace($permission)) {
@@ -1218,25 +1222,285 @@ function Invoke-AgentOpsProcess {
   } finally { $process.Dispose() }
 }
 
+# ---------------------------------------------------------------------------------------------- canon
+# canon.json (beside this file) holds the operator's routing canon and the machine's PATH standard as data. No
+# function below names a CLI, a model, an environment variable or a directory: a rule changes by editing canon.json.
+# Without a readable canon nothing is launched (fail closed).
+$script:AgentOpsCanonPath = Join-Path $PSScriptRoot 'canon.json'
+$script:AgentOpsCanonCache = $null
+
+function Get-AgentOpsCanonProblems($Canon) {
+  $problems = [System.Collections.Generic.List[string]]::new()
+  if ($Canon -isnot [System.Collections.IDictionary]) { $problems.Add('canon.json must contain a JSON object'); return $problems.ToArray() }
+  if ($Canon['schemaVersion'] -isnot [long] -or $Canon['schemaVersion'] -ne 1) { $problems.Add("canon.json schemaVersion must be the integer 1 (found $(Get-AgentOpsValueDescription $Canon['schemaVersion']))") }
+  $routing = $Canon['routing']
+  if ($routing -isnot [System.Collections.IDictionary] -or $routing['forbiddenRoutes'] -isnot [array] -or $routing['families'] -isnot [array]) {
+    $problems.Add('canon.json routing must hold a forbiddenRoutes array and a families array')
+  } else {
+    foreach ($f in $routing['forbiddenRoutes']) {
+      if ($f -isnot [System.Collections.IDictionary] -or $f['provider'] -isnot [string] -or $f['route'] -isnot [string] -or $f['message'] -isnot [string] -or [string]::IsNullOrWhiteSpace($f['message'])) {
+        $problems.Add('canon.json routing.forbiddenRoutes entries need provider, route and message (strings)')
+      }
+    }
+    $seen = @{}
+    foreach ($fam in $routing['families']) {
+      if ($fam -isnot [System.Collections.IDictionary]) { $problems.Add('canon.json routing.families entries must be objects'); continue }
+      $id = $fam['id']
+      if ($id -isnot [string] -or $id -cnotmatch '^[a-z0-9][a-z0-9-]{0,39}$') { $problems.Add("canon.json has a family with a malformed id ($(Get-AgentOpsValueDescription $id))"); continue }
+      if ($seen.ContainsKey($id)) { $problems.Add("canon.json lists family '$id' twice") }
+      $seen[$id] = $true
+      foreach ($key in 'agentIdPattern', 'provider', 'route') {
+        if ($fam[$key] -isnot [string] -or [string]::IsNullOrWhiteSpace($fam[$key])) { $problems.Add("canon.json family '$id' missing $key") }
+      }
+      if ($fam['agentIdPattern'] -is [string]) {
+        try { [void][regex]::new($fam['agentIdPattern']) } catch { $problems.Add("canon.json family '$id' agentIdPattern is not a regular expression") }
+      }
+      foreach ($key in 'model', 'effort', 'promptArgument') {
+        if ($null -ne $fam[$key] -and ($fam[$key] -isnot [string] -or $fam[$key].Length -eq 0)) { $problems.Add("canon.json family '$id' $key must be a non-empty string or null") }
+      }
+      foreach ($key in 'requiredArgs', 'removeEnvironment') {
+        if ($fam[$key] -isnot [array]) { $problems.Add("canon.json family '$id' $key must be an array of strings"); continue }
+        foreach ($v in $fam[$key]) { if ($v -isnot [string] -or $v.Length -eq 0) { $problems.Add("canon.json family '$id' $key must hold non-empty strings only") } }
+      }
+      foreach ($f in $routing['forbiddenRoutes']) {
+        if ($f -is [System.Collections.IDictionary] -and [string]$f['provider'] -ieq [string]$fam['provider'] -and [string]$f['route'] -ieq [string]$fam['route']) { $problems.Add("canon.json family '$id' is routed through a route the same file forbids") }
+      }
+    }
+  }
+  $path = $Canon['path']
+  if ($path -isnot [System.Collections.IDictionary] -or $path['prepend'] -isnot [array] -or $path['tools'] -isnot [System.Collections.IDictionary]) {
+    $problems.Add('canon.json path must hold a prepend array and a tools object')
+  } else {
+    foreach ($d in $path['prepend']) { if ($d -isnot [string] -or [string]::IsNullOrWhiteSpace($d) -or $d.Contains(';')) { $problems.Add('canon.json path.prepend must hold one directory per entry (non-empty strings without a semicolon)') } }
+    foreach ($t in $path['tools'].GetEnumerator()) { if ($t.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($t.Value)) { $problems.Add("canon.json path.tools.$($t.Key) must be the canonical path of that tool") } }
+  }
+  return $problems.ToArray()
+}
+
+function Get-AgentOpsCanon {
+  if ($null -ne $script:AgentOpsCanonCache) { return $script:AgentOpsCanonCache }
+  if (-not (Test-Path -LiteralPath $script:AgentOpsCanonPath -PathType Leaf)) { throw "canon.json not found beside agentops-lib.ps1 ($script:AgentOpsCanonPath); without the canon nothing is launched" }
+  $canon = Read-AgentOpsJson $script:AgentOpsCanonPath -Strict
+  $problems = @(Get-AgentOpsCanonProblems $canon)
+  if ($problems.Count) { throw "canon.json is invalid: $($problems -join '; ')" }
+  $script:AgentOpsCanonCache = $canon
+  return $canon
+}
+
+function Get-AgentOpsCanonFamily([string]$AgentName) {
+  # The canon family an agent id belongs to (the first whose pattern matches), or $null for an id the canon does not know.
+  $id = if ($AgentName) { $AgentName.Trim().ToLowerInvariant() } else { '' }
+  foreach ($fam in (Get-AgentOpsCanon)['routing']['families']) { if ($id -cmatch [string]$fam['agentIdPattern']) { return $fam } }
+  return $null
+}
+
+function Get-AgentOpsForbiddenRouteMessage([string]$Provider, [string]$Route) {
+  foreach ($f in (Get-AgentOpsCanon)['routing']['forbiddenRoutes']) {
+    if ($Provider -ieq [string]$f['provider'] -and $Route -ieq [string]$f['route']) { return [string]$f['message'] }
+  }
+  return $null
+}
+
 function Get-AgentOpsCanonicalRoute {
+  # The provider and route a launch is recorded under: what the policy (or the caller) declares, completed from the
+  # canon family of the agent id. A forbidden route is refused here, for every launcher path.
   param([string]$AgentName, $Spec = $null, [string]$Provider = '', [string]$Route = '')
   $id = if ($AgentName) { $AgentName.Trim().ToLowerInvariant() } else { 'cli' }
   $p = if ($Provider) { $Provider.Trim().ToLowerInvariant() } elseif ($Spec -is [System.Collections.IDictionary] -and $Spec['provider'] -is [string]) { $Spec['provider'].Trim().ToLowerInvariant() } else { '' }
   $r = if ($Route) { $Route.Trim().ToLowerInvariant() } elseif ($Spec -is [System.Collections.IDictionary] -and $Spec['route'] -is [string]) { $Spec['route'].Trim().ToLowerInvariant() } else { '' }
   if (-not $p -or -not $r) {
-    switch -Regex ($id) {
-      '^(agy|gemini)' { if (-not $p) { $p = 'google' }; if (-not $r) { $r = 'agy-cli' }; break }
-      '^devin'        { if (-not $p) { $p = 'devin' }; if (-not $r) { $r = 'devin-cli' }; break }
-      '^claude'       { if (-not $p) { $p = 'anthropic' }; if (-not $r) { $r = 'claude-cli' }; break }
-      '^codex'        { if (-not $p) { $p = 'openai' }; if (-not $r) { $r = 'codex-cli' }; break }
-      '^agentops-test' { if (-not $p) { $p = 'local' }; if (-not $r) { $r = 'agentops-test' }; break }
-      default         { if (-not $p) { $p = $id }; if (-not $r) { $r = 'cli' }; break }
+    $family = Get-AgentOpsCanonFamily $id
+    if ($family) {
+      if (-not $p) { $p = ([string]$family['provider']).ToLowerInvariant() }
+      if (-not $r) { $r = ([string]$family['route']).ToLowerInvariant() }
+    } else {
+      if (-not $p) { $p = $id }
+      if (-not $r) { $r = 'cli' }
     }
   }
-  if ($p -ceq 'anthropic' -and $r -ceq 'api') {
-    throw 'Metered Anthropic API route (provider=anthropic, route=api) is forbidden in all launcher paths.'
-  }
+  $forbidden = Get-AgentOpsForbiddenRouteMessage $p $r
+  if ($forbidden) { throw $forbidden }
   return [ordered]@{ provider = $p; route = $r }
+}
+
+function Get-AgentOpsCanonAgentProblems([string]$Name, $Spec) {
+  # What the canon requires of a launch policy whose agent id belongs to a canon family: the family's route, its
+  # model and effort where the canon fixes them, the arguments it requires, and its prompt form.
+  $problems = [System.Collections.Generic.List[string]]::new()
+  if ($Spec -isnot [System.Collections.IDictionary]) { return $problems.ToArray() }
+  $family = Get-AgentOpsCanonFamily $Name
+  if (-not $family) { return $problems.ToArray() }
+  $fid = [string]$family['id']
+  foreach ($key in 'provider', 'route') {
+    if ($Spec.Contains($key) -and $Spec[$key] -is [string] -and $Spec[$key].Trim().Length -gt 0 -and $Spec[$key].Trim() -ine [string]$family[$key]) {
+      $problems.Add("$Name declares $key '$($Spec[$key])' but the canon routes '$fid' agents through $key '$($family[$key])'")
+    }
+  }
+  foreach ($key in 'model', 'effort') {
+    $want = $family[$key]
+    if ($want -is [string] -and ($Spec[$key] -isnot [string] -or $Spec[$key] -cne $want)) {
+      $problems.Add("$Name $key is $(Get-AgentOpsValueDescription $Spec[$key]) but the canon requires $key '$want' for '$fid' agents")
+    }
+  }
+  $fixed = if ($Spec['fixedArgs'] -is [array]) { @($Spec['fixedArgs']) } else { @() }
+  foreach ($need in @($family['requiredArgs'])) {
+    if ($fixed -cnotcontains $need) { $problems.Add("$Name fixedArgs lacks '$need', which the canon requires for '$fid' agents") }
+  }
+  $promptArgument = $family['promptArgument']
+  if ($promptArgument -is [string] -and $fixed -cnotcontains $promptArgument) {
+    $problems.Add("$Name fixedArgs must pass the prompt as the one argument '$promptArgument' (the canon form for '$fid' agents)")
+  }
+  return $problems.ToArray()
+}
+
+function Set-AgentOpsChildEnvironment {
+  # Applies the canon to the environment an agent process is started with. It removes the variables the agent's canon
+  # family lists (present in the launcher's environment, they would move the CLI off its canonical route while the
+  # run is still recorded under that route) and puts the canonical tool directories in front of PATH, so that git,
+  # bash, node, python, java and cargo resolve the same way for every agent whatever started the launcher.
+  # Returns what was done, for run.json: names and directories only, never a value.
+  param([Parameter(Mandatory = $true)][System.Diagnostics.ProcessStartInfo]$StartInfo, [string]$AgentName)
+  $canon = Get-AgentOpsCanon
+  $removed = [System.Collections.Generic.List[string]]::new()
+  $family = Get-AgentOpsCanonFamily $AgentName
+  if ($family) {
+    foreach ($name in @($family['removeEnvironment'])) {
+      if ($StartInfo.Environment.ContainsKey($name)) { [void]$StartInfo.Environment.Remove($name); $removed.Add($name) }
+    }
+  }
+  $normalize = { param([string]$Dir) ([System.Environment]::ExpandEnvironmentVariables($Dir.Trim()) -replace '(?<!^)\\{2,}', '\').TrimEnd('\') }
+  $front = [System.Collections.Generic.List[string]]::new()
+  $missing = [System.Collections.Generic.List[string]]::new()
+  $taken = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in @($canon['path']['prepend'])) {
+    $dir = & $normalize ([string]$entry)
+    if (-not $taken.Add($dir)) { continue }
+    if (Test-Path -LiteralPath $dir -PathType Container) { $front.Add($dir) } else { $missing.Add($dir) }
+  }
+  $current = if ($StartInfo.Environment.ContainsKey('PATH')) { [string]$StartInfo.Environment['PATH'] } else { '' }
+  $rest = [System.Collections.Generic.List[string]]::new()
+  foreach ($entry in $current.Split(';')) {
+    if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+    # An entry that is one of the canonical directories is dropped from its old place; everything else keeps its order.
+    if ($taken.Contains((& $normalize $entry))) { continue }
+    $rest.Add($entry.Trim())
+  }
+  $StartInfo.Environment['PATH'] = (@($front) + @($rest)) -join ';'
+  return [ordered]@{ removed = $removed.ToArray(); pathPrepended = $front.ToArray(); pathMissing = $missing.ToArray() }
+}
+
+function Get-AgentOpsPathCanonReport {
+  # For each tool of the canon: its canonical file, whether it exists, and what the bare name resolves to on the PATH
+  # an agent is started with (the canonical directories first, then this process's PATH).
+  $canon = Get-AgentOpsCanon
+  $probe = [System.Diagnostics.ProcessStartInfo]::new()
+  $applied = Set-AgentOpsChildEnvironment -StartInfo $probe -AgentName ''
+  $dirs = @(([string]$probe.Environment['PATH']).Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  $extensions = @(([string]$env:PATHEXT).Split(';') | Where-Object { $_ })
+  if (-not $extensions.Count) { $extensions = @('.COM', '.EXE', '.BAT', '.CMD') }
+  $rows = @()
+  foreach ($tool in $canon['path']['tools'].GetEnumerator()) {
+    $want = [System.Environment]::ExpandEnvironmentVariables([string]$tool.Value)
+    $found = $null
+    foreach ($dir in $dirs) {
+      foreach ($ext in $extensions) {
+        $candidate = Join-Path ([System.Environment]::ExpandEnvironmentVariables($dir)) ([string]$tool.Key + $ext)
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $found = $candidate; break }
+      }
+      if ($found) { break }
+    }
+    $same = ($found -and (($found -replace '(?<!^)\\{2,}', '\') -ieq ($want -replace '(?<!^)\\{2,}', '\')))
+    $rows += [ordered]@{ tool = [string]$tool.Key; canonical = $want; exists = (Test-Path -LiteralPath $want -PathType Leaf); resolvesTo = $found; ok = [bool]$same }
+  }
+  return [ordered]@{ prepended = @($applied.pathPrepended); missing = @($applied.pathMissing); tools = $rows }
+}
+
+# ---------------------------------------------------------------------------------------------- run outcome
+function Exit-AgentOpsProjectDirectory {
+  # A runner or watcher is started in the run's project folder and needs no working directory of its own: every path
+  # it uses is absolute and the agent gets its working directory explicitly. Windows locks the current directory of
+  # a live process, so a runner that stayed there kept the project folder undeletable until the runner process was
+  # gone - a moment AFTER run.json already said the run had finished (measured: a caller that removed the folder on
+  # seeing "completed" got "permission denied" in two runs out of three).
+  try { [System.Environment]::CurrentDirectory = [System.IO.Path]::GetTempPath() } catch { }
+}
+
+function Close-AgentOpsLogStreams {
+  # Closes the run's log files. Called BEFORE a result is recorded: once run.json says the run has ended, no process
+  # of the run holds stdout.log or stderr.log any more and their content is final. (Measured: a reader that opened
+  # stdout.log on seeing "completed" was refused, because the runner still had the file open.) What a surviving
+  # descendant writes to an inherited pipe after this point is not copied; outputDrain = abandoned says so.
+  param([System.IO.Stream[]]$Streams)
+  foreach ($stream in @($Streams)) { if ($stream) { try { $stream.Dispose() } catch { } } }
+}
+
+function Get-AgentOpsLastLine([string]$Path, [int]$MaxChars = 300) {
+  # Last non-blank line of a log file, read from its final 8 KiB only. Empty when there is none.
+  if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+  $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+  try {
+    $take = [int][Math]::Min([long]8192, $fs.Length)
+    if ($take -le 0) { return '' }
+    [void]$fs.Seek(-$take, [System.IO.SeekOrigin]::End)
+    $buffer = [byte[]]::new($take)
+    $read = 0
+    while ($read -lt $take) { $n = $fs.Read($buffer, $read, $take - $read); if ($n -le 0) { break }; $read += $n }
+    $lines = @($script:AgentOpsUtf8.GetString($buffer, 0, $read) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $lines.Count) { return '' }
+    $last = ($lines[-1] -replace '[\x00-\x1f\x7f]', ' ')
+    if ($last.Length -gt $MaxChars) { $last = $last.Substring(0, $MaxChars) + '...' }
+    return $last
+  } finally { $fs.Dispose() }
+}
+
+function Get-AgentOpsExitPatch {
+  # The terminal fields of a run whose agent ended with a known exit code. A failure always says why: the exit code
+  # and the last line the agent wrote to its error stream.
+  param([Parameter(Mandatory = $true)][int]$ExitCode, [string]$StderrPath)
+  $patch = [ordered]@{
+    exitCode = $ExitCode
+    status = $(if ($ExitCode -eq 0) { 'completed' } else { 'failed' })
+    completedAt = (Get-Date).ToString('o')
+  }
+  if ($ExitCode -ne 0) {
+    $last = ''
+    $captured = (-not [string]::IsNullOrWhiteSpace($StderrPath) -and (Test-Path -LiteralPath $StderrPath -PathType Leaf))
+    try { $last = Get-AgentOpsLastLine $StderrPath } catch { }
+    $patch['failureKind'] = 'exit-code'
+    $patch['error'] = $(
+      if ($last) { "Exit code ${ExitCode}: $last" }
+      elseif ($captured) { "The agent process ended with exit code $ExitCode and wrote nothing to its error stream." }
+      else { "The agent process ended with exit code $ExitCode; its error stream was not captured." }
+    )
+  }
+  return $patch
+}
+
+# ---------------------------------------------------------------------------------------------- toolkit hygiene
+function Get-AgentOpsToolkitHygieneProblems([string]$Root) {
+  # The toolkit's own scripts read JSON and write files only through the helpers at the top of this file. A cmdlet
+  # that coerces JSON values, or a writer whose encoding can add a byte-order mark, is reported wherever it stands
+  # outside a comment line. (Measured: a single run.json with a byte-order mark kept a 65-minute lane off the screen,
+  # and a date-like argument read with the coercing cmdlet arrived six characters short.)
+  $problems = [System.Collections.Generic.List[string]]::new()
+  # The patterns are assembled from pieces so that this function does not report itself.
+  $rules = @(
+    @{ pattern = '\bConvert' + 'From-Json\b'; why = 'coerces date-like strings into dates; read with Read-AgentOpsJson or Read-AgentOpsStringArray' },
+    @{ pattern = '\b(Set|Add)' + '-Content\b|\bOut' + '-File\b|\bExport' + '-Clixml\b'; why = 'writes with a host-dependent encoding that can add a byte-order mark; write with Write-AgentOpsJson or Write-AgentOpsFileAtomic' },
+    @{ pattern = 'Encoding\]::' + '(UTF8|Unicode|UTF32|BigEndianUnicode)\b'; why = 'is an encoding object that writes a byte-order mark; use $script:AgentOpsUtf8' },
+    @{ pattern = '\bWriteAll' + '(Text|Lines)\s*\('; why = 'replaces a file in place, so a reader can see half of it; write with Write-AgentOpsFileAtomic' }
+  )
+  foreach ($file in @(Get-ChildItem -LiteralPath $Root -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    $number = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($file.FullName)) {
+      $number++
+      if ($line.TrimStart().StartsWith('#')) { continue }
+      foreach ($rule in $rules) {
+        if ($line -cmatch $rule.pattern) { $problems.Add("$($file.Name):$number uses '$($Matches[0])', which $($rule.why)") }
+      }
+    }
+  }
+  return $problems.ToArray()
 }
 
 function ConvertTo-AgentOpsComparableText([string]$Text) {

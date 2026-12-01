@@ -104,9 +104,46 @@ function Set-RunLost([string]$RunDir, $Lock, $Meta, [string]$By, $Survivors) {
     $status = 'launch-error'
     $message = "The launch did not finish: no runner process was ever recorded for this run (found by agentctl $By)."
   }
-  $patch = [ordered]@{ status = $status; error = $message; completedAt = (Get-Date).ToString('o') }
+  $patch = [ordered]@{ status = $status; failureKind = $status; error = $message; completedAt = (Get-Date).ToString('o') }
   if (@($Survivors).Count) { $patch['survivors'] = @($Survivors | ForEach-Object { [ordered]@{ pid = [int]$_.pid; ticks = [string]$_.ticks; name = [string]$_.name } }) }
   return (Update-AgentOpsRunMeta -RunDir $RunDir -Actor "controller:$By" -Lock $Lock -Set $patch)
+}
+
+function Update-RunIfLost([string]$RunDir, [string]$By) {
+  # A run that still says created/starting/running while neither its runner nor its agent exists is recorded as lost.
+  # Decided twice: without the lock, and again under it (a launch or a runner may be writing right now).
+  # Returns the run's metadata and process state as they are afterwards, and whether this call recorded the loss.
+  $m = Read-AgentOpsRunMeta $RunDir
+  $state = Get-AgentOpsRunProcessState $m
+  $recorded = $false
+  if (-not (Test-AgentOpsTerminalStatus ([string]$m['status'])) -and $state.runner -ceq 'absent' -and $state.child -ceq 'absent') {
+    $lock = Enter-AgentOpsRunLock $RunDir
+    try {
+      $m = Read-AgentOpsRunMeta $RunDir
+      if (-not (Test-AgentOpsTerminalStatus ([string]$m['status']))) {
+        $state = Get-AgentOpsRunProcessState $m
+        if ($state.runner -ceq 'absent' -and $state.child -ceq 'absent') {
+          $orphans = @()
+          try { Initialize-AgentOpsNative; $orphans = @((Get-AgentOpsOwnedProcesses -Members (Get-RecordedMembers $m $state)).live) } catch { }
+          $m = (Set-RunLost $RunDir $lock $m $By $orphans).meta
+          $recorded = $true
+        }
+      }
+    } finally { Exit-AgentOpsRunLock $lock }
+  }
+  return [ordered]@{ meta = $m; state = $state; recorded = $recorded }
+}
+
+function Invoke-RunSweep([string]$By) {
+  # The same decision for every run of this state root, whoever asks: no run stays "running" with nothing behind it
+  # only because nobody asked for its status. Returns the ids this call recorded as lost.
+  # (Callers wrap the call in @( ): the ids are written to the pipeline one by one, none when nothing was lost.)
+  if (-not (Test-Path -LiteralPath $RunsRoot -PathType Container)) { return }
+  foreach ($dir in @(Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'run.json') -PathType Leaf)) { continue }
+    # A run that cannot be read or locked at this moment is looked at again by the next sweep.
+    try { if ((Update-RunIfLost $dir.FullName $By).recorded) { $dir.Name } } catch { }
+  }
 }
 
 function Show-Help {
@@ -119,9 +156,14 @@ Commands:
   validate                                     check this host, policies.json, tool-registry.json and the brief template
   probe                                        compare installed CLI versions and --help text with tool-registry.json
                                                (runs only --version and --help; spends no model quota)
+  forms                                        self-test of the launch forms: renders every agent of seed-policies.json
+                                               (and of policies.json, when there is one) exactly as a launch would
+                                               build it and checks it against canon.json; starts nothing
   dry-run <agent> <projectDir> <promptFile>    show the exact launch (argv, prompt transport) without starting it
   launch  <agent> <projectDir> <promptFile>    start the agent hidden; logs and metadata go to runs\<runId>\
   status  -RunId <runId>                       state of a run; records a run whose processes are gone as runner-lost
+  reconcile                                    the same for every run: each one that says it is in progress while none
+                                               of its processes exists is recorded as runner-lost (launch does this too)
   tail    -RunId <runId> [-Tail 40]
   stop    -RunId <runId>                       end a running agent with all its descendant processes;
                                                does nothing to a run that has already finished
@@ -199,11 +241,26 @@ try {
       if (-not (Test-Path -LiteralPath $template -PathType Leaf)) { $problems.Add('brief template missing') }
       else {
         $text = Read-AgentOpsText $template
-        foreach ($needle in @('Acceptance criteria', 'Completion protocol', 'Forbidden actions')) {
+        # The last four are what every delegated brief carries by default: the canonical tool paths, the routing
+        # canon, progress notes for a continuation, and registration of the lane at birth.
+        foreach ($needle in @('Acceptance criteria', 'Completion protocol', 'Forbidden actions', 'Canonical tool paths', 'Routing canon', 'Progress notes', 'Registration at birth')) {
           if ($text -notmatch [regex]::Escape($needle)) { $problems.Add("brief template missing section: $needle") }
         }
       }
-      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = ($problems.Count -eq 0); problems = $problems.ToArray(); agentsChecked = $agentCount; toolkitRoot = $Root; stateRoot = $StateRoot; host = $hostFacts; checkedAt = (Get-Date).ToString('o') })
+      # --- the canon (canon.json) and the toolkit's own scripts
+      $pathCanon = $null
+      $warnings = @()
+      try { [void](Get-AgentOpsCanon); $pathCanon = Get-AgentOpsPathCanonReport }
+      catch { $problems.Add($_.Exception.GetBaseException().Message) }
+      foreach ($problem in (Get-AgentOpsToolkitHygieneProblems $Root)) { $problems.Add($problem) }
+      if ($pathCanon) {
+        # Not blocking: a tool that is not installed does not stop the launch of an agent that never calls it.
+        foreach ($dir in @($pathCanon.missing)) { $warnings += "canonical PATH directory not found: $dir" }
+        foreach ($row in @($pathCanon.tools)) {
+          if (-not $row.ok) { $warnings += "'$($row.tool)' resolves to $(if ($row.resolvesTo) { $row.resolvesTo } else { 'nothing' }) on the PATH an agent gets; the canon says $($row.canonical)" }
+        }
+      }
+      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = ($problems.Count -eq 0); problems = $problems.ToArray(); warnings = $warnings; agentsChecked = $agentCount; toolkitRoot = $Root; stateRoot = $StateRoot; host = $hostFacts; pathCanon = $pathCanon; checkedAt = (Get-Date).ToString('o') })
       if ($problems.Count) { exit 1 }
       break
     }
@@ -250,6 +307,66 @@ try {
       }
       ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = $allOk; tools = $tools; checkedAt = (Get-Date).ToString('o') })
       if (-not $allOk) { exit 1 }
+      break
+    }
+    'forms' {
+      # Every launch form is data (the fixedArgs of a policy entry) and is rendered here by the same code a launch
+      # uses, with a fixed probe prompt and without starting anything. A form that breaks the canon, or that cannot be
+      # built, is a problem and the exit code is 1.
+      Assert-SupportedHost
+      $probeText = 'AgentOps launch-form probe. Nothing is started.'
+      $probeBytes = $script:AgentOpsUtf8.GetBytes($probeText)
+      $probe = [ordered]@{ path = $null; text = $probeText; chars = $probeText.Length; utf8Bytes = $probeBytes.Length; sha256 = (Get-AgentOpsSha256 $probeBytes); sourceEncoding = 'utf-8' }
+      $sources = [ordered]@{}
+      $seedPath = Join-Path $Root 'seed-policies.json'
+      if (Test-Path -LiteralPath $seedPath -PathType Leaf) { $sources['seed'] = $seedPath }
+      if (Test-Path -LiteralPath $PolicyPath -PathType Leaf) { $sources['policy'] = $PolicyPath }
+      if ($sources.Count -eq 0) { throw "there is no policy file to render: neither $seedPath nor $PolicyPath exists" }
+      $problems = [System.Collections.Generic.List[string]]::new()
+      $rendered = @()
+      foreach ($source in $sources.GetEnumerator()) {
+        $doc = $null
+        try { $doc = Read-AgentOpsJson $source.Value -Strict } catch { $problems.Add("$($source.Key): $($_.Exception.Message)"); continue }
+        if ($doc -isnot [System.Collections.IDictionary] -or $doc['agents'] -isnot [System.Collections.IDictionary]) { $problems.Add("$($source.Key): the file has no agents object"); continue }
+        foreach ($entry in $doc['agents'].GetEnumerator()) {
+          $name = [string]$entry.Key
+          $spec = $entry.Value
+          $row = [ordered]@{ source = [string]$source.Key; agent = $name; ok = $false }
+          try {
+            $plan = New-AgentOpsLaunchPlan -AgentName $name -Spec $spec -Prompt $probe -PromptFilePath (Join-Path $RunsRoot "$name-YYYYMMDD-HHMMSS-xxxxx\prompt.txt") -HostPath $HostPath -Root $Root
+            $routing = Get-AgentOpsCanonicalRoute -AgentName $name -Spec $spec
+            $family = Get-AgentOpsCanonFamily $name
+            $row['ok'] = $true
+            $row['canonFamily'] = $(if ($family) { [string]$family['id'] } else { $null })
+            $row['provider'] = $routing.provider
+            $row['route'] = $routing.route
+            $row['model'] = $spec['model']
+            $row['effort'] = $spec['effort']
+            $row['permissionProfile'] = $spec['permissionProfile']
+            $row['promptTransport'] = $plan.promptTransport
+            $row['stdin'] = $plan.stdin
+            $row['executable'] = $plan.executable
+            $row['args'] = $plan.argvDisplay
+            # The exact command line Process.Start builds, with the prompt marker standing where the prompt goes.
+            $row['commandLine'] = Get-AgentOpsCommandLine $plan.executable $plan.argvDisplay
+            $environmentRemoved = @()
+            if ($family) { $environmentRemoved = @($family['removeEnvironment']) }
+            $row['environmentRemoved'] = $environmentRemoved
+          } catch {
+            $row['error'] = $_.Exception.Message
+            $problems.Add("$($source.Key) / ${name}: $($_.Exception.Message)")
+          }
+          $rendered += $row
+        }
+      }
+      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = ($problems.Count -eq 0); problems = $problems.ToArray(); forms = $rendered; pathPrepend = @((Get-AgentOpsCanon)['path']['prepend']); checkedAt = (Get-Date).ToString('o') })
+      if ($problems.Count) { exit 1 }
+      break
+    }
+    'reconcile' {
+      Assert-SupportedHost
+      $lost = @(Invoke-RunSweep 'reconcile')
+      ConvertTo-AgentOpsOutputJson ([ordered]@{ ok = $true; reconciled = @($lost); runsRoot = $RunsRoot; checkedAt = (Get-Date).ToString('o') })
       break
     }
     { $_ -in @('dry-run', 'launch') } {
@@ -304,6 +421,11 @@ try {
         })
         break
       }
+
+      # Before a new run is born, runs of this state root that died without a record are put on record. A sweep that
+      # fails never stands in the way of the launch.
+      $reconciled = @()
+      try { $reconciled = @(Invoke-RunSweep 'launch') } catch { }
 
       New-Item -ItemType Directory -Force -Path $runDir | Out-Null
       [System.IO.File]::WriteAllBytes($promptCopy, $script:AgentOpsUtf8.GetBytes($prompt.text))
@@ -362,7 +484,7 @@ try {
         try { $runner = [System.Diagnostics.Process]::Start($psi) }
         catch {
           $launchError = "Could not start the run runner: $($_.Exception.GetBaseException().Message)"
-          [void](Update-AgentOpsRunMeta -RunDir $runDir -Actor 'controller:launch' -Lock $lock -Set @{ status = 'launch-error'; error = $launchError; completedAt = (Get-Date).ToString('o') })
+          [void](Update-AgentOpsRunMeta -RunDir $runDir -Actor 'controller:launch' -Lock $lock -Set @{ status = 'launch-error'; failureKind = 'launch-error'; error = $launchError; completedAt = (Get-Date).ToString('o') })
           throw $launchError
         }
         $runnerTicks = $null
@@ -372,29 +494,16 @@ try {
       ConvertTo-AgentOpsOutputJson ([ordered]@{
         launched = $true; runId = $id; runDir = $runDir; runnerPid = $runner.Id; status = 'starting'
         promptTransport = $plan.promptTransport; stdin = $plan.stdin; promptSha256 = $prompt.sha256; warnings = $warnings
+        reconciled = @($reconciled)
       })
       break
     }
     'status' {
       $r = Load-RunMeta $RunId
-      $m = $r.meta
-      $state = Get-AgentOpsRunProcessState $m
-      if (-not (Test-AgentOpsTerminalStatus ([string]$m['status'])) -and $state.runner -ceq 'absent' -and $state.child -ceq 'absent') {
-        # The run says it is in progress but none of its processes exists. Decide again under the lock (a launch or
-        # a runner may be writing right now), then record what is true.
-        $lock = Enter-AgentOpsRunLock $r.dir
-        try {
-          $m = Read-AgentOpsRunMeta $r.dir
-          if (-not (Test-AgentOpsTerminalStatus ([string]$m['status']))) {
-            $state = Get-AgentOpsRunProcessState $m
-            if ($state.runner -ceq 'absent' -and $state.child -ceq 'absent') {
-              $orphans = @()
-              try { Initialize-AgentOpsNative; $orphans = @((Get-AgentOpsOwnedProcesses -Members (Get-RecordedMembers $m $state)).live) } catch { }
-              $m = (Set-RunLost $r.dir $lock $m 'status' $orphans).meta
-            }
-          }
-        } finally { Exit-AgentOpsRunLock $lock }
-      }
+      # The run may say it is in progress while none of its processes exists: then what is true gets recorded first.
+      $checked = Update-RunIfLost $r.dir 'status'
+      $m = $checked.meta
+      $state = $checked.state
       $stdoutTail = @()
       $stderrTail = @()
       if (Test-Path -LiteralPath $m['stdoutPath']) { $stdoutTail = @(Get-Content -LiteralPath $m['stdoutPath'] -Tail 8 -ErrorAction SilentlyContinue | ForEach-Object { [string]$_ }) }
@@ -405,7 +514,7 @@ try {
         childRunning = ($state.child -ceq 'match'); runnerRunning = ($state.runner -ceq 'match')
         processCheck = [ordered]@{ runner = $state.runner; agent = $state.child; identity = $state.identity }
         processId = $m['processId']; runnerPid = $m['runnerPid']; exitCode = $m['exitCode']; projectDir = $m['projectDir']
-        promptTransport = $m['promptTransport']; error = $m['error']
+        promptTransport = $m['promptTransport']; failureKind = $m['failureKind']; error = $m['error']
         outputDrain = $m['outputDrain']; survivorsAlive = $survivorsAlive
         stdoutTail = $stdoutTail; stderrTail = $stderrTail; doneMarker = (Test-Path -LiteralPath (Join-Path $m['runDir'] 'DONE.txt'))
         blockedMarker = (Test-Path -LiteralPath (Join-Path $m['runDir'] 'BLOCKED.txt'))

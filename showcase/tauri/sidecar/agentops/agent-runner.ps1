@@ -12,6 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'agentops-lib.ps1')
+Exit-AgentOpsProjectDirectory
 
 $meta = Read-AgentOpsRunMeta $RunDir
 $stdoutPath = [string]$meta['stdoutPath']
@@ -22,9 +23,9 @@ function Save-RunnerFailure([string]$Message) {
   # Records a failure so the run never stays 'running' with nothing behind it. Only the runner that owns the run
   # writes here; a run that someone else already finished (stopped, reconciled) is left exactly as it is.
   if (-not $script:OwnsRun) { return }
-  try { [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'runner' -TimeoutMs 60000 -Set @{ status = 'runner-error'; error = $Message; completedAt = (Get-Date).ToString('o') }) } catch { }
+  try { [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'runner' -TimeoutMs 60000 -Set @{ status = 'runner-error'; failureKind = 'runner-error'; error = $Message; completedAt = (Get-Date).ToString('o') }) } catch { }
   try {
-    $line = [System.Text.Encoding]::UTF8.GetBytes("`nRUNNER ERROR: $Message`n")
+    $line = $script:AgentOpsUtf8.GetBytes("`nRUNNER ERROR: $Message`n")
     $append = [System.IO.FileStream]::new($stderrPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
     try { $append.Write($line, 0, $line.Length) } finally { $append.Dispose() }
   } catch { }
@@ -32,7 +33,7 @@ function Save-RunnerFailure([string]$Message) {
 
 function Add-RunnerNote([string]$Message) {
   try {
-    $line = [System.Text.Encoding]::UTF8.GetBytes("`nRUNNER NOTE: $Message`n")
+    $line = $script:AgentOpsUtf8.GetBytes("`nRUNNER NOTE: $Message`n")
     $append = [System.IO.FileStream]::new((Join-Path $RunDir 'runner.log'), [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
     try { $append.Write($line, 0, $line.Length) } finally { $append.Dispose() }
   } catch { }
@@ -94,6 +95,10 @@ try {
   $psi.CreateNoWindow = $true
   $psi.Environment['AGENTOPS_RUN_DIR'] = $RunDir
   $psi.Environment['AGENTOPS_RUN_ID'] = [string]$meta['runId']
+  # The canon (canon.json) decides what the agent's environment may carry: variables that would move the CLI off the
+  # route this run is recorded under are removed, and the canonical tool directories lead PATH. A canon that cannot
+  # be read ends the launch here, before anything is started.
+  $environment = Set-AgentOpsChildEnvironment -StartInfo $psi -AgentName ([string]$meta['agent'])
   foreach ($arg in $argv) { [void]$psi.ArgumentList.Add($arg) }
 
   $process = [System.Diagnostics.Process]::new()
@@ -103,7 +108,7 @@ try {
   try { $agentTicks = $process.StartTime.ToFileTimeUtc() } catch { }
   # From here on the agent is running. A metadata write that fails is noted and retried with the final result; it
   # never ends a run that is doing its work.
-  try { [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'runner' -Set @{ processId = $process.Id; processStartTicks = [string]$agentTicks }) }
+  try { [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'runner' -Set @{ processId = $process.Id; processStartTicks = [string]$agentTicks; environment = $environment }) }
   catch { Add-RunnerNote "could not record the agent's process id yet: $($_.Exception.GetBaseException().Message)" }
 
   $outTask = $process.StandardOutput.BaseStream.CopyToAsync($outStream)
@@ -159,20 +164,26 @@ try {
     foreach ($row in $rows) { $survivors += [ordered]@{ pid = [int]$row.pid; ticks = [string]$row.ticks; name = [string]$row.name } }
   } catch { Add-RunnerNote "could not list surviving descendants: $($_.Exception.GetBaseException().Message)" }
 
-  $final = [ordered]@{
-    exitCode = $exitCode
-    status = $(if ($exitCode -eq 0) { 'completed' } else { 'failed' })
-    completedAt = (Get-Date).ToString('o')
-    processId = $process.Id
-    processStartTicks = [string]$agentTicks
-    outputDrain = $(if ($drained) { 'complete' } else { 'abandoned' })
-    survivors = @($survivors)
-  }
+  # The log files are closed first, the result is recorded second: "ended" in run.json means the logs are final.
+  Close-AgentOpsLogStreams @($outStream, $errStream)
+  $outStream = $null
+  $errStream = $null
+  # completed / failed with the real exit code; a failure carries its reason (the code and the agent's last error line).
+  $final = Get-AgentOpsExitPatch -ExitCode $exitCode -StderrPath $stderrPath
+  $final['processId'] = $process.Id
+  $final['processStartTicks'] = [string]$agentTicks
+  $final['environment'] = $environment
+  $final['outputDrain'] = $(if ($drained) { 'complete' } else { 'abandoned' })
+  $final['survivors'] = @($survivors)
   foreach ($key in $stdinFields.Keys) { $final[$key] = $stdinFields[$key] }
   [void](Update-AgentOpsRunMeta -RunDir $RunDir -Actor 'runner' -TimeoutMs 60000 -Set $final)
   exit $exitCode
 } catch {
-  Save-RunnerFailure $_.Exception.GetBaseException().Message
+  $failure = $_.Exception.GetBaseException().Message
+  Close-AgentOpsLogStreams @($outStream, $errStream)
+  $outStream = $null
+  $errStream = $null
+  Save-RunnerFailure $failure
   exit 2
 } finally {
   if ($outStream) { try { $outStream.Dispose() } catch { } }

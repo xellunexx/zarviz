@@ -976,9 +976,13 @@ Test-Case 'importer-and-validate-agree-at-every-shared-limit' {
   $base = Read-AgentOpsJson $realPath -Strict
   $target = $null
   foreach ($e in $base['agents'].GetEnumerator()) {
+    # The subject's model and effort are varied below, so it must be an agent whose canon family (canon.json) leaves
+    # both free: for an agent with a fixed model the controller refuses every other value, whatever its length.
+    $family = Get-AgentOpsCanonFamily ([string]$e.Key)
+    if ($family -and ($family['model'] -is [string] -or $family['effort'] -is [string])) { continue }
     if ($e.Value['testOnly'] -ne $true -and [string]$e.Value['executable'] -cne 'pwsh' -and $e.Value['model'] -is [string] -and $e.Value['model'].Length -gt 0) { $target = [string]$e.Key; break }
   }
-  Assert ($null -ne $target) 'the real policy has no agent with a declared model to use as the subject'
+  Assert ($null -ne $target) 'the real policy has no agent with a declared model that the canon leaves free, to use as the subject'
   $setModel = { param($a, $value) $old = [string]$a['model']; $a['fixedArgs'] = @($a['fixedArgs'] | ForEach-Object { if ([string]$_ -ceq $old) { $value } else { $_ } }); $a['model'] = $value }
   $pad = { param($a, $key, $count) $a[$key] = @(@($a[$key]) + @(1..40 | ForEach-Object { '-x' }) | Where-Object { $null -ne $_ } | Select-Object -First $count) }
   $cases = [ordered]@{

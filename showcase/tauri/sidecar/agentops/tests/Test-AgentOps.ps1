@@ -113,7 +113,7 @@ $Sandbox = Join-Path $SandboxParent $(if ($PlainSandboxPath) { 'agentops' } else
 $ProjectDir = Join-Path $Sandbox 'project dir'
 $PromptDir = Join-Path $Sandbox 'prompts'
 foreach ($d in $Sandbox, (Join-Path $Sandbox 'briefs'), (Join-Path $Sandbox 'helpers'), $ProjectDir, $PromptDir) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
-foreach ($f in 'agentctl.ps1', 'agent-runner.ps1', 'agentops-lib.ps1', 'test-agent.ps1', 'tool-registry.json') {
+foreach ($f in 'agentctl.ps1', 'agent-runner.ps1', 'agentops-lib.ps1', 'test-agent.ps1', 'tool-registry.json', 'canon.json', 'seed-policies.json') {
   $src = Join-Path $ToolkitRoot $f
   if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination (Join-Path $Sandbox $f) -Force }
 }
