@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "approval": {
+    "approvedBy": "ochak",
+    "approvedAt": "2026-12-01T03:48:16+02:00",
+    "scope": "Local agent CLI automation only. This does not override project-specific gates, sacred paths, VM approval requirements, or explicit user instructions."
+  },
+  "agents": {
+    "devin": {
+      "displayName": "Devin CLI",
+      "versionMeasured": "3000.15.14",
+      "executable": "C:\\Users\\ochak\\AppData\\Local\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\bin\\devin.exe",
+      "shimObserved": "C:\\Users\\ochak\\.local\\bin\\devin.cmd",
+      "promptTransport": "prompt-file",
+      "provider": "devin",
+      "route": "devin-cli",
+      "model": "swe-2-1-max",
+      "effort": "max",
+      "permissionProfile": "operator-approved-full-control",
+      "fixedArgs": [
+        "--print",
+        "--process-model=in-process",
+        "--model",
+        "swe-2-1-max",
+        "--permission-mode",
+        "dangerous",
+        "--respect-workspace-trust",
+        "false",
+        "--prompt-file",
+        "{{PROMPT_FILE}}"
+      ],
+      "notes": "Prompt goes by file (devin-help.txt lines 39-40). --process-model=in-process keeps the agent work inside the launched command, written as one argument on purpose (lines 66-73; tool-registry.json tools.devin.processModel). Trust and permission flags: lines 47-52 and 107-112. Effort is part of the model id; there is no effort flag."
+    },
+    "claude": {
+      "displayName": "Claude Code",
+      "versionMeasured": "2.1.329",
+      "executable": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
+      "promptTransport": "single-argument",
+      "provider": "anthropic",
+      "route": "claude-cli",
+      "model": "fable",
+      "fallbackModel": "opus",
+      "effort": "xhigh",
+      "permissionProfile": "operator-approved-full-control",
+      "fixedArgs": [
+        "--print",
+        "--model",
+        "fable",
+        "--fallback-model",
+        "opus",
+        "--effort",
+        "xhigh",
+        "--dangerously-skip-permissions",
+        "{{PROMPT}}"
+      ],
+      "notes": "fable and opus are aliases (claude-help.txt lines 134-137); the full model ids they resolve to are not measured. The help lists no prompt-file flag, so the brief is one argv element; agentctl refuses a brief that starts with a dash or would exceed the Windows command-line limit. Measured facts and evidence: tool-registry.json tools.claude."
+    },
+    "agy": {
+      "displayName": "Antigravity CLI",
+      "versionMeasured": "1.5.21",
+      "executable": "C:\\Users\\ochak\\AppData\\Local\\agy\\bin\\agy.exe",
+      "promptTransport": "single-argument",
+      "provider": "google",
+      "route": "agy-cli",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "permissionProfile": "operator-approved-full-control",
+      "fixedArgs": [
+        "--model",
+        "gemini-4-neon-xhigh",
+        "--effort",
+        "xhigh",
+        "--mode",
+        "auto",
+        "--dangerously-skip-permissions",
+        "--print-timeout",
+        "0",
+        "--print={{PROMPT}}"
+      ],
+      "notes": "The prompt must be attached to the flag as --print=<prompt>: a bare --print consumed --model as its prompt (run agy-20261201-041541-lgeam). The full executable path is used because agy is not on PATH in every shell. Measured facts and evidence: tool-registry.json tools.agy."
+    },
+    "codex": {
+      "displayName": "Codex CLI",
+      "versionMeasured": "0.172.0",
+      "executable": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+      "shimObserved": "C:\\Users\\ochak\\AppData\\Roaming\\npm\\codex.ps1",
+      "promptTransport": "stdin",
+      "provider": "openai",
+      "route": "codex-cli",
+      "model": null,
+      "effort": null,
+      "permissionProfile": "operator-approved-full-control",
+      "fixedArgs": [
+        "exec",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--skip-git-repo-check",
+        "-"
+      ],
+      "notes": "Launched as the native codex.exe that the npm launcher codex.js starts (tool-registry.json tools.codex.nativeExecutable). Its path has no version: an npm update replaces the file and agentctl probe shows the change. The brief goes to standard input; '-' makes codex exec read it (codex-exec-help.txt lines 13-16). Model and effort come from ~/.codex/config.toml. A real codex job is not measured."
+    },
+    "agentops-test": {
+      "displayName": "AgentOps local runner test",
+      "testOnly": true,
+      "executable": "pwsh",
+      "promptTransport": "single-argument",
+      "prefixArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "{{AGENTOPS_ROOT}}\\test-agent.ps1"
+      ],
+      "model": null,
+      "effort": null,
+      "permissionProfile": "local-test-only",
+      "fixedArgs": [
+        "{{PROMPT}}"
+      ],
+      "notes": "Validates process launch, metadata, logs and monitoring without spending model quota. executable pwsh means the PowerShell 7 host that runs agentctl; the wrapper form is fixed by validation. {{AGENTOPS_ROOT}} is the folder agentctl.ps1 lives in, so this entry follows the toolkit wherever it is copied or moved."
+    }
+  }
+}
