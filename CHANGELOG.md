@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+### Agent cards: the small one folds into the Jarvis bar and opens a process; the big one can hide failed ones
+Design, approved by the operator on 1 December: `docs/superpowers/specs/2026-12-01-agent-cards-minimise-expand-hide-design.md`
+(its last section lists where the build differs from it). Overlay files only: nothing in the sidecar changed and
+no message is new, so no safety rule changed. **Not run in the app when this was written:** measured by tests on a
+stand-in page and by loading the real overlay files in a browser outside the app, on a throwaway page with made-up
+agents.
+Every sidecar test file on its own, each with its own temp home, on the finished code: 152 of 153 pass (291 s, Node
+v26.8.1), the same count as before the change on the same Node; the one failure before and after is
+`brainsetup-sidecar`, which expects the Desktop under the temp home and gets this machine's real one. No test file
+was added (two were extended). The two card files were also run against the code broken on purpose in 15 ways, on a
+scratch copy: all 15 were caught.
+- **The small card (the agents' corner, `agent-home.js`) can be put away and called back.** Its header has a minus
+  that folds the whole corner, rows and result boxes, into the Jarvis bar: nothing of it is drawn and it takes no
+  clicks. The agents are not touched and the corner keeps up to date underneath. While it is folded with something
+  in it, the Agents button reads "Agents 2 · folded" and one press brings the corner back; in every other case the
+  button opens and closes the running-agents box, as before. With the Jarvis bar off, the box's own folded bar is
+  the way back, by the same rule (`agentHomeButtonAction`). The corner never comes back by itself, a new agent
+  draws no flight towards a folded corner, and folded or not is remembered across restarts. "All" in the header
+  opens the running-agents box, on the process whose card is open.
+- **A row of the small card opens into the full card of its process.** A click on the row (or Enter / Space on its
+  text) opens, under it, the card the big card shows for a selected process: name and state, time, lane, id, model,
+  folder, the latest lines, Open folder, Copy details. One is open at a time. Stop and Allow / Don't allow are left
+  out there, because the row already has them. It is filled from the monitor's picture by the agent's id; until
+  the picture has the agent, from what the row knows. An open card keeps the height it needs and is held shorter
+  only by the screen's own edge (then it scrolls as a whole); what is under it is pushed down while it is open, and
+  it never costs a result box (`agentHomeCardRoom`).
+- **The lines box of a process card opens on a click, and is never squeezed.** Fixed on the operator's report from
+  the throwaway page: on a short screen the lines box was down to one line behind a white scrollbar of its own.
+  Measured on a 1000 x 520 page before the fix: the card was held to 64 px to keep the result box under it on
+  screen, and inside it the lines box, the only part allowed to shrink, showed 14 px of its 89 px. Two causes, both
+  removed: the card was squeezed for what is under it (now only the screen's edge holds it), and its parts could
+  shrink (now none does: a held card scrolls whole, with the thin scrollbar of the other lists). The lines box
+  itself has no scrollbar any more: it shows its first eight lines with a "more" mark when there is more, and a
+  click on it (or Enter / Space) opens it to every line, again to fold it; a click that ends a selection of its
+  text does not toggle it. Open or folded is kept while the card shows the same process. After the fix, same
+  page, with longer lines: folded 133 px of 267 px with the mark, opened 286 px of 286 px, the result box still
+  there. The same card is in the big card's detail pane, which now scrolls as a whole when the box meets the
+  screen's height.
+- **One process card for both cards** (`process-card.js`, new). The big card's detail pane and the small card's row
+  are drawn by the same code, which also holds the palette and the button both use, what counts as failed, and
+  how a state and a time read. A card is redrawn only when what it says changes, so a new picture that says the
+  same no longer rebuilds it under the pointer or drops a selection in its lines.
+- **The big card (the running-agents box, `agent-box.js`) can hide failed processes.** A switch at the end of its
+  tab row, "Hide failed", takes every process that has ended and is painted red (failed, timed out) out of the
+  list in every tab; it then reads "Show failed (N)" and a line under the list says how many are hidden. Nothing
+  is removed: the monitor, its 24 hours, the folders and the alerts are untouched. A failure is still announced
+  while the switch is on, and a click on its alert shows its card. A process that is still running is never
+  hidden. The switch is offered when something failed, stays while it is on, and is remembered across restarts.
+- Tests first, each seen failing for its reason before the code: the shared module missing (`ENOENT`), the view's
+  new fields `undefined`, "the detail pane holds the process card", `press is not a function` and
+  `setMonitor is not a function`; the two later fixes the same way (the row's text not yet the button; the old
+  room rule answering 100 where no limit was expected). `test/agentbox.test.mjs` now also loads the corner on its
+  stand-in page; `test/agenthome.test.mjs` has the two page-free rules.
+- For a screen reader and the keyboard, a row's card is opened by the row's text (focus, Enter / Space, open or
+  not), not by the whole line: the line also holds the row's Stop, and a button inside something marked as a
+  button is lost to a screen reader. A mouse click anywhere on the line but on Stop opens it.
+- Known, left as it is: with only result boxes on screen there is no fold button (the minus is in the header, which
+  is there only while a row is); bringing the corner back replays its short entrance; the box is first drawn over
+  the Jarvis bar when it is opened in the same instant the bar appears (seen on the throwaway page; the code that
+  places the box was not touched, and the same was not tried on the code before this change).
+- Not measured: the installed app; a real agent in a folded corner; Linux and macOS; a screen reader.
+
 ### Project ledger, slice 2: lanes, work items wired to the to-do's steps, and news told exactly once (after cb19320)
 Spec: `docs/superpowers/specs/2026-12-01-ledger-slice2-lanes-design.md` (sections 4.2, 6 and 8 of the ledger design;
 the decision flow, section 7, is not in this slice). Report with every deviation and what is left:

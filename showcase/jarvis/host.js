@@ -605,6 +605,8 @@
     if (m.kind === 'agent_monitor') {
       Jarvis.notch?.setAgentMonitor?.(m);
       Jarvis.agentBox?.setSnapshot?.(m);
+      // The agents' corner reads the same picture: what a row's open process card says.
+      Jarvis.agentHome?.setMonitor?.(m);
       return;
     }
     // Background agents, whether or not a sidekick creature is on screen (their corner and the capsule need none).

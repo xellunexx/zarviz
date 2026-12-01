@@ -3,7 +3,11 @@
 // a "made" shelf under it with what it made as tiles that open with one click. Same frame, glass and type as the
 // research card (agent-panel.js) and the ask field (ask-bar.js). Minis are drawn by minis.js.
 // The overlay is click-through, so the host asks Jarvis.homeHit(x, y) (and on Linux Jarvis.homeRects()).
-// API: Jarvis.agentHome.event(e, { from }) .hatch([x, y]) .hatchOff() .send (set by host.js)
+// A row's line opens that agent's process card under it: the same card the running-agents box shows (process-card.js),
+// fed by the monitor's picture. The header's minus folds the whole corner into the Jarvis bar, where the Agents
+// button brings it back (notch.js; the box's folded bar when the bar is off); "All" opens the running-agents box.
+// API: Jarvis.agentHome.event(e, { from }) .hatch([x, y]) .hatchOff() .send (set by host.js) .setMonitor(picture)
+//      .fold() .unfold() .folded .hasContent .foldedWithContent .openId .boxCount
 (() => {
   const R = window.Jarvis;
   const INSET = 12;
@@ -18,6 +22,20 @@
     if (kind) return { folder: 'Open folder', file: 'Open file', url: 'Open page' }[kind] ?? null;
     return result?.files?.length ? 'Open folder' : null;
   };
+  // What a press on an Agents button does. One rule for the Jarvis bar's button and for the running-agents box's
+  // folded bar: a folded corner with something in it comes back ('restore'); in every other case the press goes to
+  // the box, as it always did ('box').
+  R.agentHomeButtonAction = ({ folded = false, hasContent = false } = {}) => (folded && hasContent ? 'restore' : 'box');
+  // An open process card and the room on screen. col: the column's height with the card open; card: the card's own
+  // height (0 with none open); top: where the card starts under the column's top; room: what the screen leaves under
+  // that top. The card keeps the height it needs: only the screen's own edge holds it shorter (maxHeight, null for
+  // no limit; never under `min`), and then it scrolls as a whole. It is not squeezed to keep what is under it on
+  // screen (squeezed, its lines were down to one): that is pushed down while the card is open. And it never costs a
+  // made box: those are dropped only when the column would be too tall without the card, as before there was one.
+  R.agentHomeCardRoom = ({ col = 0, card = 0, top = 0, room = 0, min = 120 } = {}) => ({
+    maxHeight: card > 0 && top + card > room ? Math.max(min, room - top) : null,
+    dropBoxes: col - card > room,
+  });
   if (typeof document === 'undefined') return;
 
   const css = `
@@ -46,7 +64,15 @@
 .ah.on { opacity: 1; transition-duration: .22s; animation: ah-unfold .22s var(--ease); }
 @keyframes ah-unfold { from { transform: scale(.9); } }
 .ah.gone { display: none; }
-.ah-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px 8px 14px; border-bottom: 1px solid #12302e; }
+.ah-head { display: flex; align-items: center; gap: 6px; box-sizing: border-box; min-height: 31px; padding: 4px 6px 4px 14px; border-bottom: 1px solid #12302e; }
+/* The header's two buttons: All (the running-agents box) and the minus that folds the corner into the Jarvis bar. */
+.ah-hbtn { all: unset; box-sizing: border-box; height: 22px; min-width: 22px; padding: 0 7px; display: grid; place-items: center; flex: none; cursor: pointer;
+  font: 700 11px/1.25 "Martian Mono", "Jarvis Arabic", ui-monospace, Menlo, monospace; color: var(--ink-3); transition: color .12s var(--ease), background-color .12s var(--ease); }
+.ah-hbtn:hover { color: var(--ink); background: #0d2a2a; }
+.ah-hbtn:active { color: var(--ink); background: #12302e; }
+.ah-hbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Folded into the Jarvis bar: not drawn at all, so it takes no room and no clicks. */
+.ah-col.folded { display: none; }
 .ah-dot { width: 6px; height: 6px; flex: none; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
 .ah-count { flex: 1; min-height: 1.3em; font-size: 11px; line-height: 1.3; text-transform: uppercase; color: var(--ink-3); white-space: nowrap; }
 .ah-rows { list-style: none; margin: 0; padding: 0; }
@@ -57,7 +83,11 @@
 .ah-row.fade.shut { transition: grid-template-rows .18s var(--ease); }
 .ah-row-in { min-height: 0; overflow: hidden; }
 .ah-row + .ah-row .ah-row-in { border-top: 1px solid #0f2725; }
-.ah-line { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; padding: 8px 6px 8px 12px; }
+.ah-line { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; padding: 8px 6px 8px 12px; cursor: pointer; }
+/* A row's line opens its process card (drawn by process-card.js) under it; the card scrolls inside when held short. */
+.ah-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ah-row.open .ah-line { background: #0a2022; }
+.ah-card { box-sizing: border-box; border-top: 1px solid #0f2725; padding: 9px 11px 10px; background: rgba(4, 13, 15, .92); overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(120, 255, 226, .35) transparent; }
 /* desktop.html pins every canvas (position: fixed, grab cursor): keep the minis in their row's flow. */
 .ah-mini, .ahs-mini { position: static; pointer-events: none; will-change: auto; }
 .ah-mini { width: 32px; height: 32px; display: block; }
@@ -160,8 +190,12 @@
   home.setAttribute('role', 'region'); home.setAttribute('aria-label', 'Agents');
   const homeIn = mk('div', 'ah-in'), head = mk('div', 'ah-head'), dot = mk('span', 'ah-dot'), count = mk('span', 'ah-count');
   dot.setAttribute('aria-hidden', 'true');
-  // The region is named "Agents"; the header itself is just the counts, on one line.
-  head.append(dot, count);
+  // The region is named "Agents"; the header is the counts on one line, then its two buttons.
+  const allBtn = mk('button', 'ah-hbtn ah-all', 'All'), minBtn = mk('button', 'ah-hbtn ah-min', '−');
+  allBtn.type = minBtn.type = 'button';
+  allBtn.title = 'Open the running-agents box'; allBtn.setAttribute('aria-label', allBtn.title);
+  minBtn.title = 'Minimise into the Jarvis bar (its Agents button brings this back)'; minBtn.setAttribute('aria-label', 'Minimise agents');
+  head.append(dot, count, allBtn, minBtn);
   const list = mk('ol', 'ah-rows');
   homeIn.append(head, list); home.append(homeIn);
   const shelvesEl = mk('div', 'ah-shelves');
@@ -177,6 +211,77 @@
   const flights = new Set();
   let hatch = null;
   const send = (msg) => api.send?.(msg);
+
+  // ---------- folded into the Jarvis bar, and back ----------
+  // Folded, the whole corner (rows and made boxes) is not drawn and takes no clicks; it keeps up to date underneath,
+  // so what comes back is current. It never comes back by itself: only the Agents button brings it (agentHomeButtonAction).
+  // Kept across restarts, like the running-agents box's position.
+  const FOLD_KEY = 'jarvis.agentHome.folded';
+  const store = (() => { try { return typeof localStorage !== 'undefined' && localStorage ? localStorage : null; } catch { return null; } })();
+  let folded = (() => { try { return store?.getItem(FOLD_KEY) === '1'; } catch { return false; } })();
+  col.classList.toggle('folded', folded);
+  const hasContent = () => anyLive() || shelves.length > 0;
+  // Something the corner draws came or went. The clicks it takes are worked out afresh, and when "folded with
+  // something in it" changes, the Agents button and the box's folded bar are told: they are the way back.
+  let told = false;
+  function changed() {
+    rects = null;
+    const holds = folded && hasContent();
+    if (holds === told) return;
+    told = holds;
+    if (R.agentBox?.sync) R.agentBox.sync(); else R.notch?.syncMonitorButtons?.();
+  }
+  function setFolded(on) {
+    on = !!on;
+    if (folded === on) return;
+    folded = on;
+    try { if (on) store?.setItem(FOLD_KEY, '1'); else store?.removeItem(FOLD_KEY); } catch {}
+    col.classList.toggle('folded', on);
+    R.trace?.('corner_fold', { on, rows: rows.size, boxes: shelves.length });
+    if (on) disarm(); else { place(); wake(); }
+    say(on ? 'Agents folded into the Jarvis bar.' : 'Agents are back on screen.');
+    changed();
+  }
+  minBtn.addEventListener('click', () => setFolded(true));
+  // All: the running-agents box, on the process whose card is open here when there is one.
+  allBtn.addEventListener('click', () => R.agentBox?.open?.(openId != null ? { selectId: openId } : {}));
+
+  // ---------- a row's process card ----------
+  // The card the running-agents box shows for a selected process, mounted under the row (process-card.js draws it for
+  // both). What it says comes from the monitor's picture, by the agent's id (the same id in both); until the picture
+  // has this agent, from what the row itself knows. Stop and the two answers are left out: the row has them.
+  let openId = null; // the row whose card is open; one at a time
+  let monitor = null; // the monitor's latest picture (host.js hands it to the box and to this corner)
+  const fromRow = (a) => ({
+    id: a.id, source: 'internal', name: a.title, state: a.state === 'working' ? 'running' : a.state, active: a.state === 'working' || a.state === 'waiting',
+    askQuestion: a.state === 'waiting' ? a.ask?.question : undefined,
+    latestActivity: a.state === 'failed' ? undefined : a.step, evidence: a.state === 'failed' ? a.reason : undefined,
+  });
+  const cardAgent = (row) => monitor?.agents?.find?.((m) => String(m.id) === String(row.id)) ?? fromRow(row.agent);
+  const cardCtx = {
+    host: 'home',
+    get dashboard() { return !!monitor?.dashboard?.available; },
+    send: (msg) => send(msg),
+    elapsedMs: (m) => (m.elapsedMs == null ? null : R.processCard.liveElapsed(m, monitor?.now, Date.now())),
+    // Its lines box was opened or folded: the card is fitted to the screen again.
+    resized: () => { if (!folded) place(); },
+  };
+  function paintCard(row) {
+    const open = openId === row.id && !row.leaving && !!R.processCard;
+    row.card.hidden = !open;
+    row.text.setAttribute('aria-expanded', String(open));
+    row.el.classList.toggle('open', open);
+    if (open) R.processCard.render(row.card, cardAgent(row), cardCtx);
+    else R.processCard?.clear(row.card);
+  }
+  function toggleCard(row) {
+    openId = openId === row.id ? null : row.id;
+    for (const r of rows.values()) paintCard(r);
+    if (!folded) place();
+  }
+  // The open card's time counts on between pictures (a card that says the same is not redrawn, only its time).
+  const cardTick = setInterval(() => { const row = !folded && openId != null ? rows.get(openId) : null; if (row && !row.card.hidden) paintCard(row); }, 1000);
+  cardTick?.unref?.();
   const sizeCanvas = (c, css) => { const d = dpr(); c.width = css * d; c.height = css * d; c.style.width = c.style.height = `${css}px`; return d; };
 
   // ---------- rows ----------
@@ -213,9 +318,17 @@
     yes.type = no.type = 'button';
     const askIn = mk('div', 'ah-ask-in'), askPad = mk('div', 'ah-ask-pad');
     btns.append(yes, no); askPad.append(q, btns); askIn.append(askPad); ask.append(askIn);
-    text.append(title, status); line.append(mini, text, x); inner.append(line, ask); el.append(inner);
-    const row = { id: a.id, el, mini, ctx: mini.getContext('2d'), title, status, x, ask, q, yes, no, agent: a, pose: 'work', poseAt: now(), hidden: false, seed: Math.random() * 6 };
+    // The line opens the process card under it: a click anywhere on it but its Stop, or Enter / Space on its text.
+    // The text is what is marked as the button (focus, role, open or not), not the line: the line also holds Stop,
+    // and a button inside something marked as a button is lost to a screen reader.
+    const card = mk('div', 'ah-card'); card.hidden = true; card.dataset.id = a.id;
+    line.dataset.id = a.id;
+    text.dataset.id = a.id; text.tabIndex = 0; text.setAttribute('role', 'button'); text.setAttribute('aria-expanded', 'false');
+    text.append(title, status); line.append(mini, text, x); inner.append(line, ask, card); el.append(inner);
+    const row = { id: a.id, el, line, text, card, mini, ctx: mini.getContext('2d'), title, status, x, ask, q, yes, no, agent: a, pose: 'work', poseAt: now(), hidden: false, seed: Math.random() * 6 };
     row.d = sizeCanvas(mini, 32);
+    line.addEventListener('click', (e) => { if (!e.target?.closest?.('button')) toggleCard(row); });
+    text.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleCard(row); } });
     x.addEventListener('click', () => {
       if (row.agent.state === 'failed') { send({ type: 'agent_dismiss', id: row.id }); removeRow(row, 'stop'); return; }
       if (armed !== row) { arm(row); return; }
@@ -254,6 +367,7 @@
     const pose = failed ? 'fail' : waiting ? 'wait' : 'work';
     if (pose !== row.pose && row.pose !== 'done' && row.pose !== 'stop') { row.pose = pose; row.poseAt = now(); }
     countLine();
+    if (openId === row.id) paintCard(row);
   }
   // Stop asks first: the first press arms it (Confirm), the second stops; 4 s or a click elsewhere puts it back.
   let armed = null;
@@ -282,6 +396,8 @@
   function removeRow(row, pose) {
     if (row.leaving) return;
     row.leaving = true; row.pose = pose; row.poseAt = now();
+    // Its card goes with it.
+    if (openId === row.id) { openId = null; paintCard(row); }
     countLine();
     const gone = () => glide(() => { row.el.remove(); rows.delete(row.id); showHome(); });
     const fold = () => {
@@ -323,6 +439,7 @@
       const hide = () => { if (!rows.size && !home.classList.contains('gone')) glide(() => { home.classList.add('gone'); flushShelves(); }); };
       if (was) goneT = setTimeout(hide, reduce() ? 130 : 270); else hide();
     }
+    changed();
   }
   const openRow = (row) => { requestAnimationFrame(() => row.el.classList.remove('shut')); };
 
@@ -406,6 +523,7 @@
       tiles.forEach((t, i) => { t.style.animationDelay = `${120 + i * 40}ms`; t.classList.add('pop'); });
     });
     wake();
+    changed();
   }
   // The sidecar's answer to a press on a box's open button or file tile (agents.mjs answerOpen).
   function showOpened(s, e) {
@@ -426,6 +544,7 @@
     if (sound) S('poof');
     s.el.classList.remove('on');
     setTimeout(() => glide(() => s.el.remove()), reduce() ? 130 : 270);
+    changed();
   }
 
   // ---------- hatching and the launch flight ----------
@@ -450,7 +569,8 @@
     setTimeout(() => h.c.remove(), 220);
   }
   function launch(row, from) {
-    if (reduce() || (!from && !hatch)) { endHatch(); openRow(row); return; }
+    // Folded: there is no corner to fly to, so the row just opens underneath.
+    if (folded || reduce() || (!from && !hatch)) { endHatch(); openRow(row); return; }
     row.hidden = true;
     const f = hatch ?? flyCanvas(from);
     if (hatch === f) hatch = null;
@@ -498,6 +618,21 @@
   // ---------- events from the sidecar ----------
   const api = {
     send: null,
+    get folded() { return folded; },
+    get hasContent() { return hasContent(); },
+    // Folded away with something in it: the Agents button (or the box's folded bar) must stay as the way back.
+    get foldedWithContent() { return folded && hasContent(); },
+    get openId() { return openId; },
+    get boxCount() { return shelves.length; },
+    fold() { setFolded(true); },
+    unfold() { setFolded(false); },
+    // The monitor's picture, as the running-agents box gets it: what an open process card says.
+    setMonitor(picture) {
+      monitor = picture && typeof picture === 'object' ? picture : null;
+      const row = openId != null ? rows.get(openId) : null;
+      // Its card may have grown or shrunk with the new lines: it is fitted to the room again.
+      if (row) { paintCard(row); if (!folded) place(); }
+    },
     hatch(at) { mount(); startHatch(at); },
     hatchOff: endHatch,
     event(e, { from = null } = {}) {
@@ -569,6 +704,8 @@
   // ---------- clicks on a click-through overlay ----------
   let rects = null, rectsAt = 0;
   const visibleRects = () => {
+    // Folded: nothing is drawn, so nothing takes a click.
+    if (folded) return [];
     if (rects && performance.now() - rectsAt < 100) return rects;
     rects = []; rectsAt = performance.now();
     if (!home.classList.contains('gone')) { const r = home.getBoundingClientRect(); if (r.width) rects.push([r.left, r.top, r.width, r.height]); }
@@ -581,6 +718,10 @@
   // Top right of the screen this overlay is on, inside its safe area; again when it moves to another screen.
   let placedY = null;
   const place = () => {
+    // The open process card, measured at its full height before it is held to the room there is.
+    const openRowNow = openId != null ? rows.get(openId) : null;
+    const card = openRowNow && !openRowNow.card.hidden ? openRowNow.card : null;
+    if (card) card.style.maxHeight = '';
     const size = [col.offsetWidth || 300, col.offsetHeight];
     // Dragged somewhere: it stays there (kept on the screen), and no longer follows the room the capsule takes.
     const [x, y] = userPos
@@ -592,9 +733,14 @@
     if (placedY != null && Math.abs(y - placedY) > 4) R.trace?.('boxes_moved', { from: placedY, to: y, top: R.safe?.top ?? 0 });
     placedY = y;
     col.style.transform = `translate(${x}px, ${y}px)`;
-    // A short screen: the oldest shelves go rather than running off its bottom.
+    // A short screen: the oldest shelves go rather than running off its bottom. An open process card does not count
+    // towards that, and is held shorter only by the screen's own edge (agentHomeCardRoom): it never costs a shelf.
     const room = innerHeight - (R.safe?.bottom ?? 0) - INSET - y;
-    while (shelves.length > 1 && col.offsetHeight > room) { const s = shelves.pop(); s.el.remove(); R.trace?.('box_dropped', { id: s.id, room }); }
+    const top = card ? card.getBoundingClientRect().top - col.getBoundingClientRect().top : 0;
+    const fit = () => R.agentHomeCardRoom({ col: col.offsetHeight, card: card ? card.offsetHeight : 0, top, room });
+    let f = fit();
+    while (shelves.length > 1 && f.dropBoxes) { const s = shelves.pop(); s.el.remove(); R.trace?.('box_dropped', { id: s.id, room }); f = fit(); }
+    if (card && f.maxHeight != null) card.style.maxHeight = `${f.maxHeight}px`;
   };
   addEventListener('resize', place);
   setInterval(place, 1000);

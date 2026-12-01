@@ -9,10 +9,16 @@ import vm from 'node:vm';
 const SURFACE_SRC = fs.readFileSync(new URL('../../../jarvis/surface.js', import.meta.url), 'utf8');
 const NOTCH_SRC = fs.readFileSync(new URL('../../../jarvis/notch.js', import.meta.url), 'utf8');
 const BOX_SRC = fs.readFileSync(new URL('../../../jarvis/agent-box.js', import.meta.url), 'utf8');
+// The process card both agent cards draw (process-card.js), and the agents' corner (agent-home.js), which is loaded
+// on the stand-in page only where a test asks for it (home: true).
+const CARD_SRC = fs.readFileSync(new URL('../../../jarvis/process-card.js', import.meta.url), 'utf8');
+const HOME_SRC = fs.readFileSync(new URL('../../../jarvis/agent-home.js', import.meta.url), 'utf8');
 
 const noop = () => {};
+// Values made inside a vm context have that context's prototypes: compared as plain data.
+const plain = (v) => JSON.parse(JSON.stringify(v));
 
-function createDomPage({ storage = new Map(), width = 1440, height = 900, safe = { top: 30, right: 0, bottom: 48, left: 0 } } = {}) {
+function createDomPage({ storage = new Map(), width = 1440, height = 900, safe = { top: 30, right: 0, bottom: 48, left: 0 }, home = false } = {}) {
   const allNodes = [], timers = [], rafs = [];
   function makeNode(tag) {
     const attrs = {}, kids = [], listeners = {};
@@ -50,6 +56,7 @@ function createDomPage({ storage = new Map(), width = 1440, height = 900, safe =
       getBoundingClientRect() { const r = this.rect; return { ...r, right: r.left + r.width, bottom: r.top + r.height }; },
       appendChild(c) { kids.push(c); c.parentElement = node; return c; },
       append(...c) { for (const x of c) { if (typeof x === 'object' && x) { kids.push(x); x.parentElement = node; } } },
+      prepend(...c) { for (const x of c.reverse()) { if (typeof x === 'object' && x) { kids.unshift(x); x.parentElement = node; } } },
       replaceChildren(...c) { kids.length = 0; for (const x of c) { if (typeof x === 'object' && x) { kids.push(x); x.parentElement = node; } } },
       get children() { return kids; },
       querySelector(sel) {
@@ -134,14 +141,20 @@ function createDomPage({ storage = new Map(), width = 1440, height = 900, safe =
     clearInterval: noop,
     getComputedStyle: (e) => ({ ...e._style, getPropertyValue: () => '' }),
   };
+  // The order desktop.html loads them in.
   vm.runInNewContext(SURFACE_SRC, ctx);
+  vm.runInNewContext(CARD_SRC, ctx);
+  if (home) vm.runInNewContext(HOME_SRC, ctx);
   vm.runInNewContext(NOTCH_SRC, ctx);
   vm.runInNewContext(BOX_SRC, ctx);
   const R = ctx.window.Jarvis;
+  if (home) R.agentHome.send = R.send;
   const capsule = allNodes.find((n) => n.classList.contains('nc'));
   const boxEl = allNodes.find((n) => n.classList.contains('agb'));
   const frames = (n = 3) => { for (let i = 0; i < n; i++) rafs.splice(0).forEach((f) => f(0)); };
-  return { R, capsule, boxEl, sent, copied, storage, frames, timers };
+  // Every node made so far that carries a class, oldest first.
+  const byClass = (cls) => allNodes.filter((n) => n.classList.contains(cls));
+  return { R, capsule, boxEl, sent, copied, storage, frames, timers, byClass };
 }
 
 function makeSnapshot({ agents = [], notifications = [], dashboard = { available: true, mode: 'live', liveRunning: true, dataUpdatedAt: 1000 } } = {}) {
@@ -168,7 +181,9 @@ function makeSnapshot({ agents = [], notifications = [], dashboard = { available
 // ---------- 1. Pure UI state mapping & zero-clutter checks ----------
 {
   const window = { Jarvis: {} };
-  vm.runInNewContext(BOX_SRC, { window, Math, Number, String, Array, Object });
+  const bare = { window, Math, Number, String, Array, Object };
+  vm.runInNewContext(CARD_SRC, bare);
+  vm.runInNewContext(BOX_SRC, bare);
   const derive = window.Jarvis.agentBoxDeriveView;
   const place = window.Jarvis.agentBoxPlace;
 
@@ -340,4 +355,387 @@ function makeSnapshot({ agents = [], notifications = [], dashboard = { available
   assert.equal(boxEl.classList.contains('on'), false, 'zero clutter when all agents finish and alerts are acknowledged');
 
   console.log('agentbox tests: passed');
+}
+
+// ---------- 3. The process card: its rules and its content, without a page ----------
+{
+  const window = { Jarvis: {} };
+  vm.runInNewContext(CARD_SRC, { window });
+  const C = window.Jarvis.processCard;
+
+  // What counts as failed: ended, and painted red (failed or timed out). Nothing still alive, nothing merely waiting.
+  const ended = { id: 'x', name: 'X', lane: 'internal · Scout', active: false };
+  assert.equal(C.isFailed({ ...ended, state: 'failed' }), true);
+  assert.equal(C.isFailed({ ...ended, state: 'failed', attentionKind: 'timeout' }), true, 'timed out');
+  assert.equal(C.isFailed({ ...ended, state: 'stale', attentionKind: 'timeout' }), true, 'timed out, whatever its state reads');
+  assert.equal(C.isFailed({ ...ended, state: 'running', attentionKind: 'timeout', active: true }), false, 'still running: never failed');
+  assert.equal(C.isRed({ ...ended, state: 'running', attentionKind: 'timeout', active: true }), true, 'though it is painted red');
+  for (const state of ['running', 'waiting', 'blocked', 'stale', 'quota', 'finished', 'stopped']) assert.equal(C.isFailed({ ...ended, state }), false, state);
+  assert.equal(C.isFailed(null), false);
+
+  // How a state and a time read (the box's own words, kept).
+  assert.equal(C.stateLabel({ state: 'waiting' }), 'Needs OK');
+  assert.equal(C.stateLabel({ state: 'failed', attentionKind: 'timeout' }), 'Timed out');
+  assert.equal(C.formatElapsed(65_000), '1m 05s');
+  assert.equal(C.formatElapsed(3_900_000), '1h 05m');
+  assert.equal(C.liveElapsed({ active: true, elapsedMs: 10_000 }, 1000, 4000), 13_000, 'a live one counts on from the picture');
+  assert.equal(C.liveElapsed({ active: false, elapsedMs: 10_000 }, 1000, 4000), 10_000, 'an ended one stands still');
+
+  // One content for both cards; the corner leaves out only the buttons its row already has.
+  const full = {
+    id: 'a57m', source: 'internal', name: 'Verify hardening', lane: 'internal · Builder', state: 'waiting', active: true, model: 'swe', effort: 'max',
+    projectDir: 'C:\\work\\x', askQuestion: 'Run the tests?', latestActivity: 'Waiting', stderrTail: ['e1'], stdoutTail: ['o1', 'o2'],
+    canAnswer: true, canStop: true, canOpenFolder: true, unreadEventIds: ['e9'],
+  };
+  const inBox = C.model(full, { host: 'box', elapsedMs: 65_000 }), inHome = C.model(full, { host: 'home', elapsedMs: 65_000 });
+  assert.deepEqual(plain(inBox.actions), ['ack', 'allow', 'deny', 'stop', 'folder', 'copy']);
+  assert.deepEqual(plain(inHome.actions), ['ack', 'folder', 'copy'], 'the row already has Stop and the two answers');
+  for (const k of ['id', 'title', 'elapsed', 'evidence']) assert.equal(inHome[k], inBox[k], `${k} is the same in both cards`);
+  assert.deepEqual(plain(inHome.chips), plain(inBox.chips), 'the same chips');
+  assert.equal(inBox.title, 'Verify hardening · Needs OK');
+  assert.equal(inBox.elapsed, '1m 05s');
+  assert.deepEqual(plain(inBox.chips).map((c) => c.text), ['internal · Builder', 'id: a57m', 'model: swe max', 'C:\\work\\x']);
+  assert.equal(inBox.evidence, 'Question: Run the tests?\nLatest: Waiting\n--- stderr ---\ne1\n--- stdout ---\no1\no2');
+  // An outside run offers the dashboard where there is one; a process with nothing to say says so.
+  const outside = { id: 'run-1', source: 'external', name: 'Devin CLI', lane: 'external · devin', state: 'failed', active: false, exitCode: 3, evidence: 'exit 3', latestActivity: 'exit 3', canOpenFolder: true };
+  assert.deepEqual(plain(C.model(outside, { host: 'box', dashboard: true }).actions), ['folder', 'dashboard', 'copy']);
+  assert.deepEqual(plain(C.model(outside, { host: 'box', dashboard: false }).actions), ['folder', 'copy']);
+  assert.ok(plain(C.model(outside, { host: 'box' }).chips).some((c) => c.text === 'exit: 3'));
+  const quiet = C.model({ id: 'q', name: 'Quiet', lane: 'internal · Scout', state: 'running', active: true }, { host: 'home' });
+  assert.equal(quiet.evidence, 'Waiting for activity…');
+  assert.equal(quiet.elapsed, '', 'no time known: none shown');
+  assert.deepEqual(plain(quiet.actions), ['copy']);
+  assert.equal(C.model(null), null);
+  // Copy details: what the card says, as text.
+  assert.equal(C.copyText(outside, 5000), 'Devin CLI (external · devin) — Failed · 5s\nEvidence: exit 3');
+
+  console.log('agentbox tests (process card): passed');
+}
+
+// ---------- 4. Hide failed, and the folded corner, in the box's view (no page) ----------
+{
+  const window = { Jarvis: {} };
+  const bare = { window };
+  vm.runInNewContext(CARD_SRC, bare);
+  vm.runInNewContext(BOX_SRC, bare);
+  const derive = window.Jarvis.agentBoxDeriveView, C = window.Jarvis.processCard;
+  const ids = (rows) => Array.from(rows, (a) => a.id);
+  const run = (id, more = {}) => ({ id, source: 'internal', name: id, lane: 'internal · Scout', state: 'running', active: true, needsAttention: false, elapsedMs: 1000, unreadEventIds: [], ...more });
+  const dead = (id, more = {}) => run(id, { state: 'failed', active: false, needsAttention: true, attentionKind: 'failed', attentionSeverity: 'error', ...more });
+  const agents = [
+    run('r1'), run('r2'), dead('f1'), dead('f2', { attentionKind: 'timeout' }),
+    run('s1', { state: 'stopped', active: false }), run('b1', { state: 'blocked', needsAttention: true, attentionKind: 'blocked' }),
+    run('t1', { attentionKind: 'timeout', needsAttention: true }),
+  ];
+  const snap = makeSnapshot({ agents });
+
+  // Off: everything is listed, and the switch is offered because something failed.
+  const shown = derive(snap, { expanded: true });
+  assert.deepEqual(ids(shown.rows), ['r1', 'r2', 'f1', 'f2', 's1', 'b1', 't1']);
+  assert.deepEqual([shown.hideFailed, shown.hiddenFailedCount, shown.canHideFailed, shown.totalCount, shown.attentionCount], [false, 0, true, 7, 4]);
+  assert.equal(shown.switchText, 'Hide failed');
+  assert.equal(shown.hiddenNote, '');
+
+  // On: the failed and the timed out leave the list in every tab, the tabs count what is listed, a line says how many.
+  const hid = derive(snap, { expanded: true, hideFailed: true });
+  assert.deepEqual(ids(hid.rows), ['r1', 'r2', 's1', 'b1', 't1'], 'stopped, blocked and a running one that looks timed out all stay');
+  assert.deepEqual([hid.hideFailed, hid.hiddenFailedCount, hid.totalCount, hid.activeCount, hid.attentionCount], [true, 2, 5, 4, 2]);
+  assert.equal(hid.switchText, 'Show failed (2)');
+  assert.equal(hid.hiddenNote, '2 failed processes hidden. Nothing was removed.');
+  for (const a of agents.filter((a) => !ids(hid.rows).includes(a.id))) assert.ok(C.isRed(a) && !a.active, `${a.id}: every hidden one has ended and is one the box paints red`);
+  assert.deepEqual(ids(derive(snap, { expanded: true, hideFailed: true, filter: 'attention' }).rows), ['b1', 't1']);
+  assert.deepEqual(ids(derive(snap, { expanded: true, hideFailed: true, filter: 'active' }).rows), ['r1', 'r2', 'b1', 't1']);
+  assert.equal(snap.agents.length, 7, 'nothing is taken out of the picture itself');
+
+  // The selection moves off a hidden one; only an alert's click shows a hidden process's card, and its row stays out.
+  assert.notEqual(derive(snap, { expanded: true, hideFailed: true, selectedId: 'f1' }).selectedId, 'f1');
+  const asked = derive(snap, { expanded: true, hideFailed: true, selectedId: 'r1', shownHiddenId: 'f1' });
+  assert.equal(asked.selectedId, 'f1');
+  assert.equal(asked.selectedAgent.id, 'f1');
+  assert.ok(!ids(asked.rows).includes('f1'));
+  assert.equal(derive(snap, { expanded: true, hideFailed: false, selectedId: 'r1', shownHiddenId: 'f1' }).selectedId, 'r1', 'with the switch off there is nothing hidden to show');
+
+  // A list that is empty only because of the switch says so.
+  const onlyFailed = derive(makeSnapshot({ agents: [dead('f1'), dead('f2')] }), { expanded: true, hideFailed: true });
+  assert.equal(onlyFailed.rows.length, 0);
+  assert.equal(onlyFailed.emptyText, 'Only failed processes here, and they are hidden.');
+  assert.equal(derive(makeSnapshot({ agents: [dead('f1')] }), { expanded: true, hideFailed: true }).hiddenNote, '1 failed process hidden. Nothing was removed.');
+  assert.equal(derive(makeSnapshot({ agents: [run('r1'), run('r2')] }), { expanded: true, filter: 'attention' }).emptyText, 'No agents in this filter.');
+  assert.equal(derive(makeSnapshot(), { expanded: true }).emptyText, 'No active agents.');
+
+  // The switch can always be reached: offered with one failed process, and kept while it is on with nothing failed.
+  const oneFailed = derive(makeSnapshot({ agents: [dead('f1')] }), { expanded: true });
+  assert.deepEqual([oneFailed.canHideFailed, oneFailed.showTabs], [true, true]);
+  const onButNone = derive(makeSnapshot({ agents: [run('r1')] }), { expanded: true, hideFailed: true });
+  assert.deepEqual([onButNone.canHideFailed, onButNone.showTabs, onButNone.hiddenFailedCount, onButNone.switchText], [true, true, 0, 'Show failed (0)']);
+  const plainOne = derive(makeSnapshot({ agents: [run('r1')] }), { expanded: true });
+  assert.deepEqual([plainOne.canHideFailed, plainOne.showTabs], [false, false], 'one healthy agent: no tab row, as before');
+  assert.equal(derive(makeSnapshot({ agents: [run('r1'), run('r2')] }), { expanded: true }).showTabs, true, 'two rows: the tabs, as before');
+
+  // The folded corner: with the bar off and nothing active, the box's folded bar stays as the way back.
+  const idle = makeSnapshot();
+  const foldedClassic = derive(idle, { expanded: false, notchEnabled: false, notchOpen: false, homeFolded: true });
+  assert.deepEqual([foldedClassic.visible, foldedClassic.mode, foldedClassic.compactText], [true, 'collapsed', 'Agents card folded away']);
+  assert.equal(derive(idle, { expanded: false, notchEnabled: false, notchOpen: false, homeFolded: false }).mode, 'hidden', 'not folded: nothing, as before');
+  assert.equal(derive(idle, { expanded: false, notchEnabled: true, notchOpen: true, homeFolded: true }).mode, 'hidden', 'bar open: its button is the way back');
+  assert.equal(derive(snap, { expanded: false, notchEnabled: false, notchOpen: false, homeFolded: true }).compactText, snap.summary.compactText, 'with agents active the bar says what it says today');
+
+  console.log('agentbox tests (hide failed, folded corner): passed');
+}
+
+const runAgent = (id, more = {}) => ({ id, source: 'internal', name: id, lane: 'internal · Scout', state: 'running', active: true, needsAttention: false, elapsedMs: 1000, unreadEventIds: [], ...more });
+const deadAgent = (id, more = {}) => runAgent(id, { state: 'failed', active: false, needsAttention: true, attentionKind: 'failed', attentionSeverity: 'error', ...more });
+const texts = (root, sel) => root.querySelectorAll(sel).map((n) => n.textContent);
+
+// ---------- 5. The box on the page: the process card in its detail pane, and the Hide failed switch ----------
+{
+  const store = new Map();
+  const p = createDomPage({ storage: store });
+  const { R, boxEl, sent, copied } = p;
+  R.notch.enabled = true;
+  const feed = (s) => { R.notch.setAgentMonitor(s); R.agentBox.setSnapshot(s); p.frames(); };
+  const rowIds = () => boxEl.querySelectorAll('.agb-row').map((r) => r.dataset.id);
+  const rowOf = (id) => boxEl.querySelectorAll('.agb-row').find((r) => r.dataset.id === id);
+  const snap = makeSnapshot({
+    agents: [
+      runAgent('r1', { name: 'Reviewer', canStop: true, canOpenFolder: true, latestActivity: 'Probing' }),
+      deadAgent('f1', { name: 'Builder', attentionKind: 'timeout', evidence: 'Took longer than 30 minutes', latestActivity: 'Took longer than 30 minutes', unreadEventIds: ['e1'], canOpenFolder: true }),
+      deadAgent('f2', { name: 'Scout' }),
+    ],
+    notifications: [{ id: 'e1', agentId: 'f1', agentName: 'Builder', kind: 'timeout', severity: 'error', summary: 'Builder timed out', evidence: 'Took longer than 30 minutes', acknowledged: false }],
+  });
+  feed(snap);
+  R.agentBox.open();
+  assert.ok(boxEl.classList.contains('pcard-vars'), 'the box takes the palette it shares with the corner');
+  assert.deepEqual(rowIds(), ['r1', 'f1', 'f2']);
+
+  // The detail pane is the process card.
+  const detail = boxEl.querySelector('.agb-detail');
+  assert.equal(R.agentBox.selectedId, 'f1', 'the alerted one is selected');
+  assert.ok(detail.classList.contains('pcard'), 'the detail pane holds the process card');
+  assert.equal(detail.querySelector('.pcard-title').textContent, 'Builder · Timed out');
+  assert.deepEqual(texts(detail, '.pcard-chip'), ['internal · Scout', 'id: f1']);
+  assert.equal(detail.querySelector('.pcard-evidence').textContent, 'Latest: Took longer than 30 minutes');
+  assert.deepEqual(texts(detail, '.pcard-btn'), ['Acknowledge', 'Open folder', 'Copy details']);
+  detail.querySelector('.pcard-ack').fire('click');
+  assert.deepEqual(sent.at(-1), { type: 'agent_monitor_ack', agentId: 'f1' });
+
+  // A picture that says the same leaves the card alone (what is selected in it stays selected); a new line redraws it.
+  rowOf('r1').fire('click');
+  assert.deepEqual(texts(detail, '.pcard-btn'), ['Stop', 'Open folder', 'Copy details']);
+  const lines = detail.querySelector('.pcard-evidence');
+  feed(snap);
+  assert.equal(detail.querySelector('.pcard-evidence'), lines, 'same words: the same node');
+  feed(makeSnapshot({ agents: [{ ...snap.agents[0], latestActivity: 'Probing more' }, snap.agents[1], snap.agents[2]], notifications: snap.notifications }));
+  assert.notEqual(detail.querySelector('.pcard-evidence'), lines);
+  assert.equal(detail.querySelector('.pcard-evidence').textContent, 'Latest: Probing more');
+  // The lines box opens on a click (or a key), to be read in full; it has no scrollbar of its own. It stays open
+  // through new pictures of the same process, and is folded again for another process.
+  const linesBox = () => detail.querySelector('.pcard-evidence');
+  assert.deepEqual([linesBox().getAttribute('role'), linesBox().tabIndex, linesBox().getAttribute('aria-expanded'), linesBox().classList.contains('open')], ['button', 0, 'false', false]);
+  linesBox().fire('click');
+  assert.deepEqual([linesBox().getAttribute('aria-expanded'), linesBox().classList.contains('open')], ['true', true]);
+  feed(makeSnapshot({ agents: [{ ...snap.agents[0], latestActivity: 'Probing still more' }, snap.agents[1], snap.agents[2]], notifications: snap.notifications }));
+  assert.deepEqual([linesBox().textContent, linesBox().classList.contains('open')], ['Latest: Probing still more', true], 'redrawn with new words, still open');
+  linesBox().fire('keydown', { key: 'Enter' });
+  assert.equal(linesBox().getAttribute('aria-expanded'), 'false');
+  linesBox().fire('keydown', { key: ' ' });
+  assert.equal(linesBox().getAttribute('aria-expanded'), 'true');
+  rowOf('f2').fire('click');
+  assert.equal(linesBox().getAttribute('aria-expanded'), 'false', 'another process: folded again');
+  rowOf('r1').fire('click');
+  assert.equal(linesBox().getAttribute('aria-expanded'), 'false');
+  // Nothing in the card is squeezed when its place is short: the parts keep their height and the card scrolls whole.
+  assert.match(CARD_SRC, /\.pcard > \* \{ flex: none; \}/, 'the parts of the card do not shrink');
+  assert.match(CARD_SRC, /\.pcard-evidence \{[^}]*overflow: hidden;/, 'the lines box has no scrollbar of its own');
+  assert.match(CARD_SRC, /\.pcard-evidence\.open \{ max-height: none; \}/, 'open, it shows every line');
+  // Stop asks first, as it did.
+  detail.querySelector('.pcard-stop').fire('click');
+  assert.equal(detail.querySelector('.pcard-stop').textContent, 'Confirm stop');
+  assert.ok(!sent.some((m) => m.type === 'agent_stop'), 'one press stops nothing');
+  detail.querySelector('.pcard-stop').fire('click');
+  assert.deepEqual(sent.at(-1), { type: 'agent_stop', id: 'r1' });
+  detail.querySelector('.pcard-copy').fire('click');
+  assert.match(copied.at(-1), /^Reviewer \(internal · Scout\) — Running · /);
+  feed(snap);
+
+  // The switch: offered because something failed; one press and the failed leave the list, counted and remembered.
+  const sw = boxEl.querySelector('.agb-hide'), tabs = boxEl.querySelector('.agb-tabs'), note = boxEl.querySelector('.agb-hidden-note');
+  assert.deepEqual([sw.hidden, sw.textContent, tabs.hidden, note.hidden], [false, 'Hide failed', false, true]);
+  sw.fire('click');
+  assert.deepEqual(rowIds(), ['r1']);
+  assert.deepEqual([sw.textContent, sw.getAttribute('aria-pressed'), store.get('jarvis.agentBox.hideFailed')], ['Show failed (2)', 'true', '1']);
+  assert.deepEqual([note.hidden, note.textContent], [false, '2 failed processes hidden. Nothing was removed.']);
+  assert.deepEqual(texts(boxEl, '.agb-tab'), ['All (1)', 'Active (1)', 'Attention (0)']);
+
+  // A failure is still announced while failed ones are hidden, and its alert opens its card; its row stays out.
+  assert.equal(boxEl.classList.contains('has-alert'), true, 'the box still flashes for the unread failure');
+  const alerts = boxEl.querySelectorAll('.agb-alert-item');
+  assert.equal(alerts.length, 1);
+  alerts[0].fire('click');
+  assert.equal(R.agentBox.selectedId, 'f1');
+  assert.equal(detail.querySelector('.pcard-title').textContent, 'Builder · Timed out');
+  assert.deepEqual(rowIds(), ['r1']);
+  rowOf('r1').fire('click');
+  assert.equal(R.agentBox.selectedId, 'r1', 'a click on a row goes back to the list');
+
+  // Nothing listed because of the switch: the list says why, the switch is still there, Copy says what is hidden.
+  feed(makeSnapshot({ agents: [snap.agents[1], snap.agents[2]], notifications: [{ ...snap.notifications[0], acknowledged: true }] }));
+  assert.deepEqual(rowIds(), []);
+  assert.equal(boxEl.querySelector('.agb-empty').textContent, 'Only failed processes here, and they are hidden.');
+  assert.deepEqual([sw.hidden, tabs.hidden], [false, false]);
+  boxEl.querySelector('.agb-copy').fire('click');
+  assert.equal(copied.at(-1), '(2 failed processes hidden)');
+
+  // Remembered: the next launch starts with the switch on. Switched off, they are all back and nothing is kept.
+  const p2 = createDomPage({ storage: store });
+  p2.R.notch.enabled = true;
+  p2.R.notch.setAgentMonitor(snap); p2.R.agentBox.setSnapshot(snap); p2.frames();
+  p2.R.agentBox.open();
+  const rows2 = () => p2.boxEl.querySelectorAll('.agb-row').map((r) => r.dataset.id);
+  assert.deepEqual(rows2(), ['r1'], 'on at launch');
+  p2.boxEl.querySelector('.agb-hide').fire('click');
+  assert.deepEqual(rows2(), ['r1', 'f1', 'f2']);
+  assert.equal(store.has('jarvis.agentBox.hideFailed'), false);
+  assert.equal(p2.boxEl.querySelector('.agb-hidden-note').hidden, true);
+
+  // Nothing failed and the switch off: no switch on screen.
+  feed(makeSnapshot({ agents: [runAgent('r1'), runAgent('r2')] }));
+  sw.fire('click');
+  assert.deepEqual([sw.hidden, sw.textContent, tabs.hidden], [true, 'Hide failed', false]);
+
+  console.log('agentbox tests (box on the page): passed');
+}
+
+// ---------- 6. The agents' corner on the page: a row opens the process card; it folds into the Jarvis bar and back ----------
+{
+  const store = new Map();
+  const p = createDomPage({ storage: store, home: true });
+  const { R, capsule, boxEl, sent } = p;
+  R.notch.enabled = true;
+  const feed = (s) => { R.notch.setAgentMonitor(s); R.agentBox.setSnapshot(s); R.agentHome.setMonitor(s); p.frames(); };
+  const snap = makeSnapshot({
+    agents: [
+      runAgent('a1', { name: 'Re-review', lane: 'internal · Reviewer', model: 'swe', latestActivity: 'Probing the shared lane', canStop: true, canOpenFolder: true }),
+      runAgent('a2', { name: 'Inventory', state: 'waiting', needsAttention: true, attentionKind: 'blocked', askQuestion: 'Run it?', canAnswer: true, canStop: true }),
+    ],
+  });
+  feed(snap);
+  R.agentHome.event({ type: 'update', agent: { id: 'a1', title: 'Re-review', state: 'working', step: 'Probing' } });
+  R.agentHome.event({ type: 'ask', agent: { id: 'a2', title: 'Inventory', state: 'waiting', ask: { question: 'Run it?' } } });
+  p.frames();
+  const col = p.byClass('ah-col')[0], rbtn = capsule.querySelector('.nc-rbtn-agents');
+  const line = (id) => p.byClass('ah-line').find((l) => l.dataset.id === id);
+  const card = (id) => p.byClass('ah-card').find((c) => c.dataset.id === id);
+  assert.deepEqual([R.agentHome.folded, R.agentHome.hasContent, R.agentHome.openId], [false, true, null]);
+  assert.equal(R.homeHit(550, 100), true, 'the corner takes clicks where it is drawn');
+  assert.equal(R.homeRects().length, 1);
+  assert.equal(rbtn.textContent, 'Agents 2');
+
+  // A click on a row opens its process card under it; the row's own buttons are left out of the card.
+  // What a keyboard or a screen reader opens it by is the row's text, not the whole line: the line also holds the
+  // row's Stop button, and a button inside something marked as a button is lost to a screen reader.
+  const opener = (id) => p.byClass('ah-text').find((t) => t.dataset.id === id);
+  assert.deepEqual([opener('a1').getAttribute('role'), opener('a1').tabIndex, line('a1').getAttribute('role')], ['button', 0, null]);
+  assert.deepEqual([opener('a1').getAttribute('aria-expanded'), card('a1').hidden], ['false', true]);
+  line('a1').fire('click');
+  assert.deepEqual([R.agentHome.openId, opener('a1').getAttribute('aria-expanded'), card('a1').hidden], ['a1', 'true', false]);
+  assert.ok(card('a1').classList.contains('pcard'), 'the same process card as the box');
+  assert.equal(card('a1').querySelector('.pcard-title').textContent, 'Re-review · Running');
+  assert.deepEqual(texts(card('a1'), '.pcard-chip'), ['internal · Reviewer', 'id: a1', 'model: swe']);
+  assert.equal(card('a1').querySelector('.pcard-evidence').textContent, 'Latest: Probing the shared lane');
+  assert.deepEqual(texts(card('a1'), '.pcard-btn'), ['Open folder', 'Copy details'], 'no second Stop: the row has one');
+  card('a1').querySelector('.pcard-folder').fire('click');
+  assert.deepEqual(sent.at(-1), { type: 'agent_folder', id: 'a1' });
+  // A new picture updates the open card in place; one that says the same leaves it alone.
+  const lines = card('a1').querySelector('.pcard-evidence');
+  feed(snap);
+  assert.equal(card('a1').querySelector('.pcard-evidence'), lines);
+  feed(makeSnapshot({ agents: [{ ...snap.agents[0], latestActivity: 'Reading the fold' }, snap.agents[1]] }));
+  assert.equal(card('a1').querySelector('.pcard-evidence').textContent, 'Latest: Reading the fold');
+  assert.equal(R.agentHome.openId, 'a1', 'still open');
+  // Its lines box opens on a click here too, and a click on it does not close the row's card.
+  card('a1').querySelector('.pcard-evidence').fire('click');
+  assert.deepEqual([card('a1').querySelector('.pcard-evidence').getAttribute('aria-expanded'), R.agentHome.openId], ['true', 'a1']);
+  // One at a time; a second click closes; a key does what a click does.
+  line('a2').fire('click');
+  assert.deepEqual([R.agentHome.openId, card('a1').hidden, card('a2').hidden, opener('a1').getAttribute('aria-expanded')], ['a2', true, false, 'false']);
+  assert.deepEqual(texts(card('a2'), '.pcard-btn'), ['Copy details'], 'the question and its two answers stay on the row');
+  line('a2').fire('click');
+  assert.deepEqual([R.agentHome.openId, card('a2').hidden], [null, true]);
+  opener('a2').fire('keydown', { key: 'Enter' });
+  assert.equal(R.agentHome.openId, 'a2');
+  opener('a2').fire('keydown', { key: ' ' });
+  assert.equal(R.agentHome.openId, null);
+  // A process the picture does not have yet: the card says what the row knows.
+  R.agentHome.event({ type: 'update', agent: { id: 'a9', title: 'Newcomer', state: 'working', step: 'Starting up' } });
+  line('a9').fire('click');
+  assert.equal(card('a9').querySelector('.pcard-title').textContent, 'Newcomer · Running');
+  assert.equal(card('a9').querySelector('.pcard-evidence').textContent, 'Latest: Starting up');
+  // "All" opens the box, on the process whose card is open.
+  line('a1').fire('click');
+  p.byClass('ah-all')[0].fire('click');
+  assert.deepEqual([R.agentBox.isExpanded, R.agentBox.selectedId], [true, 'a1']);
+  R.agentBox.collapse();
+
+  // A made box, to see that folding keeps it.
+  R.agentHome.event({ type: 'done', agent: { id: 'z1', title: 'Earlier job', state: 'done', result: { outcome: 'Wrote the notes.', files: [] } } });
+  assert.equal(R.agentHome.boxCount, 1);
+  assert.equal(R.homeRects().length, 2, 'the rows and the made box');
+
+  // Fold: nothing is drawn, nothing takes a click, and it is remembered. The Agents button says it holds the corner.
+  p.byClass('ah-min')[0].fire('click');
+  assert.deepEqual([R.agentHome.folded, R.agentHome.foldedWithContent, col.classList.contains('folded')], [true, true, true]);
+  assert.equal(R.homeHit(550, 100), false, 'a folded corner takes no clicks');
+  assert.equal(R.homeRects().length, 0);
+  assert.equal(store.get('jarvis.agentHome.folded'), '1');
+  assert.deepEqual([rbtn.hidden, rbtn.textContent, rbtn.dataset.folded], [false, 'Agents 2 · folded', 'true']);
+  // It keeps up to date while folded, and a new agent draws no flight towards a corner that is not there.
+  const flights = p.byClass('ah-fly').length;
+  R.agentHome.event({ type: 'launch', agent: { id: 'a3', title: 'Late one', state: 'working', step: 'Starting' } }, { from: [10, 10] });
+  assert.equal(p.byClass('ah-fly').length, flights, 'no flight while folded');
+  assert.ok(line('a3'), 'its row is there for when the corner comes back');
+  assert.equal(R.agentHome.folded, true, 'and it does not come back by itself');
+
+  // The rule: folded with something in it, a press on the Agents button brings the corner back, and only that.
+  rbtn.fire('click');
+  assert.deepEqual([R.agentHome.folded, R.agentBox.isExpanded, col.classList.contains('folded')], [false, false, false]);
+  assert.equal(R.homeHit(550, 100), true);
+  assert.equal(R.agentHome.boxCount, 1, 'the made box is still there');
+  assert.equal(R.homeRects().length, 2);
+  assert.equal(store.has('jarvis.agentHome.folded'), false);
+  assert.deepEqual([rbtn.textContent, rbtn.dataset.folded], ['Agents 2', 'false']);
+  // Not folded: the button opens and closes the box, as it always did.
+  rbtn.fire('click');
+  assert.equal(R.agentBox.isExpanded, true);
+  rbtn.fire('click');
+  assert.equal(R.agentBox.isExpanded, false);
+  // Not folded, a launch flies as before (the premise of the check above).
+  R.agentHome.event({ type: 'launch', agent: { id: 'a4', title: 'Flyer', state: 'working', step: 'Starting' } }, { from: [10, 10] });
+  assert.equal(p.byClass('ah-fly').length, flights + 1);
+
+  // Folded with nothing active and no alert: the button is still there, because it is the way back.
+  p.byClass('ah-min')[0].fire('click');
+  feed(makeSnapshot());
+  assert.deepEqual([rbtn.hidden, rbtn.textContent], [false, 'Agents · folded']);
+  // With the Jarvis bar off, the box's folded bar is the way back, by the same rule.
+  R.notch.enabled = false;
+  R.notch.close();
+  R.agentBox.sync();
+  assert.deepEqual([boxEl.classList.contains('on'), boxEl.classList.contains('collapsed')], [true, true]);
+  assert.equal(boxEl.querySelector('.agb-bar-text').textContent, 'Agents card folded away');
+  boxEl.querySelector('.agb-bar-open').fire('click');
+  assert.deepEqual([R.agentHome.folded, R.agentBox.isExpanded], [false, false], 'the corner came back; the box did not open');
+  assert.equal(boxEl.classList.contains('on'), false, 'and with nothing active the folded bar has gone again');
+
+  // Remembered across a restart.
+  p.byClass('ah-min')[0].fire('click');
+  const p2 = createDomPage({ storage: store, home: true });
+  assert.equal(p2.R.agentHome.folded, true, 'starts folded');
+  assert.equal(p2.R.agentHome.foldedWithContent, false, 'with nothing in it yet');
+  p2.R.agentHome.event({ type: 'update', agent: { id: 'b1', title: 'After restart', state: 'working', step: 'Working' } });
+  assert.equal(p2.R.agentHome.foldedWithContent, true);
+  assert.equal(p2.R.homeRects().length, 0);
+
+  console.log('agentbox tests (corner on the page): passed');
 }

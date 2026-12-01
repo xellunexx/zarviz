@@ -55,4 +55,28 @@ assert.equal(label({ outcome: 'x', files: [{ name: 'a.md' }], place: { kind: 'ur
 assert.equal(label({ outcome: 'Found it.', files: [], place: null }), null, 'an answer with nowhere to go: no button');
 assert.equal(label(null), null);
 assert.ok(/\.ahs-out, \.ahs-need \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis/.test(homeSrc), 'the outcome stays on one line');
+
+// The Agents button's one rule (the Jarvis bar's button, and the box's folded bar when the bar is off): a folded
+// corner with something in it comes back; in every other case the press goes to the box, as it always did.
+const press = window.Jarvis.agentHomeButtonAction;
+assert.equal(press({ folded: true, hasContent: true }), 'restore');
+assert.equal(press({ folded: true, hasContent: false }), 'box', 'folded but empty: nothing to bring back');
+assert.equal(press({ folded: false, hasContent: true }), 'box', 'not folded: the box, as before');
+assert.equal(press({ folded: false, hasContent: false }), 'box');
+assert.equal(press(), 'box');
+
+// An open process card and the room on screen. The column is col tall, card of it is the open card, top is where
+// the card starts under the column's top, room is what the screen leaves under that top. The card keeps the height
+// it needs: only the screen's own edge holds it shorter (then it scrolls as a whole, never under its least height),
+// so it is not squeezed to make room for what is under it; that is pushed down while the card is open. And it
+// never costs a made box: the made boxes are dropped only when the column without the card is too tall, as before
+// there was a card.
+const room = (o) => ({ ...window.Jarvis.agentHomeCardRoom(o) });
+assert.deepEqual(room({ col: 400, card: 150, top: 120, room: 600 }), { maxHeight: null, dropBoxes: false }, 'it all fits');
+assert.deepEqual(room({ col: 700, card: 200, top: 130, room: 600 }), { maxHeight: null, dropBoxes: false }, 'what is under it runs past the edge; the card is not squeezed for it');
+assert.deepEqual(room({ col: 900, card: 300, top: 400, room: 600 }), { maxHeight: 200, dropBoxes: false }, 'the card itself would pass the edge: held to it');
+assert.deepEqual(room({ col: 900, card: 300, top: 560, room: 600 }), { maxHeight: 120, dropBoxes: false }, 'never under its least height');
+assert.deepEqual(room({ col: 900, card: 200, top: 100, room: 600 }), { maxHeight: null, dropBoxes: true }, 'too tall even without the card: the old rule');
+assert.deepEqual(room({ col: 700, card: 0, room: 600 }), { maxHeight: null, dropBoxes: true }, 'no card open: the old rule alone');
+assert.deepEqual(room({ col: 500, card: 0, room: 600 }), { maxHeight: null, dropBoxes: false });
 console.log('agenthome tests: passed');

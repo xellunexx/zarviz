@@ -1174,14 +1174,18 @@
     const active = Number(m.activeCount) || 0;
     const unread = Number(m.unreadCount) || 0;
     const expanded = !!R.agentBox?.isExpanded;
-    const showBtn = active > 0 || unread > 0 || expanded;
-    const text = active > 0 && unread > 0
+    // The agents' corner folded away with something in it (agent-home.js): this button is then the way back, so it
+    // shows even with nothing active, and says so in words (not by colour alone).
+    const folded = !!R.agentHome?.foldedWithContent;
+    const showBtn = active > 0 || unread > 0 || expanded || folded;
+    const counts = active > 0 && unread > 0
       ? `Agents ${active} · !${unread}`
       : active > 0
         ? `Agents ${active}`
         : unread > 0
           ? `Alert !${unread}`
           : 'Agents';
+    const text = folded ? `${counts} · folded` : counts;
     const sev = m.highestSeverity || (unread > 0 ? 'warn' : '');
     for (const b of [btnAgents, rbtnAgents, jtAgentsBtn]) {
       if (!b) continue;
@@ -1189,8 +1193,9 @@
       b.textContent = text;
       b.classList.toggle('has-alert', unread > 0);
       b.dataset.active = String(expanded);
+      b.dataset.folded = String(folded);
       b.dataset.severity = sev;
-      b.title = m.compactText || 'Show running agents';
+      b.title = folded ? 'Bring the agents card back' : (m.compactText || 'Show running agents');
     }
     el.classList.toggle('has-alert', unread > 0);
     el.dataset.alertSeverity = unread > 0 ? (sev || 'warn') : '';
@@ -1214,8 +1219,12 @@
     return null;
   };
 
+  // One rule for every Agents button (agent-home.js, agentHomeButtonAction): a folded agents' corner with something
+  // in it comes back first; in every other case the press opens or closes the running-agents box, as it always did.
   const toggleAgentBox = () => {
-    R.agentBox?.toggle?.();
+    const home = R.agentHome;
+    if (home && R.agentHomeButtonAction?.({ folded: home.folded, hasContent: home.hasContent }) === 'restore') home.unfold();
+    else R.agentBox?.toggle?.();
     syncMonitorUi();
   };
 
