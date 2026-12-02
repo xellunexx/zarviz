@@ -8,7 +8,8 @@
 // streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
 // its first prompt. FAKE_DEVIN_CHAT=1 makes every model answer like 'swe-chat' (the sidecar's own tests pick a model
 // from `models` below, which has no chat script of its own). A chat request that reads "call <tool> <json>" makes the
-// chat model call that tool of ours first, then answer (for tests of what a tool call sets off).
+// chat model call that tool of ours first, then answer (for tests of what a tool call sets off). FAKE_DEVIN_HOLD=<text>
+// makes any prompt containing that text run until it is cancelled (dots, like 'swe-chatslow'), whatever the model.
 // `--version`, `auth status` and `models` answer like the real one; FAKE_DEVIN_SIGNED_OUT=1 makes it signed out.
 // Everything worth checking goes to FAKE_DEVIN_LOG, one JSON object per line.
 import { spawn } from 'node:child_process';
@@ -82,7 +83,9 @@ async function prompt(id, params) {
   // Fails once in all (a marker beside the log), so the Devin started after the failure answers.
   const failed = `${process.env.FAKE_DEVIN_LOG}.failed`;
   if (model === 'swe-chatfail' && !fs.existsSync(failed)) { fs.writeFileSync(failed, ''); out({ id, error: { code: -32603, message: 'Internal error: upstream exploded' } }); return; }
-  if (model === 'swe-chatslow' && !cancelled) {
+  const held = !!process.env.FAKE_DEVIN_HOLD && text.includes(process.env.FAKE_DEVIN_HOLD);
+  if (held) cancelled = false;
+  if ((model === 'swe-chatslow' || held) && !cancelled) {
     const t = setInterval(() => {
       if (!cancelled) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } }); return; }
       clearInterval(t);

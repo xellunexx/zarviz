@@ -162,6 +162,7 @@ const DEFAULTS = {
   backups: false, // the master switch for backup models when one is at its limit or unavailable
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
+  primeAhead: true, // a new Devin session is given its instructions while nothing is going on, not with the first message (false: with the first message, as before)
   screenAhead: SCREEN_AHEAD_DEFAULT, // the front window's text read as a request arrives: 'screen' (requests about the screen, as the router sees them), 'always' or 'off' (screenahead.mjs)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
@@ -1447,7 +1448,7 @@ function enqueue(text, { interrupt = false, image = null, note = '', byVoice = f
   queued++;
   const askedAt = Date.now(); // for the log: how long the request waited (behind others, getting ready) before it started
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter, askedAt)).catch((e) => console.error('prompt', e))
-    .finally(() => { if (--queued === 0) { maybeCompact(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
+    .finally(() => { if (--queued === 0) { maybeCompact(); primeSoon(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
   return running;
 }
 // The welcome tour: job tickets for what it can do and a medal for their goal, spoken when replies are.
@@ -1579,7 +1580,7 @@ function maybeCompact() {
     } catch (e) {
       logLine('compact_failed', { session: s.id, ms: Date.now() - t0, error: String(e?.message ?? e).slice(0, 300) });
     }
-  })().finally(() => { compacting = null; });
+  })().finally(() => { compacting = null; primeSoon(); }); // a fold makes the next message start a new Devin session
 }
 function applyPendingFold() {
   const f = pendingFold; pendingFold = null;
@@ -1811,6 +1812,31 @@ async function readyAgent() {
 // arrive. Queued like a request, so it never swaps the agent under one that's running.
 function warmUp() {
   running = running.then(async () => { if (!busy && !(await readyAgent())) agent?.warm?.(); }).catch(() => {});
+}
+// A new Devin session reads its opening block (its instructions, the conversation so far) when nothing is going on,
+// not with the first message: measured 2 Dec 2026, the first round on a new session took 27.5 s against 16.7 s on a
+// running one. Asked for after launch, after each request, after a fold and after a model is picked; it does
+// something only when the next message would otherwise carry that block (DevinChatAgent.prime says 'known' when
+// not). Queued like a request to get the agent, never while one runs or they are talking; the warm-up itself is not
+// waited for, and a request that arrives during it cancels it (devin.mjs). Off with primeAhead: false.
+const PRIME_QUIET_MS = 3000;
+let primeTimer = null;
+function primeSoon() {
+  clearTimeout(primeTimer);
+  if (config.primeAhead === false) return;
+  primeTimer = setTimeout(() => {
+    primeTimer = null;
+    const idle = () => !busy && !queued && !voiceBusy && !compacting && !intro && !onboarding && config.provider === DEVIN_PROVIDER;
+    if (!idle()) return;
+    running = running.then(async () => {
+      if (!idle() || (await readyAgent()) || !idle() || !agent?.prime) return;
+      agent.prime().then((r) => {
+        if (r.why === 'known' || r.why === 'busy') return;
+        logLine('prime', { ok: r.primed, why: r.why, ms: r.ms, tools: r.tools ?? 0, ...(r.usage ? { in: r.usage.inputTokens ?? 0, cacheRead: r.usage.cacheRead ?? 0, out: r.usage.outputTokens ?? 0 } : {}) });
+      }, (e) => console.error('prime', e));
+    }).catch((e) => console.error('prime', e));
+  }, PRIME_QUIET_MS);
+  primeTimer.unref?.();
 }
 // The front window, looked up when the talk keys are let go: the words take a moment more to arrive.
 let frontSoon = null;
@@ -2261,7 +2287,7 @@ async function useDevin() {
   if (!devinState.ok) throw new Error(devinState.reason);
   const id = fallbackModel([config.lastModels?.[DEVIN_PROVIDER]], (x) => canRun(DEVIN_PROVIDER, x), runnable(DEVIN_PROVIDER));
   if (!id) throw new Error('Devin has no models for this account.');
-  chosen = null; setMain({ provider: DEVIN_PROVIDER, model: id }, 'picked'); agent = null; saveConfig(); menu();
+  chosen = null; setMain({ provider: DEVIN_PROVIDER, model: id }, 'picked'); agent = null; saveConfig(); menu(); primeSoon();
   ob({ kind: 'login', provider: DEVIN_PROVIDER, phase: 'done' }); obState();
 }
 
@@ -2938,7 +2964,7 @@ function onVoice(m) {
   }
   // Talking over it hushes its voice (so the mic doesn't hear Jarvis) and nothing else: the job keeps running. Pressing
   // the talk keys used to abort the running request here (interruptQuietly('listening')): 23 a day in the logs.
-  if (m.type === 'voice_state' && m.state === 'listening') { speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); }
+  if (m.type === 'voice_state' && m.state === 'listening') { clearTimeout(primeTimer); speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); }
   else if (m.type === 'voice_state' && m.state === 'processing') frontSoon = { at: Date.now(), p: whereNow() };
   else if (m.type === 'voice' && m.text?.trim()) {
     // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs. The
@@ -3119,7 +3145,7 @@ async function onMenu(id, via) {
     routeBack(); // the default is being changed: any heavy job's model steps aside
     const [, p, ...rest] = id.split(':');
     if (!canRun(p, rest.join(':'))) return;
-    chosen = null; setMain({ provider: p, model: rest.join(':') }, 'picked'); config.lastModels = { ...config.lastModels, [p]: config.model }; agent = null; saveConfig(); menu();
+    chosen = null; setMain({ provider: p, model: rest.join(':') }, 'picked'); config.lastModels = { ...config.lastModels, [p]: config.model }; agent = null; saveConfig(); menu(); primeSoon();
     // A small local model can't do most of what the full Jarvis asks of it: Lite mode is suggested (#73).
     const small = p === 'local' && !config.lite && isSmallModel(config.model);
     say(`Switched to ${getModel(config.model)?.name ?? config.model}.${small ? ' It looks like a small model, so Lite mode may suit it better: switch it on on the Model page.' : ''}`, small ? 'concerned' : 'happy');
@@ -3783,7 +3809,7 @@ try {
 }
 refreshCatalogs();
 // The first request after launch gets a warm Claude Code too.
-if (config.onboarded) warmUp();
+if (config.onboarded) { warmUp(); primeSoon(); }
 // Due commitments turn into a nudge, but only when Sidekick isn't mid-conversation.
 async function remindTick() {
   if (busy || queued || loggingIn || onboarding) { reminderRetry(); return; }

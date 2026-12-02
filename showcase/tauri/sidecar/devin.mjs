@@ -443,9 +443,14 @@ const MAX_SEED_CHARS = 60_000;
 // The chat keeps one Devin link alive across agent rebuilds (settings changes rebuild the agent often), as long as
 // it is the same conversation, model, folder and tool set: a new Devin session's first turn takes about 10 s more
 // (measured Nov 2026: 9-13 s against 2-3 s after; its 71k-token prompt isn't cached yet).
-let chatLink = null; // { key, link, seen: { count, anchor } | null, turns }
+let chatLink = null; // { key, link, seen: { count, anchor } | null, turns, primed: { count, anchor } | null, priming, primeStop }
 /** Ends the chat's Devin (signed out, or another model picked). */
-export function closeDevinChat() { chatLink?.link.close(); chatLink = null; }
+export function closeDevinChat() { chatLink?.primeStop?.abort(); chatLink?.link.close(); chatLink = null; }
+
+/** What ends the opening block when it is sent ahead of the first message (DevinChatAgent.prime). */
+export const DEVIN_PRIME_NOTE = '(From Jarvis, the app running you: this session is being made ready before the user\'s next message, and nobody is waiting on it. There is nothing to do for them yet. If you want to look over the tools of the "jarvis" MCP server, do that now. Then reply with the single word: ready)';
+// Devin holds exactly this history (the messages before the next one): the warm-up carried it.
+const primedFor = (held, before) => !!held.primed && before.length === held.primed.count && (before.length === 0 || fingerprint(before.at(-1)) === held.primed.anchor);
 
 /**
  * The chat's agent on Devin: prompt(content) → AgentStream, getMessages(), setSignal(), warm(). Options: model (a
@@ -481,6 +486,42 @@ export class DevinChatAgent {
   }
   /** Starts Devin now, so the first message doesn't wait for it (they started talking or typing). */
   warm() { if (!this.#running) this.#link().link.start().catch(() => {}); }
+  /**
+   * Makes a new session ready before the next message, at a moment when nobody is waiting: the opening block (its
+   * tool note, our agent prompt, the conversation so far) is sent alone, so Devin reads it now and the message that
+   * comes next goes without it. Measured 2 Dec 2026: a new session's first call reads 76,000 to 97,000 tokens
+   * uncached, and its first round took 27.5 s against 16.7 s on a running session.
+   * → { primed, why, ms?, usage?, tools? }; why: 'primed', 'known' (Devin already holds this conversation: nothing
+   * sent), 'busy', 'cancelled' (a message came first: see #run), or what went wrong. Nothing of it is in our history.
+   */
+  prime() {
+    if (this.#running) return Promise.resolve({ primed: false, why: 'busy' });
+    const o = this.options;
+    let held = this.#link();
+    if (held.priming) return held.priming;
+    const before = this.messages.filter((m) => m.role !== 'system');
+    const knows = (!!held.seen && resumeId({ ...held.seen, sessionId: 'devin' }, [...before, { role: 'user', content: '' }]) === 'devin') || primedFor(held, before);
+    if (knows) return Promise.resolve({ primed: false, why: 'known' });
+    if (held.turns) { closeDevinChat(); held = this.#link(); } // that session holds another history, as in #run
+    const intro = [DEVIN_TOOL_NOTE, o.system, before.length ? renderTranscript(before, MAX_SEED_CHARS) : '', DEVIN_PRIME_NOTE].filter(Boolean).join('\n\n');
+    const stop = new AbortController(), link = held.link, t0 = Date.now();
+    held.primeStop = stop;
+    held.priming = (async () => {
+      let usage = null, failure = null, toolCalls = 0;
+      try {
+        for await (const e of turnStream(link, [{ type: 'text', text: intro }], stop.signal)) {
+          if (e.type === 'turn_end') usage = e.usage ?? {};
+          else if (e.type === 'error') failure = e.error?.message ?? 'failed';
+          else if (e.type === 'tool_call_start') toolCalls++;
+        }
+      } catch (e) { failure = e?.message ?? String(e); }
+      const ok = !!usage && !failure && !stop.signal.aborted && link.alive;
+      if (ok) { held.primed = { count: before.length, anchor: before.length ? fingerprint(before.at(-1)) : null }; held.turns = (held.turns ?? 0) + 1; }
+      held.priming = null; held.primeStop = null;
+      return { primed: ok, why: ok ? 'primed' : stop.signal.aborted ? 'cancelled' : (failure ?? 'failed'), ms: Date.now() - t0, ...(usage ? { usage } : {}), tools: toolCalls };
+    })();
+    return held.priming;
+  }
   prompt(content) {
     if (this.#running) throw new Error('Agent is already running');
     this.#running = true;
@@ -490,10 +531,18 @@ export class DevinChatAgent {
   async *#run() {
     const o = this.options;
     let held = this.#link();
-    // What Devin already has: everything before this message, if this link saw exactly that history.
+    // A warm-up still running (prime): a real message never waits for it. It is cancelled, and since what a cancelled
+    // turn left in Devin's session can't be known, that session is dropped and this message starts a new one.
+    if (held.priming) {
+      held.primeStop?.abort();
+      const r = await held.priming;
+      if (!r.primed) { closeDevinChat(); held = this.#link(); }
+    }
+    // What Devin already has: everything before this message, if this link saw exactly that history (in a turn, or
+    // in the warm-up).
     const history = this.messages.filter((m) => m.role !== 'system');
     const before = history.slice(0, -1);
-    const knows = !!held.seen && resumeId({ ...held.seen, sessionId: 'devin' }, [...before, history.at(-1)]) === 'devin';
+    const knows = (!!held.seen && resumeId({ ...held.seen, sessionId: 'devin' }, [...before, history.at(-1)]) === 'devin') || primedFor(held, before);
     // Our history no longer matches what Devin's session holds (a fold replaced old turns with a summary, or turns
     // were trimmed): sent into that session it would hold the conversation twice and fill up, so a fresh session
     // starts and gets the history once, as the transcript. A session that has had no turn yet is still fresh.
@@ -515,6 +564,7 @@ export class DevinChatAgent {
     } finally {
       this.messages.push({ role: 'assistant', content: [{ type: 'text', text }] });
       held.turns = (held.turns ?? 0) + 1;
+      held.primed = null; // from here on what it has seen is tracked turn by turn
       if (link.alive) held.seen = { count: this.messages.filter((m) => m.role !== 'system').length, anchor: fingerprint(this.messages.at(-1)) };
       else held.seen = null;
     }

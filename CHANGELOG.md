@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Speed work, design C: a new Devin session is made ready while nothing is going on
+A new Devin session reads its opening block (Devin's tool note, Jarvis's instructions, the conversation so far) with
+its first message: 76,000 to 97,000 tokens read uncached, and the first round on a new session took 27.5 s against
+16.7 s on a running one (17 and 411 logged turns). New sessions come after a launch, a fold, a model being picked,
+or a stall. Now the opening block goes alone, 3 s after the last of those once nothing is going on, and the first
+message goes without it.
+- `DevinChatAgent.prime()` sends the opening block plus a short note that nobody is waiting, and marks the session
+  as holding the conversation up to there. It does nothing when Devin already holds it ("known"). A message that
+  arrives while it runs cancels it and goes to a new session with the opening block, so it never waits for it.
+- The sidecar asks for it after launch, after each request, after a fold and after a model is picked; never while a
+  request runs, is queued or they are talking. One setting turns it off: `primeAhead: false`.
+- New log line `prime { ok, why, ms, tools, in, cacheRead, out }`: when it ran, how long, what it cost.
+- Tests: `test/devinprime.test.mjs` (the agent on the fake Devin CLI: a new conversation, a resumed one, a fold
+  after the warm-up, a message during the warm-up) and `test/prime-sidecar.test.mjs` (the real `sidekick.mjs`: on by
+  default after launch with no request; off with the setting). The fake Devin gained `FAKE_DEVIN_HOLD`.
+
 ### Speed work, design B: the front window's text arrives with a request about the screen
 105 of 627 logged turns began with the model asking for a look at the screen: a whole model round (15.0 s in the
 middle case) spent asking for a read that takes 0.14 s. For a request about the screen, the front window is now read
@@ -22,6 +38,12 @@ as the request arrives, with `read_window`'s own code, and its text goes in the 
   `test/screenahead-sidecar.test.mjs` (the real `sidekick.mjs` with a fake hands helper and the fake Devin CLI: what
   the model is sent for a request about the screen, for one that is not, after a screen tool ran, and when the read
   is slow). The fake Devin gained a chat request "call <tool> <json>" that makes its chat model call that tool.
+- **Measured live** (a separate headless copy with its own data folder, the real Devin CLI on devin/swe-2-1, and a
+  stand-in hands helper with one made-up window, so nothing of the real screen went to the model): five fresh
+  sessions per commit, each a warm-up turn and then "What is on my screen right now?". On the commit before this
+  one the model called `read_window` in all five and the turn took 16.0, 13.6, 16.8, 50.8 and 25.1 s (middle 16.8).
+  On this one it called no tool in any of the five, the read ahead took 75 to 101 ms, and the turn took 10.0, 5.3,
+  4.9, 3.6 and 9.5 s (middle 5.3). Not measured: how often real requests are caught; that number is the replay above.
 
 ### Speed work, design A: a failed tool call no longer brings the whole tool list back, and near-miss field names are accepted
 On the Devin route every failed tool call came back to the model followed by "Available tools on server `jarvis`:"
