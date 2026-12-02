@@ -445,8 +445,10 @@ const MAX_SEED_CHARS = 60_000;
 // (measured Nov 2026: 9-13 s against 2-3 s after; its 71k-token prompt isn't cached yet).
 let chatLink = null; // { key, link, seen: { count, anchor } | null, turns, primed: { count, anchor } | null, priming, primeStop }
 /** Ends the chat's Devin (signed out, or another model picked). */
-export function closeDevinChat() { chatLink?.primeStop?.abort(); chatLink?.link.close(); chatLink = null; }
+export function closeDevinChat() { chatLink?.primeStop?.abort(); chatLink?.warmStop?.abort(); chatLink?.link.close(); chatLink = null; }
 
+/** The whole message that keeps a quiet session's prompt cache warm (DevinChatAgent.keepWarm). */
+export const DEVIN_KEEP_WARM_NOTE = '(From Jarvis, the app running you: a keep-alive while the user is away. This is not from the user and nobody is waiting; there is nothing to do. Reply with the single word: ok)';
 /** What ends the opening block when it is sent ahead of the first message (DevinChatAgent.prime). */
 // It asks for no tool call: measured 2 Dec 2026, the warm-ups where the model listed its tools took 20 to 24 s (and
 // pulled the 136,000-character tool list into the session), the others 8 to 14 s.
@@ -526,6 +528,33 @@ export class DevinChatAgent {
     })();
     return held.priming;
   }
+  /**
+   * Keeps the chat's session warm while nothing is going on: one short note on that same session, so the model's
+   * prompt cache for the conversation stays fresh (2 Dec 2026: cache misses jumped after 5 idle minutes, and a miss
+   * re-reads about 90,000 tokens). Only on a session that is open and has had a turn: it never starts one. A real
+   * message that arrives meanwhile cancels it and goes on in the same session (see #run). Nothing of it is in our
+   * history. → { warmed, why, ms?, usage? }; why: 'warmed', 'no session', 'busy', 'cancelled', or what went wrong.
+   */
+  keepWarm({ note = DEVIN_KEEP_WARM_NOTE } = {}) {
+    const held = chatLink;
+    if (this.#running || held?.priming || held?.warming) return Promise.resolve({ warmed: false, why: 'busy' });
+    if (!held || held.key !== this.#key() || !held.link.alive || !held.turns) return Promise.resolve({ warmed: false, why: 'no session' });
+    const stop = new AbortController(), link = held.link, t0 = Date.now();
+    held.warmStop = stop;
+    held.warming = (async () => {
+      let usage = null, failure = null;
+      try {
+        for await (const e of turnStream(link, [{ type: 'text', text: note }], stop.signal)) {
+          if (e.type === 'turn_end') usage = e.usage ?? {};
+          else if (e.type === 'error') failure = e.error?.message ?? 'failed';
+        }
+      } catch (e) { failure = e?.message ?? String(e); }
+      held.warming = null; held.warmStop = null;
+      const ok = !!usage && !failure && !stop.signal.aborted;
+      return { warmed: ok, why: ok ? 'warmed' : stop.signal.aborted ? 'cancelled' : (failure ?? 'failed'), ms: Date.now() - t0, ...(usage ? { usage } : {}) };
+    })();
+    return held.warming;
+  }
   prompt(content) {
     if (this.#running) throw new Error('Agent is already running');
     this.#running = true;
@@ -549,6 +578,8 @@ export class DevinChatAgent {
       if (!r) { held.primeStop?.abort(); r = await held.priming; }
       if (!r.primed) { closeDevinChat(); held = this.#link(); }
     }
+    // A keep-warm note still out: cancelled too, but the session stays (nothing in it is needed or missing).
+    if (held.warming) { held.warmStop?.abort(); await held.warming; }
     // What Devin already has: everything before this message, if this link saw exactly that history (in a turn, or
     // in the warm-up).
     const history = this.messages.filter((m) => m.role !== 'system');

@@ -164,6 +164,8 @@ const DEFAULTS = {
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   filler: true, // a spoken reply that has said nothing 1.5 s after the request plays one short ready-made line ("One sec."); false: off (filler.mjs)
+  keepWarmEvery: 4, // minutes between keep-warm notes to the chat's Devin session while nothing is going on (0: off)
+  keepWarmFor: 30, // minutes after the last request that the keep-warm notes go on
   primeAhead: true, // a new Devin session is given its instructions while nothing is going on, not with the first message (false: with the first message, as before)
   screenAhead: SCREEN_AHEAD_DEFAULT, // the front window's text read as a request arrives: 'screen' (requests about the screen, as the router sees them), 'always' or 'off' (screenahead.mjs)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
@@ -1450,7 +1452,7 @@ function enqueue(text, { interrupt = false, image = null, note = '', byVoice = f
   queued++;
   const askedAt = Date.now(); // for the log: how long the request waited (behind others, getting ready) before it started
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter, askedAt)).catch((e) => console.error('prompt', e))
-    .finally(() => { if (--queued === 0) { maybeCompact(); primeSoon(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
+    .finally(() => { if (--queued === 0) { maybeCompact(); primeSoon(); keepWarmSoon(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
   return running;
 }
 // The welcome tour: job tickets for what it can do and a medal for their goal, spoken when replies are.
@@ -1823,12 +1825,14 @@ function warmUp() {
 // waited for, and a request that arrives during it cancels it (devin.mjs). Off with primeAhead: false.
 const PRIME_QUIET_MS = 3000;
 let primeTimer = null;
+// Nothing going on, on the Devin route: no request running or queued, not talking, not folding, not in setup.
+const devinQuiet = () => !busy && !queued && !voiceBusy && !compacting && !intro && !onboarding && config.provider === DEVIN_PROVIDER;
 function primeSoon() {
   clearTimeout(primeTimer);
   if (config.primeAhead === false) return;
   primeTimer = setTimeout(() => {
     primeTimer = null;
-    const idle = () => !busy && !queued && !voiceBusy && !compacting && !intro && !onboarding && config.provider === DEVIN_PROVIDER;
+    const idle = devinQuiet;
     if (!idle()) return;
     running = running.then(async () => {
       if (!idle() || (await readyAgent()) || !idle() || !agent?.prime) return;
@@ -1839,6 +1843,35 @@ function primeSoon() {
     }).catch((e) => console.error('prime', e));
   }, PRIME_QUIET_MS);
   primeTimer.unref?.();
+}
+// The chat's Devin session kept warm while nothing is going on: a one-line note on it every keepWarmEvery minutes
+// (default 4; 0: off), until keepWarmFor minutes (default 30) have passed since the last request ended. Measured
+// 2 Dec 2026: the model's prompt cache missed far more often after 5 idle minutes (19 of 45 turns after 5 to 15
+// idle minutes), and a miss re-reads about 90,000 tokens. Only an open session that has had a turn; a request that
+// comes meanwhile cancels the note (DevinChatAgent.keepWarm).
+let keepWarmTimer = null, keepWarmFrom = 0;
+const keepWarmMinutes = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d) * 60_000;
+function keepWarmSoon() {
+  keepWarmFrom = Date.now();
+  if (keepWarmTimer === null) armKeepWarm();
+}
+function armKeepWarm() {
+  const every = keepWarmMinutes(config.keepWarmEvery, 4);
+  if (!every) return;
+  keepWarmTimer = setTimeout(keepWarmTick, every);
+  keepWarmTimer.unref?.();
+}
+function keepWarmTick() {
+  keepWarmTimer = null;
+  if (Date.now() - keepWarmFrom >= keepWarmMinutes(config.keepWarmFor, 30)) return; // quiet long enough: let it go
+  if (devinQuiet() && agent?.keepWarm) {
+    const idleMin = Math.round((Date.now() - keepWarmFrom) / 6000) / 10;
+    agent.keepWarm().then((r) => {
+      if (r.why === 'busy' || r.why === 'no session') return;
+      logLine('keep_warm', { ok: r.warmed, why: r.why, ms: r.ms, idleMin, ...(r.usage ? { in: r.usage.inputTokens ?? 0, cacheRead: r.usage.cacheRead ?? 0, out: r.usage.outputTokens ?? 0 } : {}) });
+    }, (e) => console.error('keep warm', e));
+  }
+  armKeepWarm();
 }
 // The front window, looked up when the talk keys are let go: the words take a moment more to arrive.
 let frontSoon = null;

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Speed work, keep-warm: the chat's Devin session gets a short note while nothing is going on
+In the logs the model's prompt cache missed far more often after 5 idle minutes (19 of 45 turns after 5 to 15 idle
+minutes, against 6 of 245 within a minute), and a miss re-reads about 90,000 tokens.
+- While the chat's Devin session is open and nothing is going on, a one-line note goes to that same session
+  (`DEVIN_KEEP_WARM_NOTE`: a keep-alive, nobody is waiting, reply "ok") every `keepWarmEvery` minutes (default 4),
+  until `keepWarmFor` minutes (default 30) have passed since the last request ended. `"keepWarmEvery": 0` turns it off.
+- Only an open session that has had a turn: it never starts one. A request that comes meanwhile cancels the note and
+  goes on in the same session. Nothing of it is in Jarvis's history; in Devin's session each note adds a few tokens.
+- New log line `keep_warm { ok, why, ms, idleMin, in, cacheRead, out }`.
+- Tests: `test/devinkeepwarm.test.mjs` (the agent on the fake Devin CLI: no session, a session, a request during a
+  note) and `test/keepwarm-sidecar.test.mjs` (the real `sidekick.mjs`, interval and window set in fractions of a
+  minute: two notes in the window then none, the next request goes on in the session; off with 0).
+
 ### Speed work, design C fixed: a request that comes during the warm-up waits for it instead of starting over
 Measured live while checking design D: a spoken question asked 10 s after launch came during the warm-up in 4 of 5
 runs. The warm-up was cancelled, the request started a second Devin and sent the whole opening block again (76,524
