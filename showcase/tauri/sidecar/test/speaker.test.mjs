@@ -548,3 +548,69 @@ console.log('bundled beats: passed');
   assert.ok(out.filter((m) => 'feel' in m).every((m) => m.id === r.id && m.kind === 'speech'));
   console.log('speaker feeling tests: passed');
 }
+
+{ // VoiceStudio's own short lines: it had none (beat() did nothing there), so a spoken reply on it stayed silent until
+  // the model's words came. A few are made while nothing else is going on, one at a time, kept (beatStore), and
+  // played by beat() like the other voices' (filler.mjs plays one 1.5 s into a reply that has said nothing).
+  const local = [], out = [], logged = [], kept = new Map(), writes = [];
+  class FakeLocal {
+    static auto = true;
+    constructor(o) { Object.assign(this, o); this.said = []; this.aborted = false; local.push(this); }
+    open() { return this; }
+    say(s) { this.said.push(s); }
+    end() { if (FakeLocal.auto) setTimeout(() => { if (this.aborted) return; this.onAudio(new Uint8Array([0, 0, 0, 0, 7, 0, 9, 0, 0, 0]), 24000); this.onEnd(); }, 0); }
+    abort() { this.aborted = true; }
+  }
+  const beatStore = { read: (name) => kept.get(name) ?? null, write: (name, data) => { writes.push(name); kept.set(name, data); } };
+  const mk = () => createSpeaker({ emit: (m) => out.push(m), log: (k, d) => logged.push([k, d]), FishVoiceImpl: FakeVoice, account: async () => ({ ok: true, credit: 1 }), beatPhrases: ['One sec.', 'On it.'], bundled: () => null,
+    beatStore, LocalVoiceImpl: FakeLocal, localStatus: async () => ({ ok: true, engine: 'omnivoice', voices: [] }), localBeatDelayMs: 0 });
+  const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+  const sp = mk();
+  sp.setProvider('voicestudio'); sp.setLocalVoice('en-Alice_woman');
+  await settle();
+  const madeLines = local.filter((v) => v.said.length === 1 && ['One sec.', 'On it.'].includes(v.said[0]));
+  assert.deepEqual(madeLines.map((v) => v.said[0]).sort(), ['On it.', 'One sec.'], 'each line made once, while nothing else ran');
+  assert.ok(madeLines.every((v) => v.voice === 'en-Alice_woman'), 'in the picked voice');
+  assert.deepEqual(writes, ['voicestudio.en-Alice_woman'], 'and kept for next time');
+  assert.equal(kept.get('voicestudio.en-Alice_woman').rate, 24000);
+
+  FakeLocal.auto = false;
+  const n = local.length;
+  const r = sp.start();
+  assert.equal(r.beat(), true, 'a made line plays');
+  const played = out.at(-1);
+  assert.equal(played.kind, 'speech'); assert.equal(played.id, r.id); assert.equal(played.rate, 24000);
+  assert.equal(played.pcm, trimSilence(Buffer.from([0, 0, 0, 0, 7, 0, 9, 0, 0, 0]), 24000).toString('base64'), 'its audio as made, trimmed as the other voices\' lines are');
+  assert.equal(local.length, n + 1, 'nothing rendered for it: only the reply\'s own socket opened');
+  assert.deepEqual(local.at(-1).said, [], 'and nothing was said on that socket for the line');
+  assert.ok(logged.some(([k, d]) => k === 'speech_beat' && d.id === r.id));
+  assert.equal(r.beat(), false, 'once per reply');
+  r.say('Hello.');
+  const r2 = sp.start(); r2.say('Hi.');
+  assert.equal(r2.beat(), false, 'not after it already said something');
+
+  // Read back by the next run: nothing made again.
+  FakeLocal.auto = true;
+  const before = local.length;
+  const sp2 = mk();
+  sp2.setProvider('voicestudio'); sp2.setLocalVoice('en-Alice_woman');
+  await settle();
+  assert.equal(local.filter((v, i) => i >= before && v.said.length).length, 0, 'kept lines are not made again');
+  const rr = sp2.start();
+  assert.equal(rr.beat(), true);
+  rr.end(); await settle(); // the reply ends: lines are only made while none runs
+
+  // Another voice gets its own lines; a reply that starts while one is being made stops that one (the reply never
+  // waits behind it in VoiceStudio).
+  FakeLocal.auto = false;
+  const at = local.length;
+  sp2.setLocalVoice('fa08aff1');
+  await settle();
+  const making = local.slice(at).find((v) => v.said.length === 1);
+  assert.ok(making, 'a line for the new voice is being made');
+  assert.equal(making.voice, 'fa08aff1');
+  const r3 = sp2.start();
+  assert.ok(making.aborted, 'the reply stopped it');
+  assert.equal(r3.beat(), false, 'no line of this voice is ready yet: nothing plays (never another voice\'s line)');
+  console.log('speaker VoiceStudio lines tests: passed');
+}

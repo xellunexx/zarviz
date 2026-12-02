@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_VOICE, FISH_MODELS, FREE_MODEL, FishVoice, RATE, fishAccount } from './fish.mjs';
-import { StudioVoice, studioStatus } from './voicestudio.mjs';
+import { STUDIO_RATE as STUDIO_RATE_DEFAULT, StudioVoice, studioStatus } from './voicestudio.mjs';
 import { cueFeel } from './speech.mjs';
 import { GEMINI_DEFAULT_VOICE, GEMINI_MODEL, GEMINI_MODELS, GEMINI_PITCH, GEMINI_RATE, GeminiVoice, geminiAccount } from './gemini.mjs';
 import { MS_DEFAULT_VOICE, MS_MODELS, MS_RATE, MicrosoftVoice, microsoftAccount } from './microsoft.mjs';
@@ -59,6 +59,11 @@ export const STUDIO_CAPS = { short: 160, medium: 320, full: 0 };
 // until 30 minutes pass with no real reply. Prewarm (talking or typing) pings only when the last request is older than 60 s.
 const KEEP_WARM_MS = 4 * 60_000, KEEP_WARM_IDLE_MS = 30 * 60_000, STUDIO_QUIET_MS = 60_000;
 const STUDIO_PING = 'Hm.';
+// VoiceStudio's own short lines for beat(): the first few beats, made in the picked voice while nothing else is going
+// on (one request at a time; a reply that starts stops the one being made), and kept (beatStore). It renders slower
+// than real time, so only a few, and only after it answered a status check.
+export const STUDIO_LINES = 6;
+const STUDIO_LINE_DELAY_MS = 3000;
 
 // The beats shipped with the app (beats/make.mjs), next to this file or the bundle: (voice, model) → Map of phrase →
 // { rate, pcm } (base64), or null for a voice or model not recorded. The free tier uses the S2.1 Pro takes.
@@ -88,7 +93,7 @@ export function voiceProblemText(what, name) {
 
 // beatStore: { read(name), write(name, data) }, where beats made here are kept between runs (none: made again each run).
 export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, FishVoiceImpl = FishVoice, account = fishAccount, providers = {}, beatPhrases = BEATS, bundled = bundledBeats(), beatStore = null, LocalVoiceImpl = StudioVoice, localStatus = studioStatus, prewarmMs = PREWARM_MS,
-  keepWarmMs = KEEP_WARM_MS, keepWarmIdleMs = KEEP_WARM_IDLE_MS, studioQuietMs = STUDIO_QUIET_MS, now = () => Date.now(), setTimer = (f, ms) => setTimeout(f, ms), clearTimer = (h) => clearTimeout(h) }) {
+  keepWarmMs = KEEP_WARM_MS, keepWarmIdleMs = KEEP_WARM_IDLE_MS, studioQuietMs = STUDIO_QUIET_MS, localBeatDelayMs = STUDIO_LINE_DELAY_MS, now = () => Date.now(), setTimer = (f, ms) => setTimeout(f, ms), clearTimer = (h) => clearTimeout(h) }) {
   const all = { ...PROVIDERS, fish: { ...PROVIDERS.fish, Voice: FishVoiceImpl, account }, ...providers };
   let P = all.fish; // the service in use
   let key = null, voice = P.defaultVoice, pref = P.pick ?? P.models[0], model = pref, seq = 0, current = null, checking = null;
@@ -173,8 +178,51 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     const s = await localStatus().catch((e) => ({ ok: false, reason: 'offline', message: e.message }));
     local = s;
     log('voicestudio_status', { ok: s.ok, reason: s.reason, engine: s.engine });
+    if (s.ok) linesSoon();
     return s;
   }
+  // VoiceStudio's lines (STUDIO_LINES): phrase → { rate, pcm } for the voice they were made in.
+  let lines = new Map(), linesVoice = undefined, linesTimer = null, lineMaking = null, linesRun = 0;
+  const linesName = (v) => `voicestudio.${v ?? 'default'}`.replace(/[^\w.-]/g, '_');
+  function linesSoon() {
+    if (!localOn || linesTimer !== null) return;
+    const wanted = beatPhrases.slice(0, STUDIO_LINES);
+    if (!wanted.length || (linesVoice === localVoice && wanted.every((p) => lines.has(p)))) return; // nothing to make
+    linesTimer = setTimer(() => { linesTimer = null; makeLines(); }, localBeatDelayMs);
+    linesTimer?.unref?.();
+  }
+  // Makes the missing lines for the voice now picked, one at a time, while no reply runs. Kept ones are read first.
+  async function makeLines() {
+    if (!localOn || current || lineMaking) return;
+    const vo = localVoice, run = ++linesRun, same = () => localOn && localVoice === vo && linesRun === run;
+    if (linesVoice !== vo) {
+      lines = new Map(); linesVoice = vo;
+      const kept = await Promise.resolve().then(() => beatStore?.read(linesName(vo))).catch(() => null);
+      if (!same()) return;
+      for (const [phrase, pcm] of Object.entries(kept?.beats ?? {})) if (typeof pcm === 'string') lines.set(phrase, { rate: kept.rate, pcm });
+    }
+    let made = 0;
+    for (const phrase of beatPhrases.slice(0, STUDIO_LINES)) {
+      if (lines.has(phrase)) continue;
+      if (!same() || current) break;
+      const got = await new Promise((done) => {
+        const chunks = []; let rate = STUDIO_RATE_DEFAULT;
+        try {
+          lineMaking = new LocalVoiceImpl({ voice: vo, onAudio: (pcm, r) => { rate = r || rate; chunks.push(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)); }, onEnd: () => done(chunks.length ? { rate, pcm: Buffer.concat(chunks) } : null), onError: () => done(null) });
+          lastReq = now();
+          lineMaking.open?.(); lineMaking.say(phrase); lineMaking.end();
+        } catch { done(null); }
+        lineMaking.cancel = () => done(null);
+      });
+      lineMaking = null;
+      if (!got) break; // stopped by a reply, or VoiceStudio said no: the rest wait for the next quiet moment
+      if (!same()) return;
+      lines.set(phrase, { rate: got.rate, pcm: trimSilence(got.pcm, got.rate).toString('base64') });
+      made++;
+    }
+    if (made && same()) await Promise.resolve().then(() => beatStore?.write(linesName(vo), { rate: [...lines.values()][0]?.rate ?? STUDIO_RATE_DEFAULT, beats: Object.fromEntries([...lines].map(([p, l]) => [p, l.pcm])) })).catch(() => {});
+  }
+  function stopLineMaking() { const m = lineMaking; if (!m) return; lineMaking = null; try { m.abort(); } catch {} m.cancel?.(); }
   // One throwaway request: a short word whose audio is thrown away and nothing is emitted. Best effort: it never
   // throws or logs, and it's skipped while a reply runs or another throwaway is still out.
   function ping() {
@@ -214,20 +262,34 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   // A reply in VoiceStudio: its socket opens now, one request per sentence, played as each streams in.
   function startLocal() {
     stopAll();
+    stopLineMaking(); // a reply never waits behind a line being made
     lastReq = now(); keepWarm();
     const id = `s${++seq}`, said = [], t0 = Date.now();
-    let heard = false, done = false, v = null;
+    let heard = false, done = false, v = null, beat = false;
     const finish = (whole = false) => {
       if (done) return;
       done = true;
       const chars = whole && heard ? said.join(' ').replace(/\[[^\]]*\]\s*/g, '').length : 0;
       emit({ kind: 'speech', id, end: true, ...(chars ? { chars } : {}) });
       if (current === me) current = null;
+      linesSoon(); // a quiet moment after the reply: make any line still missing
     };
     const me = {
       id,
       say(s) { if (done) return; said.push(s); v.say(s); },
-      beat() { return false; },
+      /** A made line of this voice, played ahead of the reply; none ready (or already said something): nothing. */
+      beat() {
+        if (done || beat || said.length || heard || linesVoice !== localVoice) return false;
+        const ready = beatPhrases.filter((p) => lines.has(p));
+        if (!ready.length) return false;
+        const fresh = ready.filter((p) => !recent.includes(p)), pool = fresh.length ? fresh : ready;
+        const phrase = pool[Math.floor(Math.random() * pool.length)], line = lines.get(phrase);
+        recent = [...recent, phrase].slice(-Math.min(RECENT, Math.max(0, ready.length - 1)));
+        beat = true;
+        log('speech_beat', { id, ms: Date.now() - t0 });
+        emit({ kind: 'speech', id, rate: line.rate, pcm: line.pcm });
+        return true;
+      },
       end() { if (!done) v.end(); },
       abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
     };
@@ -416,8 +478,8 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     setStudioSpeak(m) { if (Object.hasOwn(STUDIO_CAPS, m)) studioMode = m; },
     get studioSpeak() { return studioMode; },
     stopWarm,
-    // The VoiceStudio voice (a saved profile id; null: the engine's default voice).
-    setLocalVoice(v) { localVoice = typeof v === 'string' && v ? v : null; },
+    // The VoiceStudio voice (a saved profile id; null: the engine's default voice). Its own lines are made for it.
+    setLocalVoice(v) { const next = typeof v === 'string' && v ? v : null; if (next !== localVoice) { stopLineMaking(); linesRun++; } localVoice = next; if (localOn && local?.ok) linesSoon(); },
     get localVoice() { return localVoice; },
     get local() { return local; },
     checkLocal,

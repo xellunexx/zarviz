@@ -61,6 +61,7 @@ import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
 import { SCREEN_AHEAD_DEFAULT, SCREEN_AHEAD_WAIT_MS, frontReadLine, frontReadWhy } from './screenahead.mjs';
+import { createFiller } from './filler.mjs';
 import { becauseOf, createLimits, firstFree, isQuota, limitFrom, planOutSwitch, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
@@ -162,6 +163,7 @@ const DEFAULTS = {
   backups: false, // the master switch for backup models when one is at its limit or unavailable
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
+  filler: true, // a spoken reply that has said nothing 1.5 s after the request plays one short ready-made line ("One sec."); false: off (filler.mjs)
   primeAhead: true, // a new Devin session is given its instructions while nothing is going on, not with the first message (false: with the first message, as before)
   screenAhead: SCREEN_AHEAD_DEFAULT, // the front window's text read as a request arrives: 'screen' (requests about the screen, as the router sees them), 'always' or 'off' (screenahead.mjs)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
@@ -1947,6 +1949,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
+  // Nothing said 1.5 s in: one ready-made line (filler.mjs). Its timer starts with the reply's voice, as the request does.
+  const fillTurn = { n: null };
+  const filler = createFiller({ voice: config.filler === false ? null : voice, push: (t) => spoken?.push(t), onPlayed: (ms) => logLine('filler', { turn: fillTurn.n, ms }) });
   let stalled = false, watch = null, learnAfter = false;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
@@ -1968,7 +1973,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const thoughts = new ThoughtFilter(); // Gemini's reasoning summary sent as reply text, dropped (reply.mjs)
     const reply = new ReplyStream((ev) => {
       if (spoken && ev.type === 'emote') spoken.emote(ev.action);
-      if (spoken && ev.type === 'text') spoken.push(ev.text);
+      if (spoken && ev.type === 'text') filler.text(ev.text);
       if (ev.type !== 'text') return ui({ kind: 'agent', e: ev });
       if (cues) { ev = { ...ev, text: cues.push(ev.text) }; if (!ev.text) return; }
       if (beatText == null) return showText(ev.text);
@@ -1976,6 +1981,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
     const turn = startRequest();
+    fillTurn.n = turn;
     // voice: spoken or not. waited: from being asked to this line (behind earlier requests, then getting ready);
     // ready: the part of that spent getting the agent ready. The model's work is timed from here (request_done.ms).
     logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id, voice: !!byVoice, waited: Date.now() - askedAt, ready: readyMs });
@@ -2041,6 +2047,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         fresh = true;
         { const t = echo.flush(); if (!launched) { reply.push(t); lastReply += t; } }
         reply.endTurn();
+        if (e.stopReason !== 'tool_use') filler.flush(); // what was held after the filler was the answer
         spoken?.flush();
         releaseBeat(false);
         trail.settle();
@@ -2062,12 +2069,14 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
         spoken?.flush();
+        filler.tool(); // the words before a tool call were the line before it: after the filler, not said again
         // Still writing a tool call after a second with nothing said (a drawing on a slow model): a short beat.
         writing ??= setTimeout(() => { if (busy && turnVoice === voice) voice?.beat(); }, 1000); // not after the request ended
       }
       else if (e.type === 'tool_call_start') {
         if (e.name !== 'send_agent') release();
         doneWriting();
+        filler.tool();
         spoken?.flush(); // a beat before a tool is said now, not after the tool
         releaseBeat(true);
         if (SLOW_TOOLS.has(e.name)) voice?.beat(); // nothing said yet: "One sec." so it's never silent
@@ -2100,6 +2109,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
     if (controller.signal.aborted && !quiet) lastFailed = true;
+    filler.stop();
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
     trail.end();
     ink.endRequest();
@@ -2114,6 +2124,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   } catch (err) {
     lastFailed = true;
     hatchOff();
+    filler.stop();
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.

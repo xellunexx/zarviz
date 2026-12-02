@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Speed work, design D: something is heard 1.5 s after a spoken request
+The first sound of a reply came 17.8 s after the request in the middle of 391 logged spoken turns, and on the Devin
+route nothing of the reply reaches Jarvis until it is all but finished (measured in step 0). The voices already have
+short ready-made lines ("One sec.", `speaker.mjs` beat()), but one played only once a slow tool started: 21 times in
+four days of logs.
+- **The filler** (`filler.mjs`): a spoken reply that has said nothing 1.5 s after the request plays one ready-made
+  line. The model's first words then wait briefly: if a tool starts, they were the short line the model says before
+  something slow ("On it, checking Paris.") and are not said as a second one; past 40 characters, on a new line or
+  at the end of the turn they are the answer and are said, all of it. The same 40 characters the screen already uses
+  to tell such a line from an answer.
+- **Off in one setting line:** `"filler": false` in settings.json.
+- **VoiceStudio has lines now.** It had none (`beat()` did nothing there), and it spoke 347 of the 450 replies in the
+  last two days of logs. The first six lines are made in the picked voice while nothing else is going on, one request
+  at a time, and kept (`beats/voicestudio.<voice>.json`); a reply that starts stops the one being made, so a reply
+  never waits behind it. Until they are made, a VoiceStudio reply plays no filler.
+- New log line `filler { turn, ms }`.
+- Tests: `test/filler.test.mjs` (a hand-driven clock), a VoiceStudio-lines block in `test/speaker.test.mjs`, and
+  `test/filler-sidecar.test.mjs` (the real `sidekick.mjs` speaking through a stand-in VoiceStudio server on a loopback
+  port, on the fake Devin CLI made to think 4 s: the first sound about 1.5 s in, from the kept audio, with the answer
+  after it; with the setting off the first sound waits for the answer; a quick answer plays none). The fake Devin
+  gained `FAKE_DEVIN_DELAY_MS`.
+
 ### Speed work, design C: a new Devin session is made ready while nothing is going on
 A new Devin session reads its opening block (Devin's tool note, Jarvis's instructions, the conversation so far) with
 its first message: 76,000 to 97,000 tokens read uncached, and the first round on a new session took 27.5 s against
@@ -17,6 +39,11 @@ message goes without it.
 - Tests: `test/devinprime.test.mjs` (the agent on the fake Devin CLI: a new conversation, a resumed one, a fold
   after the warm-up, a message during the warm-up) and `test/prime-sidecar.test.mjs` (the real `sidekick.mjs`: on by
   default after launch with no request; off with the setting). The fake Devin gained `FAKE_DEVIN_HOLD`.
+- **Measured live** (a separate headless copy with its own data folder, the real Devin CLI on devin/swe-2-1): five
+  fresh starts per commit, each waiting up to 45 s for the warm-up and then asking one typed question. The first
+  question took 7.6, 9.7, 9.1, 9.4 and 14.5 s on the commit before this one (middle 9.4) and 2.0, 2.4, 3.8, 2.3 and
+  2.8 s on this one (middle 2.4); its uncached input fell from 74,937 to 76,289 tokens to 474 to 677. The warm-up
+  itself took 8.0 to 23.7 s, while nothing else was going on.
 
 ### Speed work, design B: the front window's text arrives with a request about the screen
 105 of 627 logged turns began with the model asking for a look at the screen: a whole model round (15.0 s in the

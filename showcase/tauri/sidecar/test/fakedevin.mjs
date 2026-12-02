@@ -10,6 +10,7 @@
 // from `models` below, which has no chat script of its own). A chat request that reads "call <tool> <json>" makes the
 // chat model call that tool of ours first, then answer (for tests of what a tool call sets off). FAKE_DEVIN_HOLD=<text>
 // makes any prompt containing that text run until it is cancelled (dots, like 'swe-chatslow'), whatever the model.
+// FAKE_DEVIN_DELAY_MS=<n> makes the chat model think that long before its first chunk (for timing tests).
 // `--version`, `auth status` and `models` answer like the real one; FAKE_DEVIN_SIGNED_OUT=1 makes it signed out.
 // Everything worth checking goes to FAKE_DEVIN_LOG, one JSON object per line.
 import { spawn } from 'node:child_process';
@@ -97,6 +98,7 @@ async function prompt(id, params) {
   if (/^swe-chat/.test(model) || process.env.FAKE_DEVIN_CHAT) {
     const asked = /^call (\w+) (\{.*\})$/.exec(lastText.split('\n').at(-1).replace(/^\[[^\]]*\]\s*/, ''));
     if (asked) log({ called: asked[1], result: await call(asked[1], JSON.parse(asked[2])) });
+    if (+process.env.FAKE_DEVIN_DELAY_MS > 0) await new Promise((r) => setTimeout(r, +process.env.FAKE_DEVIN_DELAY_MS));
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Echo: ' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: lastText.split('\n').at(-1) } });
