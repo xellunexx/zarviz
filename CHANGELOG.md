@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Speed work, experiment E: low against medium thinking on Devin (measured; nothing built)
+- **Through Jarvis** (a separate headless copy, the real Devin CLI on SWE-2.1, 20 identical typed questions on one
+  session per level, run one after the other with nothing else going on): low middle 2,572 ms, 9 in 10 under
+  4,857 ms, slowest 10,775 ms; medium middle 1,993 ms, 9 in 10 under 5,066 ms, slowest 10,662 ms. Output middle 32
+  and 28 tokens. For one-line answers low was not faster. The level was set through Jarvis's normal path; the Devin
+  CLI does not log it, so that it took effect is not confirmed independently.
+- **Switching the level on a running session** (direct to the Devin CLI, its own short prompts): Devin accepts it in
+  about 60 ms each way without a new session. The first call after switching to low reported no cached tokens and
+  took 8.8 s (warm calls around it 1.6 to 2.7 s); after switching back, the first call took 15.3 s and kept the cache
+  (97,984 tokens cached). One sample each way. A first try set SWE-2 by mistake, whose levels have no low; it is kept
+  in the evidence as such and not counted.
+- In Jarvis today a level is part of the model id (`swe-2-1-low`), and the id is part of the Devin session's key, so
+  changing the effort starts a new session with the full opening block. A per-turn level router would have to switch
+  the level on the session instead. Not built: that decision is the operator's.
+
 ### Speed work, keep-warm: the chat's Devin session gets a short note while nothing is going on
 In the logs the model's prompt cache missed far more often after 5 idle minutes (19 of 45 turns after 5 to 15 idle
 minutes, against 6 of 245 within a minute), and a miss re-reads about 90,000 tokens.
@@ -14,6 +29,22 @@ minutes, against 6 of 245 within a minute), and a miss re-reads about 90,000 tok
 - Tests: `test/devinkeepwarm.test.mjs` (the agent on the fake Devin CLI: no session, a session, a request during a
   note) and `test/keepwarm-sidecar.test.mjs` (the real `sidekick.mjs`, interval and window set in fractions of a
   minute: two notes in the window then none, the next request goes on in the session; off with 0).
+- **Measured live: notes every 4 minutes do not keep the cache warm.** Five sessions at once, two questions 6.5
+  minutes apart. Notes off: the second question re-read 74,309 to 86,924 tokens in 5 of 5. Notes on: the note at 4
+  minutes itself re-read 69,208 to 83,837 tokens in 4 of 5, and so did the second question.
+- **Why: Devin keeps a session's cache for about a minute.** One session, nothing else running, a short question
+  after growing idle gaps: after 60 s, 96,256 of 96,396 tokens came from the cache; after 120, 180, 240 and 300 s,
+  10,240, 0, 10,240 and 0. This disagrees with the operator's own logs of 29 Nov to 2 Dec, where turns after 60 to
+  300 idle seconds missed only 10 times in 122. Why the two differ (the time of day, Devin's load, something in
+  Jarvis's own traffic) is not measured.
+- **Notes every minute do keep it warm** (`"keepWarmEvery": 1`; two sessions with notes and two without, at the same
+  time, two questions 6.5 minutes apart): all 12 notes read about 80,000 tokens from the cache (121 to 569
+  uncached), and both second questions hit it (467 and 735 uncached). Without notes both second questions re-read
+  80,981 and 83,060 tokens. Turn times in these parallel runs were too noisy to show the time saved (one second
+  question took 39.4 s with a warm cache; none of them overlapped a note).
+- The default stays at 4 minutes, as approved; 1 minute is the operator's call. With notes every minute one is in
+  flight up to about a quarter of the time (they took 1.3 to 18.9 s), and a request then cancels it; what a cancel
+  does on the real Devin is not measured (see the open item under design C).
 
 ### Speed work, design C fixed: a request that comes during the warm-up waits for it instead of starting over
 Measured live while checking design D: a spoken question asked 10 s after launch came during the warm-up in 4 of 5
@@ -27,6 +58,16 @@ tokens uncached), and the first answer took 12.3, 12.9, 23.5 and 36.7 s, slower 
 - Test: `test/devinprime.test.mjs` now has a message arriving during a warm-up that finishes (answered on the same
   Devin without the block) and one during a warm-up that hangs past the wait (cancelled, fresh session). It failed
   on the old note before the change.
+- **Measured live** in the ten runs of design D's check (question 10 s after launch): in 9 the question came while
+  the warm-up was running (by the times on the log lines). In 7 of those the request waited 0.2 to 8.7 s for the
+  warm-up and went on with one Devin and 501 to 741 uncached tokens (the tenth run, with the warm-up already over,
+  had 473). In 2 the warm-up was still going after the 20 s wait and was cancelled; the request went to a second
+  Devin with the full block, and took 28.6 s in one and got no answer in 120 s in the other.
+- **Open, not settled by these runs:** both requests that got no answer within 120 s today came right after a
+  cancelled warm-up (2 of 6 such cases; none in about 30 runs without a cancel). Each time the second Devin's model
+  call gave its first byte within 0.8 s and then nothing (its own log). Devin calls that end at 120 s also occur
+  without this work: 22 background jobs in the operator's logs of 29 Nov to 2 Dec. Whether cancelling causes it,
+  or Devin was slow at those minutes, is not measured; a longer wait (or none) is the operator's call.
 
 ### Speed work, design D: something is heard 1.5 s after a spoken request
 The first sound of a reply came 17.8 s after the request in the middle of 391 logged spoken turns, and on the Devin
@@ -49,6 +90,13 @@ four days of logs.
   port, on the fake Devin CLI made to think 4 s: the first sound about 1.5 s in, from the kept audio, with the answer
   after it; with the setting off the first sound waits for the answer; a quick answer plays none). The fake Devin
   gained `FAKE_DEVIN_DELAY_MS`.
+- **Measured live** (commit `c6627e8`, a separate headless copy with its own data folder, the real Devin CLI on
+  devin/swe-2-1, replies spoken through a stand-in VoiceStudio on a loopback port because the real one was not
+  running): five fresh starts with `"filler": false` and five with it on, each asked one spoken question 10 s after
+  launch. On: the first sound came at 1,503, 1,508, 1,509, 1,513 and 1,514 ms, the made line each time. Off: at
+  4,504, 4,557, 10,738 and 13,657 ms, when the answer's own audio came; the fifth off-run got no answer at all
+  (below, under design C). Not measured: a real voice playing the line, and the first try (24a in the evidence),
+  which measured nothing because the stand-in voice had stopped.
 
 ### Speed work, design C: a new Devin session is made ready while nothing is going on
 A new Devin session reads its opening block (Devin's tool note, Jarvis's instructions, the conversation so far) with
