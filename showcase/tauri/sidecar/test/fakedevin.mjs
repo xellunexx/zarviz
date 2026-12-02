@@ -6,7 +6,8 @@
 // until cancelled; 'swe-twoturn' ends its first turn without finishing once FAKE_DEVIN_GO exists, and finishes on the next.
 // The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
 // streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
-// its first prompt.
+// its first prompt. FAKE_DEVIN_CHAT=1 makes every model answer like 'swe-chat' (the sidecar's own tests pick a model
+// from `models` below, which has no chat script of its own).
 // `--version`, `auth status` and `models` answer like the real one; FAKE_DEVIN_SIGNED_OUT=1 makes it signed out.
 // Everything worth checking goes to FAKE_DEVIN_LOG, one JSON object per line.
 import { spawn } from 'node:child_process';
@@ -89,7 +90,7 @@ async function prompt(id, params) {
     }, 100);
     return;
   }
-  if (/^swe-chat/.test(model)) {
+  if (/^swe-chat/.test(model) || process.env.FAKE_DEVIN_CHAT) {
     update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Echo: ' } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: lastText.split('\n').at(-1) } });

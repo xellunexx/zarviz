@@ -1438,7 +1438,8 @@ let queued = 0;
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
-  running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter)).catch((e) => console.error('prompt', e))
+  const askedAt = Date.now(); // for the log: how long the request waited (behind others, getting ready) before it started
+  running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter, askedAt)).catch((e) => console.error('prompt', e))
     .finally(() => { if (--queued === 0) { maybeCompact(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
   return running;
 }
@@ -1857,7 +1858,7 @@ const liveCall = createLiveCall({
 });
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
-async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
+async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false, askedAt = Date.now()) {
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   turnAt = Date.now();
@@ -1869,7 +1870,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
+  const readyAt = Date.now();
   const notReady = await readyAgent();
+  const readyMs = Date.now() - readyAt;
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
@@ -1925,7 +1928,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
     const turn = startRequest();
-    logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id });
+    // voice: spoken or not. waited: from being asked to this line (behind earlier requests, then getting ready);
+    // ready: the part of that spent getting the agent ready. The model's work is timed from here (request_done.ms).
+    logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id, voice: !!byVoice, waited: Date.now() - askedAt, ready: readyMs });
     const use = { t: Date.now(), model: config.model, calls: 0, tools: 0, in: 0, cacheRead: 0, cacheWrite: 0, out: 0 };
     const learn = { ok: 0, bad: 0, saved: false }; // for the skill pass: tools that worked, ones that failed
     const soon = frontSoon; frontSoon = null;
@@ -1947,6 +1952,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     lastReply = ''; lastFailed = false; lastInput = null;
     let fresh = false; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
+    let firstText = false, firstThought = false; // logged once a request: when the model's first words and first thought came
     const doneWriting = () => { clearTimeout(writing); writing = null; };
     // Nothing back from the model for a long while (a hung connection, Claude Code retrying out of sight): give up
     // and say so, instead of waiting silently forever with every later request queued behind it.
@@ -1970,6 +1976,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
+        if (!firstText && e.text) { firstText = true; logLine('first_text', { turn, ms: Date.now() - use.t }); }
         const t = echo.push(thoughts.push(e.text));
         if (launched) continue;
         if (hold != null) { hold += t; continue; }
@@ -1995,7 +2002,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
-      else if (e.type === 'thinking_delta') ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      else if (e.type === 'thinking_delta') {
+        if (!firstThought && e.text) { firstThought = true; logLine('first_thought', { turn, ms: Date.now() - use.t }); }
+        ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      }
       // The opening line's last sentence waits for more text before it's spoken; a tool call starting means none is
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
@@ -2892,15 +2902,23 @@ const PRIVACY = { microphone: 'Privacy_Microphone', speech: 'Privacy_SpeechRecog
 // The mics the voice helper last listed (asked whenever the panel opens), and the pick sent to it ('' is automatic).
 let mics = { list: [], auto: '' };
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
+let voiceStateLogged = null;
 function onVoice(m) {
-  if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
+  if (m.type === 'voice_state') {
+    voiceBusy = m.state === 'listening' || m.state === 'processing'; stir();
+    // Each step of the microphone goes in the log once (keys down: listening, keys up: processing, done: idle), so a
+    // spoken request can be timed from the log alone: how long they spoke, and keys up to the words arriving.
+    if (m.state !== voiceStateLogged) { voiceStateLogged = m.state; logLine('voice_state', { state: String(m.state ?? '') }); }
+  }
   // Talking over it hushes its voice (so the mic doesn't hear Jarvis) and nothing else: the job keeps running. Pressing
   // the talk keys used to abort the running request here (interruptQuietly('listening')): 23 a day in the logs.
   if (m.type === 'voice_state' && m.state === 'listening') { speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); }
   else if (m.type === 'voice_state' && m.state === 'processing') frontSoon = { at: Date.now(), p: whereNow() };
   else if (m.type === 'voice' && m.text?.trim()) {
-    // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs.
-    if (typeof m.ms === 'number') logLine('voice_final', { ms: m.ms, via: String(m.via ?? ''), chars: m.text.trim().length });
+    // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs. The
+    // Windows helper sends no time with the words: they are logged all the same (ms: null), and the step is read off
+    // the log as the gap from voice_state "processing" to this line.
+    logLine('voice_final', { ms: typeof m.ms === 'number' ? m.ms : null, via: String(m.via ?? ''), chars: m.text.trim().length });
     onSpoken(m.text.trim(), m.area);
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;

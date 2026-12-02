@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Speed work, step 0: every stage of a turn can be timed from the activity log
+Logging only; nothing Jarvis does or says changes. Before this, three stages of a turn left no trace: the gap from
+letting go of the talk keys to the words arriving (Windows' voice helper sends no time, and the line was only
+written when it did), the wait before a request starts, and the moment the model's first words arrive. A study of
+627 logged turns (2 Dec 2026) had to mark all three "not measured", and could not tell spoken turns from typed ones.
+- `voice_state { state }`: each step of the microphone, once per change (`listening`, `processing`, `idle`).
+- `voice_final { ms, via, chars }` is now written for every spoken request; `ms` is `null` when the helper sent no
+  time. Keys up to the words arriving is the gap between `voice_state` "processing" and this line.
+- `request` gained `voice` (spoken or not), `waited` (milliseconds from being asked to this line: behind earlier
+  requests, then getting ready) and `ready` (the part of that spent getting the agent ready).
+- `first_thought { turn, ms }` and `first_text { turn, ms }`: once per request, the time from `request` to the
+  model's first thinking and to its first words.
+- The log is appended without waiting for the line before, so two lines of the same millisecond can sit in the file
+  in either order. The time on the line is what orders them; the new test compares those.
+- Test: `test/turnstages-sidecar.test.mjs` drives the real `sidekick.mjs` through a spoken and a typed request on the
+  fake Devin CLI and reads the log. It fails on the commit before this one at the first missing `voice_state` line.
+  The fake Devin gained `FAKE_DEVIN_CHAT=1` (every model answers like its chat model).
+
 ### Embedded AgentOps: the runner hardening put under test, and run records no reader can miss
 Folder `showcase/tauri/sidecar/agentops/` only; no sidecar module, overlay file or safety rule changed. Detail,
 with every measurement, is in that folder's own `CHANGELOG.md` (new in this commit).
