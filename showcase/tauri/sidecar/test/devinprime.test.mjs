@@ -42,6 +42,7 @@ try {
   assert.ok(p[0].blocks[0].text.startsWith(`${DEVIN_TOOL_NOTE}\n\nYou are Jarvis.`), 'its tool note and the agent prompt, as a first message carries them');
   assert.ok(p[0].blocks[0].text.endsWith(DEVIN_PRIME_NOTE), 'then that nobody is waiting yet');
   assert.match(DEVIN_PRIME_NOTE, /ready/);
+  assert.match(DEVIN_PRIME_NOTE, /don't call any tool/, 'it asks for no tool call: the warm-ups that listed the tools took 20 to 24 s, against 8 to 14');
   assert.deepEqual(a.getMessages().map((m) => m.role), ['system'], 'nothing of the warm-up is in our conversation');
 
   let t = await turn(a, 'Hello there');
@@ -87,21 +88,36 @@ try {
   assert.match(p.at(-1).blocks[0].text, /They like 42\./);
   assert.ok(!p.at(-1).blocks[0].text.includes(DEVIN_PRIME_NOTE), 'a real message never carries the warm-up note');
 
-  // 4. A message arrives while the warm-up is still running: the warm-up is cancelled, nobody waits for it, and the
-  //    message goes to a fresh session with the opening block.
+  // 4. A message arrives while the warm-up is still being read: it waits for the warm-up, then goes on that session
+  //    without the opening block. Cancelling it instead (as this first did) threw away a block Devin was already
+  //    reading and started a second Devin: measured live, 4 of 5 such first requests then took 12.3 to 36.7 s.
   reset();
-  a = make({ sessionKey: 's4', system: 'You are Jarvis. HOLD-THIS-ONE' });
-  const warming = a.prime();
+  process.env.FAKE_DEVIN_DELAY_MS = '1500'; // Devin takes 1.5 s over each prompt
+  a = make({ sessionKey: 's4' });
+  let warming = a.prime();
+  await settle(400);
+  t = await turn(a, 'Quick question');
+  assert.equal((await warming).primed, true, 'the warm-up finished');
+  assert.equal(t.text, 'Echo: LAST LINE', 'the message is answered');
+  assert.equal(log().filter((l) => l.argv).length, 1, 'on the same Devin');
+  assert.deepEqual(log().filter((l) => l.prompt).at(-1).blocks, [{ type: 'text', text: `Quick question${LIVE}` }], 'without the opening block');
+  delete process.env.FAKE_DEVIN_DELAY_MS;
+
+  // 5. A warm-up still going past the wait (primeWaitMs, 20 s unless set): the message cancels it and goes to a fresh
+  //    session with the opening block, as before.
+  reset();
+  a = make({ sessionKey: 's5', system: 'You are Jarvis. HOLD-THIS-ONE', primeWaitMs: 1000 });
+  warming = a.prime();
   await settle(400);
   const t0 = Date.now();
   // The real message must not be held: its own first block carries the same system text, so this Devin holds it too;
   // a second agent on the same conversation with a system text the fake answers at once stands in for "the message".
-  const b = make({ sessionKey: 's4', system: 'You are Jarvis.' });
+  const b = make({ sessionKey: 's5', system: 'You are Jarvis.', primeWaitMs: 1000 });
   t = await turn(b, 'Quick question');
   assert.equal((await warming).primed, false);
   assert.equal((await warming).why, 'cancelled');
   assert.equal(t.text, 'Echo: LAST LINE', 'the message is answered');
-  assert.ok(Date.now() - t0 < 5000, `without waiting for the warm-up (${Date.now() - t0} ms)`);
+  assert.ok(Date.now() - t0 < 5000, `after the wait, not the whole warm-up (${Date.now() - t0} ms)`);
   assert.ok(log().filter((l) => l.prompt).at(-1).blocks[0].text.startsWith(DEVIN_TOOL_NOTE), 'with the opening block, on a session that never had the warm-up');
   console.log('devin prime tests passed');
 } finally {

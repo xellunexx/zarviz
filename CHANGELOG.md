@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Speed work, design C fixed: a request that comes during the warm-up waits for it instead of starting over
+Measured live while checking design D: a spoken question asked 10 s after launch came during the warm-up in 4 of 5
+runs. The warm-up was cancelled, the request started a second Devin and sent the whole opening block again (76,524
+tokens uncached), and the first answer took 12.3, 12.9, 23.5 and 36.7 s, slower than with no warm-up at all (7.6 to
+14.5 s). Cancelling threw away a block Devin was already reading.
+- **The request now waits for a warm-up that is under way**, then goes on that session without the block. Only a
+  warm-up still going 20 s after the request arrived is cancelled and started over as before (`primeWaitMs`).
+- **The warm-up asks for no tool call.** The warm-ups that took 20 and 24 s were the two where the model listed its
+  tools, pulling the 136,000-character tool list into the session; the three without took 8.0 to 14.0 s.
+- Test: `test/devinprime.test.mjs` now has a message arriving during a warm-up that finishes (answered on the same
+  Devin without the block) and one during a warm-up that hangs past the wait (cancelled, fresh session). It failed
+  on the old note before the change.
+
 ### Speed work, design D: something is heard 1.5 s after a spoken request
 The first sound of a reply came 17.8 s after the request in the middle of 391 logged spoken turns, and on the Devin
 route nothing of the reply reaches Jarvis until it is all but finished (measured in step 0). The voices already have

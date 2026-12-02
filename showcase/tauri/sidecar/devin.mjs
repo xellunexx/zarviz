@@ -448,7 +448,11 @@ let chatLink = null; // { key, link, seen: { count, anchor } | null, turns, prim
 export function closeDevinChat() { chatLink?.primeStop?.abort(); chatLink?.link.close(); chatLink = null; }
 
 /** What ends the opening block when it is sent ahead of the first message (DevinChatAgent.prime). */
-export const DEVIN_PRIME_NOTE = '(From Jarvis, the app running you: this session is being made ready before the user\'s next message, and nobody is waiting on it. There is nothing to do for them yet. If you want to look over the tools of the "jarvis" MCP server, do that now. Then reply with the single word: ready)';
+// It asks for no tool call: measured 2 Dec 2026, the warm-ups where the model listed its tools took 20 to 24 s (and
+// pulled the 136,000-character tool list into the session), the others 8 to 14 s.
+export const DEVIN_PRIME_NOTE = '(From Jarvis, the app running you: this session is being made ready before the user\'s next message, and nobody is waiting on it. There is nothing to do for them yet, so don\'t call any tool. Reply with the single word: ready)';
+// How long a message that arrives during the warm-up waits for it (from the message's arrival) before cancelling it.
+const PRIME_WAIT_MS = 20_000;
 // Devin holds exactly this history (the messages before the next one): the warm-up carried it.
 const primedFor = (held, before) => !!held.primed && before.length === held.primed.count && (before.length === 0 || fingerprint(before.at(-1)) === held.primed.anchor);
 
@@ -531,11 +535,18 @@ export class DevinChatAgent {
   async *#run() {
     const o = this.options;
     let held = this.#link();
-    // A warm-up still running (prime): a real message never waits for it. It is cancelled, and since what a cancelled
-    // turn left in Devin's session can't be known, that session is dropped and this message starts a new one.
+    // A warm-up still running (prime): Devin is already reading the opening block this message would carry, so the
+    // message waits for it and then goes without the block. Cancelling it instead threw that away and started a second
+    // Devin (measured live: 4 of 5 such first requests took 12.3 to 36.7 s, against 7.6 to 14.5 s with no warm-up).
+    // Only a warm-up still going after primeWaitMs is cancelled; since what a cancelled turn left in the session can't
+    // be known, that session is dropped and this message starts a new one.
     if (held.priming) {
-      held.primeStop?.abort();
-      const r = await held.priming;
+      const waitMs = o.primeWaitMs ?? PRIME_WAIT_MS;
+      let timer;
+      const late = new Promise((r) => { timer = setTimeout(() => r(null), waitMs); });
+      let r = await Promise.race([held.priming, late]);
+      clearTimeout(timer);
+      if (!r) { held.primeStop?.abort(); r = await held.priming; }
       if (!r.primed) { closeDevinChat(); held = this.#link(); }
     }
     // What Devin already has: everything before this message, if this link saw exactly that history (in a turn, or
