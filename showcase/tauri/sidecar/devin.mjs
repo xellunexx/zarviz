@@ -291,7 +291,9 @@ export class DevinLink {
   start() { this.#starting ??= this.#start(); return this.#starting; }
   async #start() {
     const o = this.#o;
-    const bridge = createToolBridge({ tools: o.tools, signal: o.signal, onEvent: (e) => this.#push(e) });
+    // failuresAsText: Devin answers a result marked as an error with the whole tool list of the server it came from
+    // (2 Dec 2026: 909 of 976 failed calls, up to 135,872 characters each), so a failure is said in the text instead.
+    const bridge = createToolBridge({ tools: o.tools, signal: o.signal, onEvent: (e) => this.#push(e), failuresAsText: true });
     this.#sock = await listenBridge(bridge);
     const config = writeDevinConfig();
     const { bin, args: pre = [] } = o.devin ?? resolveDevin();

@@ -7,6 +7,7 @@ import { environmentSecrets, redactValue, resolveToolSchema } from '@kenkaiiii/g
 import { recordClaudeCodeRateLimit } from '@kenkaiiii/gg-core';
 import { ZodError, prettifyError } from 'zod';
 import crypto from 'node:crypto';
+import { applyAliases } from './toolaliases.mjs';
 
 export const MCP_SERVER = 'gg';
 const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
@@ -226,7 +227,17 @@ const preview = (c) => (typeof c === 'string' ? c : c.map((b) => (b.type === 'te
 const toMcpContent = (c) => (typeof c === 'string' ? (c ? [{ type: 'text', text: c }] : [])
   : c.map((b) => (b.type === 'text' ? { type: 'text', text: b.text } : b.type === 'image' ? { type: 'image', data: b.data, mimeType: b.mediaType } : { type: 'text', text: `[${b.mediaType} omitted: not supported here]` })));
 
-export function createToolBridge({ tools, signal, maxToolResultChars, onEvent }) {
+// What a tool call's result looks like on the wire. MCP has a mark for "this call failed" (isError), and a client may
+// answer the model with more than our words when it sees it: the Devin CLI follows the error with the server's whole
+// tool list (measured 2 Dec 2026: 909 of 976 failed calls, up to 135,872 characters each). With failuresAsText the
+// failure is said in the text instead and the mark is left off. Our own record of the call (tool_call_end, the saved
+// result) keeps isError either way.
+const FAILED = 'Tool error: ';
+const wireResult = (result, failuresAsText) => (result.isError && failuresAsText
+  ? { content: toMcpContent(typeof result.content === 'string' ? `${FAILED}${result.content}` : [{ type: 'text', text: FAILED.trim() }, ...result.content]) }
+  : { content: toMcpContent(result.content), ...(result.isError ? { isError: true } : {}) });
+
+export function createToolBridge({ tools, signal, maxToolResultChars, onEvent, failuresAsText = false }) {
   const results = new Map(), invalidCounts = new Map();
   async function callTool(name, args, toolCallId, cancel) {
     const t0 = Date.now();
@@ -235,11 +246,13 @@ export function createToolBridge({ tools, signal, maxToolResultChars, onEvent })
     const tool = tools.find((t) => t.name === name);
     if (!tool) { content = unknownToolMessage(name, tools.map((t) => t.name)); isError = true; }
     else {
+      // A field sent under another name the model keeps reaching for is taken as meant (toolaliases.mjs).
+      const given = applyAliases(name, args);
       try {
         let parsed;
-        try { parsed = tool.parameters.parse(args); } catch (first) {
+        try { parsed = tool.parameters.parse(given); } catch (first) {
           if (tool.rawInputSchema) throw first;
-          try { parsed = tool.parameters.parse(stripNulls(args)); } catch { throw first; }
+          try { parsed = tool.parameters.parse(stripNulls(given)); } catch { throw first; }
         }
         const sig = typeof signal === 'function' ? signal() : signal;
         const signals = [cancel, AbortSignal.timeout(tool.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS), ...(sig ? [sig] : [])];
@@ -253,7 +266,7 @@ export function createToolBridge({ tools, signal, maxToolResultChars, onEvent })
           const pretty = prettifyError(err), key = `${name}:${pretty}`;
           invalidArgAttempt = (invalidCounts.get(key) ?? 0) + 1;
           invalidCounts.set(key, invalidArgAttempt);
-          const hints = argumentHints(tool, args);
+          const hints = argumentHints(tool, given);
           content = `Invalid arguments for tool \`${name}\`:\n${pretty}${hints ? `\n${hints}` : ''}\nRe-issue the call with each field as the correct type.`;
         } else content = err instanceof Error ? err.message : String(err);
       }
@@ -292,7 +305,7 @@ export function createToolBridge({ tools, signal, maxToolResultChars, onEvent })
           const metaId = params._meta?.['claudecode/toolUseId'];
           const toolCallId = typeof metaId === 'string' ? metaId : `gg_call_${++callCount}`;
           void callTool(String(params.name), params.arguments ?? {}, toolCallId, controller.signal)
-            .then((result) => { results.set(toolCallId, result); reply(id, { result: { content: toMcpContent(result.content), ...(result.isError ? { isError: true } : {}) } }); })
+            .then((result) => { results.set(toolCallId, result); reply(id, { result: wireResult(result, failuresAsText) }); })
             .finally(() => inFlight.delete(id));
           return;
         }

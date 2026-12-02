@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Speed work, design A: a failed tool call no longer brings the whole tool list back, and near-miss field names are accepted
+On the Devin route every failed tool call came back to the model followed by "Available tools on server `jarvis`:"
+and all 50 tools with their schemas. Measured in the Devin CLI's own logs, 30 Nov to 2 Dec 2026: 909 of 976 failed
+calls, up to 135,872 characters each, 51.5 million characters in three days. The list is added by the Devin CLI, not
+by Jarvis (the words exist nowhere in the sidecar or its libraries): it reacts to MCP's "this call failed" mark.
+- **The mark is left off on the Devin route.** `createToolBridge` takes `failuresAsText`; with it a failure goes back
+  as an ordinary result that begins `Tool error: ` and then says what it said before. Jarvis's own record of the call
+  keeps the mark, so the activity log (`tool_error`), the row on screen, the learn counters and the loop guard are
+  unchanged. `DevinLink` turns it on; the Claude Code and Codex routes are as they were.
+- **A field sent under another name is taken as meant** (`toolaliases.mjs`, used by the bridge before the argument
+  check). The list is data, built from the 106 invalid-argument failures in the activity logs: a name is in it when,
+  in at least two refused calls of a tool, the check named it as an unknown field while the field it stands for was
+  missing (`fact` for remember_fact's `text`, `skill` for use_skill's `name`, `path` for `dir`, `prompt` and `task`
+  for send_agent's `brief`, and so on). Only when the real field is absent, never between two candidates, and the
+  value still goes through the tool's own check and safety rules. Replayed against those logs, 33 of the 106 would
+  have gone through.
+- **Not built, and why.** Shortening an over-long text (10 of the 106): cutting a fact or a brief short loses what
+  was meant. Naming the shell in `run_command`'s description: the system prompt already says it runs in cmd.exe
+  (`platform.mjs`), and 18 of 1,367 logged shell calls still failed on a command cmd.exe does not know (9 of them
+  `head`); the description is in `tools.mjs`, outside this work's files.
+- Tests: `test/toolbridge.test.mjs` (an in-memory MCP client: the default keeps the mark, `failuresAsText` drops it
+  and keeps our record, other names) and `test/devinfailure.test.mjs` (the real `DevinLink` on the fake Devin CLI:
+  what Devin receives for a failed call). Each was run before its part of the change and failed there.
+
 ### Speed work, step 0: every stage of a turn can be timed from the activity log
 Logging only; nothing Jarvis does or says changes. Before this, three stages of a turn left no trace: the gap from
 letting go of the talk keys to the words arriving (Windows' voice helper sends no time, and the line was only
