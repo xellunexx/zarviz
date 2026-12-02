@@ -60,6 +60,7 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
+import { SCREEN_AHEAD_DEFAULT, SCREEN_AHEAD_WAIT_MS, frontReadLine, frontReadWhy } from './screenahead.mjs';
 import { becauseOf, createLimits, firstFree, isQuota, limitFrom, planOutSwitch, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
@@ -161,6 +162,7 @@ const DEFAULTS = {
   backups: false, // the master switch for backup models when one is at its limit or unavailable
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
+  screenAhead: SCREEN_AHEAD_DEFAULT, // the front window's text read as a request arrives: 'screen' (requests about the screen, as the router sees them), 'always' or 'off' (screenahead.mjs)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
   voiceMode: DEFAULT_VOICE_MODE, // how I talk: 'classic' (speech to text, the brain, text to speech) or 'live' (a Gemini Live call)
@@ -801,9 +803,13 @@ function routeForTurn(text) {
   if (!routed && prevSlot.startsWith('backup') && pick.spec !== prev) return { reason: 'back', from: modelName(dflt.model) };
   return null;
 }
+// Until when a screen job counts as under way: a screen tool ran a moment ago, so the next request is likely about
+// the screen too and gets the front window read ahead (screenahead.mjs).
+let screenJobUntil = 0;
 /** A tool of a heavy kind started: the next request shortly after stays on that kind's model. */
 function noteTool(name) {
   const kind = kindOfTool(name);
+  if (kind === 'computer') screenJobUntil = Date.now() + STICKY_MS;
   if (!kind || !hybridActive()) return;
   const p = pickHeavy([kind], config.heavy, runnableSpec);
   if (!p) return;
@@ -1146,6 +1152,7 @@ Holographic 3D Stage (holo_spawn, holo_update, holo_inspect): you have a full We
 // Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
 let lastFactIds = [];
 let frontNow = ''; // set just before each request (whereNow)
+let frontRead = ''; // the front window's text, read as the request arrived, when it is about the screen (screenahead.mjs)
 const crewLine = () => { const t = crewText(crewNow(), (sp) => modelName(sp.model), config.delegate); return t ? `${t}\n` : ''; };
 // live: for a Live call, with its own Voice line, and the facts the last Classic request used are left alone.
 // Other apps in a call: one-shot actions stay here; a long task goes to an operator agent on Classic's model (agents.mjs).
@@ -1159,7 +1166,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const policyLine = approvedPolicies ? `\n- Approved local agent CLI policies (run_agent_policy runs routine local launches without re-asking; agent_policy manages via trusted approval):\n${approvedPolicies}` : '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${frontRead ? `${frontRead}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
@@ -1813,6 +1820,21 @@ const frontWithin = (p) => new Promise((done) => {
   const t = setTimeout(() => done(''), 150);
   p.then((v) => { clearTimeout(t); done(v); }, () => { clearTimeout(t); done(''); });
 });
+// The front window's text for a request about the screen, read with read_window's own code (so the same checks, and
+// ids that act_in_app accepts for this request). Waited for SCREEN_AHEAD_WAIT_MS at most: a slow or failed read
+// never holds the request up, it goes without. → the live-state line, or ''. Logged either way (front_read).
+async function readFrontAhead(turn, why) {
+  const t0 = Date.now();
+  const tool = tools.find((t) => t.name === 'read_window');
+  if (!tool) return '';
+  let late = false, failed = false;
+  const reading = await Promise.race([
+    Promise.resolve().then(() => tool.execute({ target: 'front' }, {})).then((r) => (typeof r === 'string' ? r : ''), () => { failed = true; return ''; }),
+    new Promise((r) => { const t = setTimeout(() => { late = true; r(''); }, SCREEN_AHEAD_WAIT_MS); t.unref?.(); }),
+  ]);
+  logLine('front_read', { turn, why, ms: Date.now() - t0, chars: reading.length, ...(late ? { late: true } : {}), ...(failed ? { failed: true } : {}) });
+  return frontReadLine(reading);
+}
 // Auto-listen: the turn whose reply ended on a question, until the overlay says it's been typed out and said.
 let autoTurn = null;
 // Wake word: the voice helper doesn't listen for "Hey Jarvis" while a reply runs, until the overlay says it's been
@@ -1934,7 +1956,11 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const use = { t: Date.now(), model: config.model, calls: 0, tools: 0, in: 0, cacheRead: 0, cacheWrite: 0, out: 0 };
     const learn = { ok: 0, bad: 0, saved: false }; // for the skill pass: tools that worked, ones that failed
     const soon = frontSoon; frontSoon = null;
+    // A request about the screen: the front window is read now, beside the lookup below, and waited for only briefly.
+    const aheadWhy = frontReadWhy({ mode: config.screenAhead, text: turnWords, jobUnderWay: Date.now() < screenJobUntil, canRead: HANDS_OK && !intro });
+    const ahead = aheadWhy ? readFrontAhead(turn, aheadWhy) : null;
     frontNow = await frontWithin(soon && Date.now() - soon.at < 8000 ? soon.p : whereNow());
+    frontRead = ahead ? await ahead : '';
     // The first spoken request of the day carries the morning briefing (brief.mjs).
     const brief = intro ? null : briefNote({ on: !!config.morningBrief, lastDay: config.briefDay, byVoice, todoist: !!config.briefTodoist, canRead: HANDS_OK, name: userName });
     if (brief) { config.briefDay = brief.day; saveConfig(); logLine('brief', { todoist: !!config.briefTodoist && HANDS_OK }); }

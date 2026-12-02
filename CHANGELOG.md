@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Speed work, design B: the front window's text arrives with a request about the screen
+105 of 627 logged turns began with the model asking for a look at the screen: a whole model round (15.0 s in the
+middle case) spent asking for a read that takes 0.14 s. For a request about the screen, the front window is now read
+as the request arrives, with `read_window`'s own code, and its text goes in the live state of that request.
+- **Read on arrival, not while they speak.** A window reading is stamped with the request it was made for, and
+  `act_in_app` refuses ids from an earlier request's reading. Read on arrival it is fresh by construction and its
+  ids work; the read is waited for 0.4 s at most, and a slow or failed read never holds a request up.
+- **Which requests** is one setting, `screenAhead`: `screen` (the default), `always` or `off`. `screen` uses the
+  router's two signals (`route.mjs`): its words for computer use, or a screen job under way (the request before
+  used a screen tool within the last 3 minutes). Never for a system line or chit-chat.
+- **What `screen` catches, replayed against the logs.** The router's words fire on 2 of the 77 requests that began
+  with a look (their words were matched to the logged turns by order and length; nothing of what was asked was
+  printed). A screen job under way fires on 154 of 627 turns, 35 of which began with a look: a third of the 105.
+  `always` would catch all 105 and read a window on the other 522 too.
+- New log line `front_read { turn, why, ms, chars, late?, failed? }`, so which requests got a reading, how long it
+  took and how big it was can be read off the activity log.
+- Tests: `test/screenahead.test.mjs` (which requests, the wording, the cut) and
+  `test/screenahead-sidecar.test.mjs` (the real `sidekick.mjs` with a fake hands helper and the fake Devin CLI: what
+  the model is sent for a request about the screen, for one that is not, after a screen tool ran, and when the read
+  is slow). The fake Devin gained a chat request "call <tool> <json>" that makes its chat model call that tool.
+
 ### Speed work, design A: a failed tool call no longer brings the whole tool list back, and near-miss field names are accepted
 On the Devin route every failed tool call came back to the model followed by "Available tools on server `jarvis`:"
 and all 50 tools with their schemas. Measured in the Devin CLI's own logs, 30 Nov to 2 Dec 2026: 909 of 976 failed
