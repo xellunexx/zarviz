@@ -25,6 +25,33 @@ by Jarvis (the words exist nowhere in the sidecar or its libraries): it reacts t
 - Tests: `test/toolbridge.test.mjs` (an in-memory MCP client: the default keeps the mark, `failuresAsText` drops it
   and keeps our record, other names) and `test/devinfailure.test.mjs` (the real `DevinLink` on the fake Devin CLI:
   what Devin receives for a failed call). Each was run before its part of the change and failed there.
+- **Measured live** (2 Dec 2026, a separate headless copy of the sidecar with its own data folder, the real Devin
+  CLI, model devin/swe-2-1; the same two requests on the commit before this one and on this one: read a file that
+  is not there, then `remember_fact` with the field called `fact`).
+  Before: 2 failed calls; Devin logged "MCP tool returned error" twice and followed each with the tool list,
+  254,750 characters; the `fact` call was refused; uncached input 2,856 and 2,749 tokens.
+  After: the missing file still fails and Jarvis's log still says so; Devin logged no error and sent 0 characters of
+  list; the `fact` call was saved; uncached input 450 and 235 tokens.
+  Not shown by this run: a faster turn. The first turn took 23.2 s before and 71.9 s after, and the difference is
+  one 43-second model round before the failed call; after the failed call the reply took 3.4 s and 4.8 s.
+- Whole sidecar suite on a copy of the commit, each file in its own process and temp home (Node v26.8.1): 156 of
+  157 files pass. The one failing, `brainsetup-sidecar.test.mjs`, fails the same way on the commit this work
+  started from (153 of 154 there).
+
+### Speed work, step 0: measured
+The run that step 0 was for, on a separate headless copy of the sidecar (commit `25141d6`, its own data folder),
+with the real voice helper fed 20 recorded questions in place of the microphone and the real Devin CLI:
+- All 20 spoken turns left every stage in that copy's own log. Middle values: speaking to the end-of-speech pause
+  4.1 s (recordings of 1.8 to 3.4 s), pause to the words arriving 0.66 s (0.57 to 1.34), words to the request
+  starting 5 ms (2 ms of it getting the agent ready), request to the model's first words 2.2 s for these
+  one-line answers (21 to 49 output tokens).
+- **On the Devin route nothing reaches Jarvis until the reply is all but finished.** Two typed questions with long
+  answers (429 and 425 output tokens): first thought at 18,961 and 18,429 ms, first words at 18,966 and 18,429 ms,
+  done at 20,431 and 18,693 ms. The Devin CLI's own log has the model call's first byte 0.9 s after the request and
+  then nothing for 18 s. So spoken replies cannot start early on this route however the voice is set up, and the
+  wait grows with the length of the reply (about 22 tokens a second here).
+- Not covered by this run: the first sound (replies were text, no voice service was called), a push-to-talk take
+  (the helper's file mode ends a take on silence), and the installed app.
 
 ### Speed work, step 0: every stage of a turn can be timed from the activity log
 Logging only; nothing Jarvis does or says changes. Before this, three stages of a turn left no trace: the gap from
