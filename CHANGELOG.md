@@ -14,8 +14,13 @@ computer), about 75,000 tokens of prompt per model call, the lane up in 9 s. In 
 `7f2f3eb`, 4 Dec 01:44): the first chat message on `claude-fable-5-2` started the lane (one `claude` process under
 the sidecar) and was answered in 14.3 s, the second in 7.4 s, one session, the lane's record open with four turns on
 it. There a model call carries about 114,000 tokens of prompt (the chat's own tools are told to the session too).
-A minute earlier the build before it, on the chat's own Claude Code process, was refused with the weekly limit; why
-the lane's turns were let through is not known.
+A third message used Jarvis's tools through the lane (`about_jarvis`, `read_window`, `take_screenshot`).
+A minute earlier the build before it, on the chat's own Claude Code process, was refused with the weekly limit. The
+lane's turns were let through because another model answered them: Claude Code's own record of the lane's session
+names `claude-opus-4-8` on every answer (16 of 16), though Jarvis asked for `claude-fable-5-2` and shows that. The
+same is true of the live run at 01:24 (11 of 11); the run at 01:02, which asked for no model, was answered by
+`claude-opus-5-5`. Side calls, which start a process of their own on the model picked, were refused with the weekly
+limit in the same minutes.
 
 #### Why
 Live, 4 Dec: with a Claude model picked for the chat, Jarvis answered "This account is out of credit". It held an
@@ -62,6 +67,9 @@ the logs of 29 Nov, 1 Dec and 3 Dec.
   takes for the user's quota is worded as one). A chat that got too long is still worded as that.
 
 #### Not done
+- **Jarvis does not know which model answered on the lane.** It shows the model it asked for; when Claude Code
+  answers with another (seen live: `claude-opus-4-8` for `claude-fable-5-2`, with the weekly limit on the latter
+  used up), nothing says so. The lane neither reads nor records the model named in each answer.
 - The message for a usage limit does not say when it resets (the lines are fixed ones; the time is in the log).
 - Thinking effort picked for the chat is not passed to the lane (the session runs at Claude Code's own setting).
 - A tool that joins the chat after the lane's process started (an MCP server connected later) is not known to the
