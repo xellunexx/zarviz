@@ -22,6 +22,14 @@ import { newsDesk, newsText } from '../agents.mjs';
 
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentmon-')));
 
+// Round 3's cases run through check(): JARVIS_TEST_COLLECT=1 runs every one and prints which fail instead of stopping at
+// the first, which is how this same file is shown red on the commit before the fix.
+const collect = process.env.JARVIS_TEST_COLLECT === '1';
+const outcome = {};
+function check(name, fn) {
+  try { fn(); outcome[name] = 'pass'; } catch (e) { outcome[name] = `FAIL ${String(e?.message ?? e).split('\n')[0].slice(0, 200)}`; if (!collect) throw e; }
+}
+
 function writeFixtureRun(runsDir, runId, { meta = {}, stdout = '', stderr = '', done = null, blocked = null, mtimeMs = null } = {}) {
   const dir = path.join(runsDir, runId);
   fs.mkdirSync(dir, { recursive: true });
@@ -301,6 +309,115 @@ try {
     const p4 = sameFile('rev-probe4', `${QUOTA_LINE}\n`);
     assert.deepEqual([p4.state, p4.condition?.observedAt], ['quota', now - 1_000], 'the last thing written: the file\'s time is its time');
 
+    // (h4) Round 3 (round3-verdict.md; DESIGN-ROUND3.md §7): the monitor reads provider-error EVENTS, rebuilt from the
+    // whole retained tail of both pipes, and a live run and an ended one are judged by the same function.
+    alivePids.add(5011);
+    const text = (lines) => `${lines.join('\n')}\n`;
+    const pipes = (id, { stdout = '', stderr = '', stdoutAt = now - 1_000, stderrAt = now - 1_000, alive = true, at = now, opts = {} } = {}) => {
+      const pid = alive ? 5011 : 9911;
+      const d = writeFixtureRun(runsDir, id, { meta: { agent: 'devin-test', status: 'running', processId: pid, runnerPid: pid, startedAt: iso(now - 3_600_000) }, stdout, stderr });
+      fs.utimesSync(path.join(d, 'stdout.log'), stdoutAt / 1000, stdoutAt / 1000);
+      fs.utimesSync(path.join(d, 'stderr.log'), stderrAt / 1000, stderrAt / 1000);
+      return inspectExternalRun(d, JSON.parse(fs.readFileSync(path.join(d, 'run.json'), 'utf8')), { now: at, isPidAlive, ...opts });
+    };
+    const view = (r) => [r.state, r.attentionKind, r.condition?.class ?? null, r.condition?.status ?? null];
+    const E429 = 'Error: 429 Too Many Requests';
+    const QHEAD = 'Error: You have exceeded your current quota.';
+    const WORK = 'wrote output file and continued tests';
+    const ADVICE = ['Please check your plan and billing details.', 'Visit https://example.com/billing for help.', 'Your account subscription is currently out of credits.', 'Contact support if this continues.', 'Documentation: https://example.com/docs/quotas', 'Upgrade your plan for more usage.', 'For more information, read the billing documentation.'];
+    const JSON7 = [E429, '{', '"errorKind": "rate_limit",', '"retryable": true,', '"message": "slow down",', '"requestId": "abc"', '}'];
+
+    // Break 1: a report longer than a fixed slice of lines no longer vanishes.
+    check('b1 control: a 3-line quota report surfaces', () => assert.deepEqual(view(pipes('r3-short', { stdout: text([QHEAD, ...ADVICE.slice(0, 2)]) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b1 a quota report of 8 lines, no work after it, surfaces', () => assert.deepEqual(view(pipes('r3-long8', { stdout: text([QHEAD, ...ADVICE]) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b1 a quota report of 14 lines surfaces', () => assert.deepEqual(view(pipes('r3-long14', { stdout: text([QHEAD, ...ADVICE, ...ADVICE.map((x) => `${x} Again.`).slice(0, 6)]) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b1 a 429 with a 6-line JSON body surfaces as throttled', () => assert.deepEqual(view(pipes('r3-json7', { stdout: text(JSON7) })), ['throttled', 'throttled', 'burst_rate_limit', 'current-reset-unmeasured']));
+    check('b1 control: work after that JSON body supersedes it', () => assert.deepEqual(view(pipes('r3-json7work', { stdout: text([...JSON7, WORK]) })), ['running', null, 'burst_rate_limit', 'superseded']));
+    const frames = (n) => Array.from({ length: n }, (_, i) => `    at step${i} (C:\\agent\\node_modules\\pkg\\lib\\file${i}.js:${i + 1}:5)`);
+    check('b1 a header that lies before the 32 KiB window is found by reading back', () => {
+      const r = pipes('r3-backread', { stderr: text([E429, ...frames(900)]) });
+      assert.ok(r.stderrBytes > 40 * 1024, 'the report is longer than the window');
+      assert.deepEqual(view(r), ['throttled', 'throttled', 'burst_rate_limit', 'current-reset-unmeasured']);
+    });
+    check('b1 a report cut beyond the read-back cap: no condition from it, and it is not work', () => {
+      const cut = pipes('r3-cut', { stderr: text([QHEAD, ...frames(6000)]) });
+      assert.ok(cut.stderrBytes > 256 * 1024);
+      assert.deepEqual(view(cut), ['running', null, null, null], 'its header was not found: said as no condition, never guessed');
+      const cross = pipes('r3-cut-cross', { stdout: text([QHEAD]), stdoutAt: now - 60_000, stderr: text([E429, ...frames(6000)]), stderrAt: now - 1_000 });
+      assert.deepEqual(view(cross), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured'], 'a headless body written later on the other pipe is not recovery');
+    });
+
+    // Break 2: a continuation on the other pipe is the error's, whatever the gap between the two flushes.
+    const T = now - 120_000;
+    for (const [name, delta] of [['in the same second', 0], ['1 s later', 1_000], ['3 s later', 3_000]]) {
+      check(`b2 a reset field flushed on stdout ${name} is joined to the error on stderr`, () => {
+        const r = pipes(`r3-split-${delta}`, { stderr: text([E429]), stderrAt: T, stdout: text(['Retry-After: 45']), stdoutAt: T + delta, at: T + 10_000 });
+        assert.deepEqual([...view(r), r.condition?.resetBasis, r.condition?.resetAt, r.condition?.joined], ['throttled', 'throttled', 'burst_rate_limit', 'current', 'relative', T + 45_000, 'stdout']);
+      });
+    }
+    check('b2 the same field flushed 4 minutes later is still the error\'s: its reset is measured from the header', () => {
+      const short = pipes('r3-split-4m', { stderr: text([E429]), stderrAt: now - 300_000, stdout: text(['Retry-After: 45']), stdoutAt: now - 60_000 });
+      assert.deepEqual([short.condition?.status, short.condition?.resetBasis, short.condition?.resetAt], ['reset-passed', 'relative', now - 300_000 + 45_000], 'not "superseded": the 45 s, counted from the header, are over');
+      const long = pipes('r3-split-4m-600', { stderr: text([E429]), stderrAt: now - 300_000, stdout: text(['Retry-After: 600']), stdoutAt: now - 60_000 });
+      assert.deepEqual([...view(long), long.condition?.resetAt], ['throttled', 'throttled', 'burst_rate_limit', 'current', now - 300_000 + 600_000]);
+    });
+    check('b2 a JSON continuation on stdout, 4 minutes later, is the error\'s', () => {
+      const r = pipes('r3-split-json', { stderr: text([E429]), stderrAt: now - 300_000, stdout: text(['{', '"errorKind": "rate_limit",', '"retryable": true', '}']), stdoutAt: now - 60_000 });
+      assert.deepEqual([...view(r), r.condition?.retryableSource], ['throttled', 'throttled', 'burst_rate_limit', 'current-reset-unmeasured', 'vendor']);
+    });
+    check('b2 a bare prompt on the other pipe, 3 s later, is not recovery', () => assert.deepEqual(view(pipes('r3-split-prompt', { stderr: text([QHEAD]), stderrAt: T, stdout: text(['PS C:\\lab\\jbuz>']), stdoutAt: T + 3_000, at: T + 10_000 })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b2 control: real work on the other pipe, 3 s later, supersedes', () => assert.deepEqual(view(pipes('r3-split-work', { stderr: text([QHEAD]), stderrAt: T, stdout: text([WORK]), stdoutAt: T + 3_000, at: T + 10_000 })), ['running', null, 'hard_quota', 'superseded']));
+    check('b2 work then a heartbeat on the other pipe, unstamped: the work\'s order is not measured', () => assert.deepEqual(view(pipes('r3-split-work-beat', { stderr: text([QHEAD]), stderrAt: T, stdout: text([WORK, 'heartbeat: lane still alive']), stdoutAt: T + 3_000, at: T + 10_000 })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b2 both pipes stamped: work stamped 10 s after the error supersedes it', () => assert.deepEqual(view(pipes('r3-stamped-after', { stderr: text([`${iso(T)} ${E429}`]), stdout: text([`${iso(T + 10_000)} ${WORK}`]) })), ['running', null, 'burst_rate_limit', 'superseded']));
+    check('b2 both pipes stamped: work stamped before the error does not, whenever its file was flushed', () => assert.deepEqual(view(pipes('r3-stamped-before', { stderr: text([`${iso(T)} ${E429}`]), stderrAt: T, stdout: text([`${iso(T - 10_000)} ${WORK}`]), stdoutAt: now - 1_000 })), ['throttled', 'throttled', 'burst_rate_limit', 'current-reset-unmeasured']));
+    check('b2 two errors on stderr and a lone field on stdout: the field is attributed to neither, and is not work', () => {
+      const r = pipes('r3-split-two', { stderr: text([E429, '', 'Error: 503 Service Unavailable']), stderrAt: T, stdout: text(['Retry-After: 45']), stdoutAt: T + 3_000, at: T + 10_000 });
+      assert.deepEqual([...view(r), r.condition?.resetBasis, r.condition?.joined], ['throttled', 'throttled', 'capacity_overload', 'current-reset-unmeasured', null, null]);
+    });
+
+    // Break 3: noise after the error is neither its continuation nor recovery.
+    check('b3 a bare prompt after a quota', () => assert.deepEqual(view(pipes('r3-prompt', { stdout: text([QUOTA_LINE, 'PS C:\\lab\\jbuz>']) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b3 a heartbeat after a quota', () => assert.deepEqual(view(pipes('r3-heartbeat', { stdout: text([QUOTA_LINE, 'heartbeat: lane still alive']) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b3 periodic liveness lines (the measured apex shape) after a stamped quota', () => {
+      const beat = (n) => `[${iso(T + n * 30_000)}] HEARTBEAT OK: http=200 pid=51788 uptime=${n * 30}s port=8765`;
+      const r = pipes('r3-apex-beats', { stdout: text([`[${iso(T)}] ${QUOTA_LINE}`, beat(1), beat(2), beat(3)]) });
+      assert.deepEqual([...view(r), r.condition?.observedAt], ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured', T]);
+    });
+    check('b3 control: a punctuation rule after a quota', () => assert.deepEqual(view(pipes('r3-rule', { stdout: text([QUOTA_LINE, '────────────']) })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']));
+    check('b3 control: a heartbeat, then real work', () => assert.deepEqual(view(pipes('r3-beat-work', { stdout: text([QUOTA_LINE, 'heartbeat: lane still alive', WORK]) })), ['running', null, 'hard_quota', 'superseded']));
+
+    // Break 4: a time that says when something happened is not when the limit resets.
+    for (const [name, tail] of [['a failed attempt', 'The retry attempt at 06:30 UTC failed; contact support.'], ['retried until', 'We retried until 06:30 UTC and then gave up.'], ['a check that found', 'Reset check at 06:30 UTC found quota still exhausted.']]) {
+      check(`b4 ${name}: the quota stays, with no reset`, () => {
+        const at = Date.parse('2026-12-03T07:05:00Z');
+        const r = pipes(`r3-reset-${name.replace(/\W+/g, '-')}`, { stdout: text([`Error: You have exceeded your current quota (insufficient_quota). ${tail}`]), stdoutAt: at - 300_000, at });
+        assert.deepEqual([...view(r), r.condition?.resetAt], ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured', null]);
+      });
+    }
+    check('b4 control: a stated future reset is read', () => {
+      const at = Date.parse('2026-12-03T07:05:00Z');
+      const r = pipes('r3-reset-future', { stdout: text(['Error: You have exceeded your current quota (insufficient_quota). It resets at 15:00 UTC.']), stdoutAt: at - 300_000, at });
+      assert.deepEqual([...view(r), r.condition?.resetAt], ['quota', 'quota', 'hard_quota', 'current', Date.parse('2026-12-03T15:00:00Z')]);
+    });
+
+    // One judgement for a run that ended, too (the end path read 14 lines of each pipe alone).
+    check('ended run: a 20-line quota report that ended it is found', () => {
+      const r = pipes('r3-ended-long', { alive: false, stdout: text([QHEAD, ...ADVICE, ...ADVICE.map((x) => `${x} Again.`), ...ADVICE.slice(0, 5).map((x) => `${x} Once more.`)]) });
+      assert.deepEqual([r.state, r.effectiveStatus, r.attentionKind, r.condition?.class], ['quota', 'exited-unread', 'quota', 'hard_quota']);
+    });
+    check('ended run: a reset field on the other pipe is joined, so when to retry is measured', () => {
+      const r = pipes('r3-ended-split', { alive: false, stderr: text([E429]), stderrAt: T, stdout: text(['Retry-After: 45']), stdoutAt: T + 3_000 });
+      assert.deepEqual([r.state, r.attentionKind, r.retryable, r.retryAt, r.condition?.end, r.condition?.joined], ['failed', 'throttled', true, T + 45_000, 'closed', 'stdout']);
+    });
+    check('ended run, control: work written after the error means the error did not end it', () => {
+      const r = pipes('r3-ended-work', { alive: false, stdout: text([E429, WORK]) });
+      assert.deepEqual([r.state, r.attentionKind, r.condition], ['failed', 'failed', null]);
+    });
+    check('rollback: eventReconstruction off reads the last six lines of each pipe, as before', () => {
+      assert.deepEqual(view(pipes('r3-long8-off', { stdout: text([QHEAD, ...ADVICE]), opts: { eventReconstruction: false } })), ['running', null, null, null]);
+      assert.deepEqual(view(pipes('r3-short-off', { stdout: text([QHEAD, ...ADVICE.slice(0, 2)]), opts: { eventReconstruction: false } })), ['quota', 'quota', 'hard_quota', 'current-reset-unmeasured']);
+    });
+
     const timeoutDir = writeFixtureRun(runsDir, 'claude-timeout', {
       meta: { agent: 'claude', displayName: 'Claude Code', status: 'failed', processId: 9009, runnerPid: 9009, exitCode: 124, startedAt: new Date(now - 300_000).toISOString(), completedAt: new Date(now - 10_000).toISOString() },
       stderr: 'Command timed out after 180s (ETIMEDOUT)\n',
@@ -568,6 +685,10 @@ try {
     assert.equal(deadInfo.mode, 'static');
   }
 
+  if (collect) {
+    console.log(JSON.stringify(outcome, null, 1));
+    if (Object.values(outcome).some((v) => v !== 'pass')) process.exitCode = 1;
+  }
   console.log('agentmonitor tests: passed');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });

@@ -13,6 +13,13 @@
 //     (conditionStatus), so an old tail line never outranks newer evidence.
 // Used by agentmonitor.mjs (external runs, internal agents' failure reasons), lanes.mjs (how a lane ended) and
 // limits.mjs (resetAt). Tested in test/providercondition.test.mjs.
+// Round 3 (3 Dec, DESIGN-ROUND3.md): a log is read as provider-error EVENTS rebuilt by structure (logevents.mjs), not
+// as a slice of lines with a word test each, and both pipes are judged by one function, runCondition, for a live run
+// and an ended one alike. A reset time comes only from a clause that says something becomes available (parseResetAt's
+// clause gates). The reading from before stays for rollback: classifyCondition(…, { events: false }) and
+// parseResetAt(…, { clauses: false }), the settings' "orchestrationRepair": { eventReconstruction, resetClauses }.
+
+import { channelView, runView, startsInsideReport } from './logevents.mjs';
 
 export const CONDITION_CLASSES = ['burst_rate_limit', 'hard_quota', 'auth', 'capacity_overload', 'model_unavailable', 'network', 'vendor_unknown', 'local_runner_failure', 'platform_stall'];
 // Conditions that pass by themselves: a later try can work without anyone changing anything.
@@ -127,11 +134,25 @@ const nesting = (s) => (String(s).match(/[{[]/g) ?? []).length - (String(s).matc
 const ofErrorReport = (t) => looksLikeError(t) || DETAIL_RE.test(t) || PUNCT_RE.test(t) || FIELD_RE.test(t) || WAIT_RE.test(t) || ADVICE_RE.test(t) || !!proseClass(t);
 /** Is a log line newer work: something an error's report never says? */
 export const isWorkLine = (line) => { const t = lineStamp(line).text.trim(); return !!t && !ofErrorReport(t); };
+/**
+ * What logevents.mjs needs to know about wording, and nothing more: a line's own stamp, whether a line carries an
+ * error's own marks (a header), and whether a line of prose is the provider's own speech about the condition (a
+ * condition class, a retry or wait notice, advice to the user). That last one is the only place where wording decides
+ * how far an error's report reaches, and only for prose contiguous with the header (DESIGN-ROUND3.md §3.3 U5, §12 A).
+ */
+export const LOG_VOCABULARY = {
+  stamp: (line) => lineStamp(line),
+  isHeader: (t) => !TEST_PASS_RE.test(t) && looksLikeError(t),
+  providerProse: (t) => !!proseClass(t) || WAIT_RE.test(t) || ADVICE_RE.test(t),
+};
 
 // ---------- reset times ----------
 const UNITS = 'milliseconds?|millis|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h';
 const UNIT_MS = (u) => (/^h/i.test(u) ? HOUR : /^(?:ms|milli)/i.test(u) ? 1 : /^m/i.test(u) ? MIN : 1000);
 const DURATION_SEQ = `(?:\\d+(?:\\.\\d+)?\\s*(?:${UNITS})\\b[\\s,]*(?:and\\s+)?)+`;
+// The same, with compact compound forms ("21h32m", "1m30s"): a unit may be followed at once by the next number.
+const DURATION_SEQ2 = `(?:\\d+(?:\\.\\d+)?\\s*(?:${UNITS})(?:\\b|(?=\\d))[\\s,]*(?:and\\s+)?)+`;
+const REL2_RE = new RegExp(`\\b(?:resets?|retry(?:ing)?|try\\s+again|available\\s+again|wait)\\s+(?:in|after|for)\\s+(${DURATION_SEQ2})`, 'i');
 const REL_RE = new RegExp(`\\b(?:resets?|retry(?:ing)?|try\\s+again|available\\s+again|wait)\\s+(?:in|after|for)\\s+(${DURATION_SEQ})`, 'i');
 // "Retry-After: 45" (seconds, as the HTTP header says it); never the first digits of a date or a clock time.
 const RETRY_AFTER_RE = new RegExp(`\\bretry[- ]after\\s*[:=]?\\s*(\\d+(?:\\.\\d+)?)\\b(?![-:.\\d])(?!\\s*(?:${UNITS})\\b)`, 'i');
@@ -164,9 +185,9 @@ const ISO_TIME = '\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(
 const ISO_RESET_RE = new RegExp(`(?:\\b(?:resets?|retry(?:ing)?(?:\\s+after)?|try\\s+again(?:\\s+after)?|available(?:\\s+again)?|until)\\s+(?:at\\s+|on\\s+|after\\s+)?|["']?\\b[\\w-]*(?:reset|retry)[\\w-]*["']?\\s*[:=]\\s*["']?)(${ISO_TIME})(?![\\w:])`, 'i');
 const LOCAL_CLOCK_RE = /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i;
 
-function sumDurations(seq) {
+function sumDurations(seq, compact = false) {
   let ms = 0;
-  for (const m of String(seq).matchAll(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${UNITS})\\b`, 'gi'))) ms += Number(m[1]) * UNIT_MS(m[2]);
+  for (const m of String(seq).matchAll(new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${UNITS})${compact ? '(?:\\b|(?=\\d))' : '\\b'}`, 'gi'))) ms += Number(m[1]) * UNIT_MS(m[2]);
   return ms;
 }
 // The occurrence of a UTC clock time nearest to `base` (a reset is said for the next few hours, never days away).
@@ -186,10 +207,147 @@ function headerRetryAfter(headers) {
 /**
  * When the provider says the condition resets, anchored to observedAt (epoch ms of when the line was written).
  * → { at, stated, basis } where at is epoch ms or null (not measured), stated is an absolute time the vendor also
- * gave (or null), basis one of 'header' | 'relative' | 'absolute-utc' | 'absolute-iso' | 'absolute-local' |
- * 'unanchored' (a relative time with no observedAt to measure it from) | null.
+ * gave (or null), basis one of 'header' | 'relative' | 'absolute-utc' | 'absolute-iso' | 'absolute-epoch' (a reset
+ * field's epoch time) | 'absolute-local' | 'unanchored' (a relative time with no observedAt to measure it from) | null.
+ * clauses: false reads as before round 3 (default: the settings' resetClauses switch, on).
  */
-export function parseResetAt(text, { observedAt = null, headers = null, retryAfter = null } = {}) {
+export function parseResetAt(text, { observedAt = null, headers = null, retryAfter = null, clauses = null } = {}) {
+  return (clauses ?? resetClauses()) ? parseResetAtClauses(text, { observedAt, headers, retryAfter }) : parseResetAtLegacy(text, { observedAt, headers, retryAfter });
+}
+
+// ---------- reset times, round 3: only a clause that says something becomes available ----------
+// The round-3 review (3 Dec): "The retry attempt at 06:30 UTC failed", "We retried until 06:30 UTC and then gave up"
+// and "Reset check at 06:30 UTC found quota still exhausted" each became a reset that had already passed, so a real
+// quota read reset-passed and its lane "running". The gate before looked only to the left of the time and took
+// "until" as reset intent whatever its subject. Here, in this order (DESIGN-ROUND3.md §6):
+//   1. a Retry-After header the caller passes;
+//   2. a structured field whose key names a reset or retry (seconds, a duration, epoch seconds or ms, an ISO time);
+//   3. a relative duration attached to availability wording, in a clause that does not narrate it;
+//   4. an absolute time whose clause passes three gates: (a) the predicate governing it is an availability one, with
+//      no narration on either side of the time and no action or event noun before its preposition; (b) "until" only
+//      for the condition's own present state, or an imperative to wait; (c) it is not already past when it is said.
+// Word classes, not a parser: a phrasing they do not know yields no reset, which keeps a quota current.
+const CLOCK_SKEW_MS = 60_000; // stated clock times are cut to the minute (DESIGN-ROUND3.md §12 D)
+let resetClausesOn = () => true;
+/** The settings' "orchestrationRepair": { "resetClauses": false } switch, for rollback (sidekick.mjs sets the getter). */
+export function setResetClauses(get) { resetClausesOn = typeof get === 'function' ? get : () => get !== false; }
+const resetClauses = () => { try { return resetClausesOn() !== false; } catch { return true; } };
+
+const CLAUSE_SPLIT_RE = /\.(?=\s|$|["')\]:])|[;!?\n]|,\s+and\b|\band\s+then\b|\bbut\b/i;
+const AVAIL_G = /\b(?:resets?|reset(?:ting)?|retry|retrying|try\s+again|available\s+again|available|resum(?:e|es|ing)|lifts?|lifted|refresh(?:es)?|renews?|wait)\b/gi;
+// States and schedules that end in -ed: not narration of something that happened.
+const NOT_NARRATION = 'limited|unlimited|throttled|blocked|paused|suspended|locked|disabled|restricted|exhausted|capped|scheduled|expected|estimated|allowed|required|needed|supported|lifted|renewed|refreshed|restored|replenished|hundred';
+const NARR_SRC = `\\b(?:happen(?:s|ed)?|occur(?:s|red)?|fail(?:s|ed)?|found|began|saw|seen|got|did|ran|sent|hit|kept|was|were|been|had|gave\\s+up|given\\s+up|(?!(?:${NOT_NARRATION})\\b)[a-z]{2,}(?<!e)ed)\\b`;
+const NARR_RE = new RegExp(NARR_SRC, 'i');
+const NARR_G = new RegExp(NARR_SRC, 'gi');
+const EVENT_NOUN_END_RE = /\b(?:attempts?|checks?|requests?|errors?|failures?|runs?|calls?|incidents?|events?|responses?|probes?)\s*$/i;
+const UNTIL_STATE_END_RE = /\b(?:rate[- ]?limited|limited|throttled|unavailable|blocked|paused|suspended|locked|disabled|restricted|exhausted|capped|on\s+hold|in\s+effect|not\s+available|closed|down|wait|waiting|retry|try\s+again|available|resume)\s*$/i;
+const ISO_ATTACHED_G = new RegExp(`\\b(resets?|retry(?:ing)?(?:\\s+after)?|try\\s+again(?:\\s+after)?|available(?:\\s+again)?|until)\\s+(?:at\\s+|on\\s+|after\\s+)?(${ISO_TIME})(?![\\w:])`, 'gi');
+const LOCAL_CLOCK_G = new RegExp(`\\b(resets?|try\\s+again|retry|available(?:\\s+again)?|resum(?:e|es))\\s+(?:at\\s+|after\\s+)?(\\d{1,2})(?::(\\d{2}))?(?![\\d:.-])\\s*(am|pm)?(?!\\s*(?:UTC|GMT|Z\\b|${UNITS})\\b)`, 'gi');
+const RESET_KEY = '(?:x-ratelimit-reset(?:-[\\w-]+)?|retry[-_]?after(?:[-_]?(?:ms|millis|seconds?|secs?))?|retryAfter(?:Ms|Seconds|Secs)?|resets?[-_](?:at|in|after|time)|resets?At|resetTime)';
+const FIELD_RESET_G = new RegExp(`(?:^|[\\s{,(\\["'])["']?(${RESET_KEY})["']?\\s*[:=]\\s*["']?([^"'}\\n\\]]+)`, 'gi');
+const HTTP_DATE_RE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT/i;
+
+const clausesOf = (t) => t.split(CLAUSE_SPLIT_RE).map((c) => (c ?? '').trim()).filter(Boolean);
+// The predicate nearest to the time on its left governs it: an availability one, or narration.
+function governedByAvailability(lead) {
+  const avail = lastIndex(AVAIL_G, lead), narr = lastIndex(NARR_G, lead);
+  return avail >= 0 && avail > narr;
+}
+// "until": only the condition's own present state ("rate limited until"), or an imperative to wait or retry.
+const untilState = (lead) => !/\b(?:was|were|been|had)\b/i.test(lead) && UNTIL_STATE_END_RE.test(lead.trimEnd());
+// A structured reset or retry field: → { relMs } | { at, basis } | null.
+function resetField(t) {
+  const bare = RETRY_AFTER_RE.exec(t);
+  if (bare) return { relMs: Number(bare[1]) * 1000 };
+  for (const m of t.matchAll(FIELD_RESET_G)) {
+    const key = m[1].toLowerCase(), v = m[2].trim().replace(/,$/, '').trim();
+    if (/^\d+(?:\.\d+)?$/.test(v)) {
+      const n = Number(v);
+      if (n >= 1e11) return { at: n, basis: 'absolute-epoch' };
+      if (n >= 1e9) return { at: n * 1000, basis: 'absolute-epoch' };
+      return { relMs: /(?:ms|millis)$/.test(key) ? n : n * 1000 };
+    }
+    if (new RegExp(`^${DURATION_SEQ2}$`, 'i').test(v)) return { relMs: sumDurations(v, true) };
+    if (new RegExp(`^${ISO_TIME}$`, 'i').test(v) || HTTP_DATE_RE.test(v)) { const d = Date.parse(v.replace(' ', 'T')); if (Number.isFinite(d)) return { at: d, basis: 'absolute-iso' }; }
+  }
+  // Any key that names a reset or a retry, with an ISO time as its value (as before).
+  const iso = new RegExp(`["']?\\b[\\w-]*(?:reset|retry)[\\w-]*["']?\\s*[:=]\\s*["']?(${ISO_TIME})(?![\\w:])`, 'i').exec(t);
+  const d = iso ? Date.parse(iso[1].replace(' ', 'T')) : NaN;
+  return Number.isFinite(d) ? { at: d, basis: 'absolute-iso' } : null;
+}
+function clauseRelative(c) {
+  const m = REL2_RE.exec(c);
+  if (!m || NARR_RE.test(c.slice(m.index + m[0].length))) return null;
+  return sumDurations(m[1], true);
+}
+function clauseUtc(c, base) {
+  for (const m of c.matchAll(UTC_CLOCK_G)) {
+    const h = Number(m[2]), min = Number(m[3]), s = Number(m[4] ?? 0);
+    if (h > 23 || min > 59 || s > 59) continue;
+    const lead = c.slice(0, m.index), tail = c.slice(m.index + m[0].length);
+    if (NARR_RE.test(tail) || EVENT_NOUN_END_RE.test(lead)) continue;
+    if (m[1].toLowerCase() === 'until' ? !untilState(lead) : !governedByAvailability(lead)) continue;
+    const at = nearestUtc(base, h, min, s);
+    if (at < base - CLOCK_SKEW_MS) continue;
+    return at;
+  }
+  return null;
+}
+function clauseIso(c, base) {
+  for (const m of c.matchAll(ISO_ATTACHED_G)) {
+    if (NARR_RE.test(c.slice(m.index + m[0].length))) continue;
+    if (/^until$/i.test(m[1]) && !untilState(c.slice(0, m.index))) continue;
+    const d = Date.parse(m[2].replace(' ', 'T'));
+    if (!Number.isFinite(d) || (base != null && d < base - CLOCK_SKEW_MS)) continue;
+    return d;
+  }
+  return null;
+}
+function clauseLocal(c, base) {
+  for (const m of c.matchAll(LOCAL_CLOCK_G)) {
+    if (NARR_RE.test(c.slice(m.index + m[0].length))) continue;
+    let hr = Number(m[2]);
+    const min = Number(m[3] ?? 0), ap = m[4]?.toLowerCase();
+    // "resets 16" reads as a clock as before; after retry wording a bare number is a count, so it needs am/pm or minutes.
+    if (!(hr <= 24 && min < 60 && (ap || m[3] || (hr > 12 && /^reset/i.test(m[1]))))) continue;
+    if (ap === 'pm' && hr < 12) hr += 12;
+    if (ap === 'am' && hr === 12) hr = 0;
+    const d = new Date(base); d.setHours(hr % 24, min, 0, 0);
+    if (d.getTime() <= base) d.setDate(d.getDate() + 1);
+    return d.getTime();
+  }
+  return null;
+}
+function parseResetAtClauses(text, { observedAt = null, headers = null, retryAfter = null } = {}) {
+  const t = String(text ?? '').split('\n').map((l) => lineStamp(l.trim()).text).join('\n');
+  const base = Number.isFinite(observedAt) ? observedAt : null;
+  const ra = headerRetryAfter(headers) ?? (retryAfter != null ? String(retryAfter) : null);
+  if (ra != null) {
+    const n = Number(ra);
+    if (Number.isFinite(n)) return base == null ? { at: null, stated: null, basis: 'unanchored' } : { at: base + n * 1000, stated: null, basis: 'header' };
+    const d = Date.parse(ra);
+    if (Number.isFinite(d)) return { at: d, stated: null, basis: 'header' };
+  }
+  const field = resetField(t);
+  if (field?.at != null) return { at: field.at, stated: field.at, basis: field.basis };
+  const cs = clausesOf(t);
+  let stated = null, statedBasis = null;
+  if (base != null) for (const c of cs) { const at = clauseUtc(c, base); if (at != null) { stated = at; statedBasis = 'absolute-utc'; break; } }
+  if (stated == null) for (const c of cs) { const at = clauseIso(c, base); if (at != null) { stated = at; statedBasis = 'absolute-iso'; break; } }
+  let relMs = field?.relMs ?? null;
+  if (relMs == null) for (const c of cs) { const r = clauseRelative(c); if (r != null) { relMs = r; break; } }
+  if (relMs != null && Number.isFinite(relMs)) {
+    if (base == null) return { at: stated, stated, basis: stated != null ? statedBasis : 'unanchored' };
+    return { at: base + relMs, stated, basis: 'relative' };
+  }
+  if (stated != null) return { at: stated, stated, basis: statedBasis };
+  if (base != null) for (const c of cs) { const at = clauseLocal(c, base); if (at != null) return { at, stated: at, basis: 'absolute-local' }; }
+  return { at: null, stated: null, basis: null };
+}
+
+/** parseResetAt as it was before round 3 (the clock gate that looks only to the left of the time), kept for rollback. */
+function parseResetAtLegacy(text, { observedAt = null, headers = null, retryAfter = null } = {}) {
   // Each line's own stamp is when it was written: taken off before any reset time is looked for.
   const t = String(text ?? '').split('\n').map((l) => lineStamp(l.trim()).text).join('\n');
   const base = Number.isFinite(observedAt) ? observedAt : null;
@@ -248,7 +406,9 @@ export function parseResetAt(text, { observedAt = null, headers = null, retryAft
  * → { class, retryable, retryableSource, resetAt, resetAtStated, resetBasis, observedAt, observedBasis, laterWork,
  *     laterWorkAt, source, vendorKind, line, channel } or null when nothing in it is a provider condition.
  */
-export function classifyCondition(input, { channel = 'reason', observedAt = null, headers = null } = {}) {
+export function classifyCondition(input, { channel = 'reason', observedAt = null, headers = null, events = true } = {}) {
+  // A log is read as events rebuilt by structure (round 3); events: false reads it line by line, as before.
+  if (channel !== 'reason' && events) return logCondition(input, { channel, observedAt, headers });
   const raw = linesOf(input);
   if (!raw.length) return null;
   const log = channel !== 'reason';
@@ -304,6 +464,75 @@ export function classifyCondition(input, { channel = 'reason', observedAt = null
     }
   }
   return null;
+}
+
+// ---------- round 3: a log as events, and one judgement for both pipes ----------
+const logText = (input) => (input == null ? '' : Array.isArray(input) ? input.map(logText).join('\n') : typeof input === 'object' ? errorText(input) : String(input));
+/** Does a tail that does not start at byte 0 begin inside a report (so its header lies before the window)? */
+export const windowStartsInsideReport = (raw) => startsInsideReport(raw, { vocab: LOG_VOCABULARY });
+
+// The newest event of one pipe that is a provider condition, as a condition. An event's class is its structured kind
+// first, else that of its first line with an error's own marks whose wording says one (its header, its body, a Python
+// summary line, lines joined from the other pipe). When it was written: its header's own stamp; else the file's time,
+// only if nothing at all, not even noise, was written after it; else not measured.
+function pipeCondition(ch, { mtimeMs = null, headers = null, channel = 'log' } = {}) {
+  for (let i = ch.events.length - 1; i >= 0; i--) {
+    const ev = ch.events[i];
+    const parts = [ev.header, ...ev.body, ...ev.joined];
+    const block = parts.map((l) => l.text).join('\n');
+    const kindM = KIND_RE.exec(block) ?? TYPE_RE.exec(block);
+    let cls = classOfKind(kindM?.[1]), said = null;
+    if (!cls) for (const l of parts) { if (LOG_VOCABULARY.isHeader(l.text) && proseClass(l.text)) { cls = proseClass(l.text); said = l; break; } }
+    if (!cls) continue;
+    const rf = RETRYABLE_RE.exec(block);
+    const work = ch.work.filter((w) => w.first > ev.last);
+    const anythingAfter = ch.lines.some((l) => l.index > ev.last && l.shape !== 'blank');
+    const at = ev.stamp ?? (anythingAfter || !Number.isFinite(mtimeMs) ? null : mtimeMs);
+    const basis = ev.stamp != null ? 'line-stamp' : Number.isFinite(at) ? 'last-write' : null;
+    const laterWorkAt = work.reduce((m, w) => (Number.isFinite(w.stamp) && (m == null || w.stamp > m) ? w.stamp : m), null);
+    const cond = finish({ cls, block, line: (said ?? ev.summary ?? ev.header).text, vendorKind: kindM ? kindM[1] : null, retryFlag: rf ? rf[1] === 'true' : null, observedAt: at, observedBasis: basis, laterWork: work.length, laterWorkAt, headers, channel, structured: !!(rf || kindM) });
+    // How the event ended, and the pipe a continuation was joined from (null: none).
+    return { ...cond, end: ev.end, joined: ev.joinedFrom };
+  }
+  return null;
+}
+function logCondition(input, { channel = 'log', observedAt = null, headers = null } = {}) {
+  const raw = logText(input);
+  if (!raw.trim()) return null;
+  return pipeCondition(channelView(raw, { channel, vocab: LOG_VOCABULARY, slackMs: SUPERSEDE_SLACK_MS }), { mtimeMs: observedAt, headers, channel });
+}
+// When a pipe's work is known to have been written: a work record's own stamp; and the file's time for its LAST record,
+// only when that record is work (stdout is block-buffered when redirected: a file's time says nothing about a record
+// that is not the last one, and nothing about order when the last one is noise or an orphan).
+function pipeProgressAt(ch, mtimeMs) {
+  let at = null;
+  for (const w of ch.work) if (Number.isFinite(w.stamp) && (at == null || w.stamp > at)) at = w.stamp;
+  const last = ch.items.at(-1);
+  if (last?.kind === 'work' && last.stamp == null && Number.isFinite(mtimeMs) && (at == null || mtimeMs > at)) at = mtimeMs;
+  return at;
+}
+/**
+ * The provider condition of a run, from both pipes' retained tails: the one reading a live run and an ended run share.
+ * stdout / stderr: { raw, mtimeMs, partialStart } (the tail's text with its structure intact, when the file was last
+ * written, whether the tail starts after byte 0). channels: other work readings ([{ channel, at }], a vendor's log).
+ * Each pipe's newest event that is a condition is judged: superseded by work written after its end in its own file,
+ * by work ordered after it on the other pipe, or by a later reading on another channel; else by its reset time.
+ * → { condition (with status, or null), status, judged: [{ condition, status, pipe }] (current first, then newest), view }.
+ */
+export function runCondition({ stdout = null, stderr = null, channels = [], now = Date.now(), headers = null } = {}) {
+  const view = runView({ stdout: stdout ?? {}, stderr: stderr ?? {} }, { vocab: LOG_VOCABULARY, slackMs: SUPERSEDE_SLACK_MS });
+  const src = { stdout: stdout ?? {}, stderr: stderr ?? {} };
+  const elsewhere = (Array.isArray(channels) ? channels : []).filter((c) => c && c.channel !== 'stdout' && c.channel !== 'stderr' && Number.isFinite(c.at)).map((c) => c.at);
+  const judged = [];
+  for (const [pipe, other] of [['stderr', 'stdout'], ['stdout', 'stderr']]) {
+    const condition = pipeCondition(view.channels[pipe], { mtimeMs: src[pipe].mtimeMs || null, headers });
+    if (!condition) continue;
+    const at = [pipeProgressAt(view.channels[other], src[other].mtimeMs || null), ...elsewhere].filter(Number.isFinite).reduce((m, x) => Math.max(m, x), -Infinity);
+    judged.push({ condition, status: conditionStatus(condition, { now, progressAt: Number.isFinite(at) ? at : null }), pipe });
+  }
+  judged.sort((a, b) => (isCurrent(b.status) - isCurrent(a.status)) || ((b.condition.observedAt ?? 0) - (a.condition.observedAt ?? 0)));
+  const top = judged[0] ?? null;
+  return { condition: top ? { ...top.condition, status: top.status } : null, status: top?.status ?? null, judged, view };
 }
 
 function finish({ cls, block, line, vendorKind, retryFlag, observedAt, observedBasis = null, laterWork = 0, laterWorkAt = null, headers, channel, structured }) {

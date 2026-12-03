@@ -12,6 +12,7 @@ import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.m
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, KEEP_WARM_EVERY_MIN, KEEP_WARM_FOR_MIN, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, keepWarmMs, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, setShellTokenizer, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
+import { setResetClauses } from './providercondition.mjs';
 import { createSelfEditGate, scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
@@ -867,7 +868,9 @@ let agentMonitorTimer = null;
 // The orchestration repair's switches (3 Dec), each on unless settings.json says "orchestrationRepair": { "<name>": false }:
 // providerConditions (limits told apart by class), measuredStale (stale only on measured lack of work), postLaunchGate
 // (after a launch only work-doing tools are refused, by capability), shellTokenizer (commands parsed by dialect),
-// purposeClasses (tools' own background sessions counted, not told one by one).
+// purposeClasses (tools' own background sessions counted, not told one by one), eventReconstruction (provider errors
+// read as events rebuilt from both pipes' whole tails, round 3), resetClauses (a reset time only from a clause that
+// says something becomes available, round 3; also the chat's failover through limits.mjs).
 // Turning one off restores the behavior from before, for rollback.
 const repairOn = (name) => config.orchestrationRepair?.[name] !== false;
 // What each lane is for (purpose.mjs): the folders that hold tools' own background work, found from the Claude Code
@@ -875,6 +878,7 @@ const repairOn = (name) => config.orchestrationRepair?.[name] !== false;
 const purposes = createPurposeRegistry({ file: path.join(DATA_DIR, 'infrastructure-roots.json'), adapters: [() => claudePluginRoots({ home: HOME })], log: (kind, data) => logLine(kind, data) });
 // Commands parsed by dialect (safety.mjs): cmd /c classified as its own command line, Windows devices not files.
 setShellTokenizer(() => repairOn('shellTokenizer'));
+setResetClauses(() => repairOn('resetClauses'));
 /**
  * The card's Retry on an external run that ended on a limit that passes by itself (a burst rate limit, an overload).
  * Never automatic (it spends the same limited pool): only this press of the operator's own, once the limit has reset,
@@ -917,6 +921,7 @@ const agentMonitor = createAgentMonitor({
   evidence: evidenceHub,
   conditions: () => repairOn('providerConditions'),
   measuredStale: () => repairOn('measuredStale'),
+  eventReconstruction: () => repairOn('eventReconstruction'),
   runsDir: AGENTOPS_RUNS_DIR,
   extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS,
   agentOpsRoot: LEGACY_AGENTOPS_ROOT,
@@ -1032,7 +1037,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false, evidence: evidenceHub, conditions: () => repairOn('providerConditions'), measuredStale: () => repairOn('measuredStale'), purposes, purposeClasses: () => repairOn('purposeClasses') });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false, evidence: evidenceHub, conditions: () => repairOn('providerConditions'), measuredStale: () => repairOn('measuredStale'), eventReconstruction: () => repairOn('eventReconstruction'), purposes, purposeClasses: () => repairOn('purposeClasses') });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.

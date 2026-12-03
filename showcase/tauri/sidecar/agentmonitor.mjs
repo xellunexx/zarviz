@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isQuota, limitFrom } from './limits.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
-import { TRANSIENT_CLASSES, classifyCondition, conditionStatus, describeCondition, isCurrent, legacySubtype } from './providercondition.mjs';
+import { TRANSIENT_CLASSES, classifyCondition, conditionStatus, describeCondition, isCurrent, legacySubtype, runCondition, windowStartsInsideReport } from './providercondition.mjs';
 import { usageOf } from './usage.mjs';
 
 export const DEFAULT_STALE_NO_OUTPUT_MS = 5 * 60_000;
@@ -20,6 +20,9 @@ export const DEFAULT_START_GRACE_MS = 20_000;
 export const DEFAULT_RECENT_WINDOW_MS = 24 * 3600_000;
 export const DEFAULT_RECENT_FINISH_GRACE_MS = 10 * 60_000;
 const MAX_TAIL_BYTES = 32 * 1024;
+// How far back a pipe is read to find the header of a report the tail window cut (DESIGN-ROUND3.md §3.4, §12 C). It
+// limits disk reading per look, not correctness: past it the headless body is said to be cut, never guessed.
+export const EVENT_BACKREAD_MAX_BYTES = 256 * 1024;
 const MAX_MARKER_BYTES = 8 * 1024;
 const MAX_STORED_ACKS = 200;
 const MAX_NOTIFICATIONS = 40;
@@ -215,12 +218,40 @@ export function readTailSafe(filePath, { maxBytes = MAX_TAIL_BYTES, maxLines = 1
     fd = fs.openSync(filePath, 'r');
     const read = fs.readSync(fd, buf, 0, len, start);
     const raw = buf.subarray(0, read).toString('utf8');
-    return { exists: true, bytes, mtimeMs, lines: meaningfulLines(raw, maxLines), raw };
+    return { exists: true, bytes, mtimeMs, lines: meaningfulLines(raw, maxLines), raw, start };
   } catch {
     return { exists: true, bytes, mtimeMs, lines: [], raw: '' };
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
   }
+}
+
+/**
+ * A pipe's retained tail for provider-error events (logevents.mjs), from readTailSafe's read of it: the same last
+ * 32 KiB, with its structure intact. When that window begins inside a report (its first whole line is a stack frame, a
+ * field, an indented or a payload line), the 32 KiB before it are read too, until the report's header is in the
+ * window, the file's start is reached, or EVENT_BACKREAD_MAX_BYTES is. Read-only.
+ * → { raw, mtimeMs, partialStart } (partialStart: the window still starts after byte 0).
+ */
+export function readLogWindow(filePath, tail, { maxBytes = EVENT_BACKREAD_MAX_BYTES, step = MAX_TAIL_BYTES } = {}) {
+  if (!tail?.exists || !tail.bytes || !tail.raw) return { raw: '', mtimeMs: tail?.mtimeMs ?? 0, partialStart: false };
+  let start = Number.isFinite(tail.start) ? tail.start : 0;
+  let raw = tail.raw;
+  let fd;
+  try {
+    while (start > 0 && tail.bytes - start < maxBytes && windowStartsInsideReport(raw)) {
+      const from = Math.max(0, start - step);
+      const buf = Buffer.alloc(tail.bytes - from);
+      if (fd === undefined) fd = fs.openSync(filePath, 'r');
+      const read = fs.readSync(fd, buf, 0, buf.length, from);
+      if (read < buf.length) break; // the file changed under the read: keep the window as it was
+      raw = buf.toString('utf8');
+      start = from;
+    }
+  } catch {} finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+  return { raw, mtimeMs: tail.mtimeMs, partialStart: start > 0 };
 }
 
 function readJsonSafe(filePath) {
@@ -281,8 +312,10 @@ function checkPidWithIdentity(pid, startTicks, isPidAlive, startsMap, notAfterMs
  * evidence: what other sources measured about the run's work ([{ channel, at, ... }], evidencehub.mjs: a vendor's own
  * log), counted with its pipes when deciding whether work advanced. conditions (default true): provider conditions by
  * class (providercondition.mjs); false: the classifier as it was before 3 Dec. measuredStale (default true): stale only
- * on measured lack of work; false: the old pipe-silence rule. Both false only to roll back (settings
- * "orchestrationRepair").
+ * on measured lack of work; false: the old pipe-silence rule. eventReconstruction (default true): provider conditions
+ * are read from error events rebuilt from the whole retained tail of both pipes, by one function for a live run and
+ * an ended one (runCondition); false: each pipe's last 6 (live) or 14 (ended) lines alone, as before round 3. Each is
+ * false only to roll back (settings "orchestrationRepair").
  */
 export function inspectExternalRun(runDir, meta, {
   now = Date.now(),
@@ -295,6 +328,7 @@ export function inspectExternalRun(runDir, meta, {
   evidence: extraEvidence = [],
   conditions = true,
   measuredStale = true,
+  eventReconstruction = true,
 } = {}) {
   if (!meta || typeof meta !== 'object') return null;
   const runId = String(meta.runId || path.basename(runDir));
@@ -350,19 +384,36 @@ export function inspectExternalRun(runDir, meta, {
   // The last activity is evidence time (a pipe, a marker, the vendor's log), never the time of this look.
   const lastActivityAt = Math.max(lastActivityAt0, progressAt ?? 0);
   let condition = null;
+  // The pipes' provider conditions, judged (round 3): one reading of both pipes' whole retained tails, as events, used
+  // by the live path and the end path alike. others: work readings from other channels (a vendor's log).
+  const pipeConditions = (others) => runCondition({
+    stdout: readLogWindow(stdoutFile, stdout), stderr: readLogWindow(stderrFile, stderr), channels: others, now,
+  });
   // How a provider condition ended a run (its own error lines and the runner's words), as { quota } or { throttle }.
   const endCondition = (texts) => {
     if (!conditions) {
       const q = classifyQuotaEvidenceLegacy(texts);
       return { quota: q ? { evidence: q.line, subtype: q.subtype } : null, throttle: null };
     }
-    // A log condition that newer work followed in its own file did not end the run (independent review, 3 Dec).
-    const fromErr = classifyCondition(stderr.lines, { channel: 'log', observedAt: stderr.mtimeMs || null });
-    const fromOut = classifyCondition(stdout.lines, { channel: 'log', observedAt: stdout.mtimeMs || null });
     const fromReason = classifyCondition([meta.error, meta.reason].filter(Boolean), { channel: 'reason', observedAt: completedAt ?? (runJsonMtime || null) });
-    const cond = [fromErr, fromReason, fromOut].filter((c) => c && !(c.laterWork > 0)).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
+    let cond, status;
+    if (eventReconstruction) {
+      // A condition that work followed (in its own file, or ordered after it on the other pipe) did not end the run.
+      // The newest of what is left, with the runner's own reason, is what did.
+      const fromPipes = pipeConditions([]).judged.filter((j) => j.status !== 'superseded');
+      const picked = [...fromPipes.filter((j) => j.pipe === 'stderr'), { condition: fromReason, status: null }, ...fromPipes.filter((j) => j.pipe === 'stdout')]
+        .filter((j) => j.condition).sort((a, b) => (b.condition.observedAt ?? 0) - (a.condition.observedAt ?? 0))[0] ?? null;
+      cond = picked?.condition ?? null;
+      status = picked ? (picked.status ?? conditionStatus(cond, { now })) : null;
+    } else {
+      // A log condition that newer work followed in its own file did not end the run (independent review, 3 Dec).
+      const fromErr = classifyCondition(stderr.lines, { channel: 'log', observedAt: stderr.mtimeMs || null, events: false });
+      const fromOut = classifyCondition(stdout.lines, { channel: 'log', observedAt: stdout.mtimeMs || null, events: false });
+      cond = [fromErr, fromReason, fromOut].filter((c) => c && !(c.laterWork > 0)).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
+      status = cond ? conditionStatus(cond, { now }) : null;
+    }
     if (!cond) return { quota: null, throttle: null };
-    condition = { ...cond, status: conditionStatus(cond, { now }) };
+    condition = { ...cond, status };
     const words = `${describeCondition(cond, { now, status: condition.status })} · ${cond.line}`;
     if (cond.class === 'hard_quota') return { quota: { evidence: words, subtype: legacySubtype(cond) }, throttle: null };
     if (THROTTLE_CLASSES.has(cond.class)) return { quota: null, throttle: { cond, evidence: words } };
@@ -544,14 +595,28 @@ export function inspectExternalRun(runDir, meta, {
       effectiveStatus = rawStatus;
       const recentCombined = [...stderr.lines.slice(-6), ...stdout.lines.slice(-6)];
       let quotaHit = null, throttleHit = null;
-      if (conditions) {
+      if (conditions && eventReconstruction) {
+        // A condition holds only while it is current: its reset has not passed, no work was written after its event's
+        // end in its own file, none is ordered after it on the other pipe (a continuation, a prompt or a heartbeat
+        // there is not work), and no later work was read on another channel (the vendor's log).
+        const read = pipeConditions(channels);
+        const cond = read.condition;
+        if (cond) {
+          condition = cond;
+          if (isCurrent(cond.status)) {
+            if (cond.class === 'hard_quota') quotaHit = { evidence: `${describeCondition(cond, { now, status: cond.status })} · ${cond.line}`, subtype: legacySubtype(cond) };
+            else if (THROTTLE_CLASSES.has(cond.class)) throttleHit = { cond, evidence: `${describeCondition(cond, { now, status: cond.status })} · ${cond.line}` };
+          }
+        }
+      } else if (conditions) {
+        // Before round 3 (eventReconstruction: false, for rollback): the last six lines of each pipe, each pipe alone.
         // A condition in the tail holds only while it is current: its reset has not passed, no newer work was written
         // after it in its own file (append order: the file's time is its last line's, never every line's), and no
         // newer work was seen on any other channel (the vendor's log, the other pipe). An old line never outranks
         // newer evidence. The file's time is passed as when it was LAST written; each line's own time is worked out
         // in classifyCondition.
-        const fromErr = classifyCondition(stderr.lines.slice(-6), { channel: 'log', observedAt: stderr.mtimeMs || null });
-        const fromOut = classifyCondition(stdout.lines.slice(-6), { channel: 'log', observedAt: stdout.mtimeMs || null });
+        const fromErr = classifyCondition(stderr.lines.slice(-6), { channel: 'log', observedAt: stderr.mtimeMs || null, events: false });
+        const fromOut = classifyCondition(stdout.lines.slice(-6), { channel: 'log', observedAt: stdout.mtimeMs || null, events: false });
         const judged = [fromErr, fromOut].filter(Boolean).map((c) => {
           const others = [c === fromErr ? (stdout.bytes ? stdout.mtimeMs : null) : (stderr.bytes ? stderr.mtimeMs : null), ...channels.filter((x) => x.channel !== 'stdout' && x.channel !== 'stderr').map((x) => x.at)];
           const otherAt = others.filter(Number.isFinite).reduce((m, x) => Math.max(m, x), -Infinity);
@@ -712,6 +777,8 @@ function conditionView(c) {
   return {
     class: c.class, retryable: c.retryable, retryableSource: c.retryableSource, resetAt: c.resetAt, resetAtStated: c.resetAtStated,
     resetBasis: c.resetBasis, observedAt: c.observedAt, source: c.source, status: c.status ?? null, line: c.line,
+    // From a log read as events (round 3): how the event ended, and the pipe a continuation was joined from.
+    ...(c.end !== undefined ? { end: c.end, joined: c.joined ?? null } : {}),
   };
 }
 
@@ -1028,6 +1095,7 @@ export function createAgentMonitor({
   // The settings' "orchestrationRepair" switches, read at every look (false: the behavior before 3 Dec, to roll back).
   conditions = () => true,
   measuredStale = () => true,
+  eventReconstruction = () => true,
 } = {}) {
   const launchAt = now();
   const on = (f) => { try { return f() !== false; } catch { return true; } };
@@ -1123,6 +1191,7 @@ export function createAgentMonitor({
           evidence: extra,
           conditions: on(conditions),
           measuredStale: on(measuredStale),
+          eventReconstruction: on(eventReconstruction),
         });
         if (!inspected) continue;
         if (inspected.active) {

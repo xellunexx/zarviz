@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+### Orchestration repair, round 3: provider errors read as events (3 Dec 2026)
+Implements `DESIGN-ROUND3.md` (the entry below), which answers the round-3 review's five measured breaks.
+- **New `logevents.mjs`** (pure): a pipe's retained tail is read with its structure intact and each line gets a shape
+  (blank, control, header, frame, field, payload, prompt, liveness, spinner, prose). A header opens an error event that
+  takes its body by structure (indented lines, a payload the lexer accepts, stack frames, fields, the provider's own
+  contiguous prose) and ends for good at the first line that is none of those. What is left is work, noise (prompts,
+  heartbeats, periodic lines, spinners, terminal control) or an orphan (a headless body: never work). An orphan on one
+  pipe is joined to an error on the other only when exactly one fits.
+- **`providercondition.mjs`**: `runCondition` judges both pipes and is the one function the live path and the end
+  path of `inspectExternalRun` now share. The other pipe's file time counts as recovery only when its last record is
+  work. `parseResetAt` takes a reset only from a structured reset field or from a clause that says something becomes
+  available: narration on either side of the time, an action or event noun before it, `until` after an action, and a
+  stated time already past all yield no reset. New positives: `try again at 5pm`, `21h32m`, `"retry-after": 45`,
+  epoch reset fields.
+- **`agentmonitor.mjs`**: reads the raw 32 KiB tail of each pipe and reads back (to 256 KiB) when the window starts
+  inside a report. The 6-line and 14-line slices no longer decide provider conditions (cards and the blocked and
+  timeout checks still use them). The condition view gains `end` and `joined`.
+- **Rollback**: `orchestrationRepair.eventReconstruction` and `orchestrationRepair.resetClauses`, each on unless
+  false; off restores `d06b027`'s reading (kept in place, tested).
+- **One change to the design, by operator decision (3 Dec)**: a blank line ends an event except as a paragraph break
+  before more of the provider's own prose. As designed, the reviewer's `a_blank_lines_inside_prose` row flipped from
+  current to superseded (advice after a blank line hid a real quota); measured, then changed.
+- **Two clarifications of the design**: prose counts as the provider's only while it names no file path (the
+  design's own test "Waiting for tests in src/app.test.js" needs it); an event's class takes the first line with an
+  error's marks whose wording says one, body lines included.
+
+Measured (Jarvis Node v24.22.2 first, then system Node v22.23.3):
+- New tests, both ways: `providercondition.test.mjs` 53 cases (34 fail on `d06b027`, 53 pass now), `agentmonitor.test.mjs`
+  31 cases (23 fail on `d06b027`, 31 pass now), new `logevents.test.mjs` (cannot load on `d06b027`: no such module;
+  passes now). Same counts on both runtimes. The cases that pass on `d06b027` are the controls and rollback checks.
+- The reviewer's five probes, unchanged but for the import path (the guard hook refuses writes in the reviewed
+  worktree): 31 rows changed, each an intended one; `a_blank_lines_inside_prose` and every other control did not move.
+  Split `Retry-After: 45` rows read `reset-passed` with basis `relative` because the probe looks 5 minutes after a
+  45-second reset; they are no longer `superseded`.
+- Round-2 probe, round-1 probe, and the 3 Dec lane replays (`replay-ab`, `-ce`, `-d`): no verdict changed.
+- Real logs: 128 non-empty tails from 126 runs (126 tails at the design's baseline; two more since). Same 5 Devin
+  burst-limit lanes, same class, status and reset basis; no other condition. The baseline harness on the new code
+  returns byte-identical rows. Reading and judging all 126 runs: 41 to 57 ms in total; no window needed reading back.
+- Whole sidecar suite, file by file with a temp home: 169 files (168 before, plus `logevents.test.mjs`).
+  System Node v22.23.3: 168 pass, 1 fail. Jarvis Node v24.22.2, three full runs: 167 pass, 2 fail each time. The
+  failure common to every run on both runtimes is `brainsetup-sidecar` (the OneDrive Desktop path), which fails the
+  same way on the `d06b027` tree. The second v24 failure is a timing test that differs by run: `cp13-providers`
+  (twice, while other suites ran beside it; it failed the same way on the `d06b027` tree in that same loaded run) and
+  `screenahead-sidecar` (once, on a quiet machine). Each passes alone on both trees (3 of 3 and 5 of 5), and neither
+  loads a module this change touches. A clean 168 of 169 on v24 was not measured in this session.
+
+Still not seen (DESIGN-ROUND3.md §10, unchanged): advice-worded agent prose right after an error; block-buffered
+stdout work flushed late; provider advice split across pipes; vendor-log readings supersede by time whatever they
+hold; a liveness-worded line that reports work; the clause gates are word classes, not a parser; the only real
+provider error on disk is Devin's. Nothing installed, nothing pushed.
+
+### Orchestration repair, round 3: design only, no code (3 Dec 2026)
+The round-3 review (`round3-verdict.md`, NO-GO) broke the round-2 repair five more measured ways with one shared root:
+the monitor judges provider errors from a fixed slice of trimmed lines, one pipe at a time, by word tests per line.
+`DESIGN-ROUND3.md` is the design for review. It reconstructs provider-error events (header and body, by structure,
+across stdout and stderr) before judging. It adds a noise class (prompts, heartbeats, spinners, terminal control)
+that is neither error nor work, makes recovery depend on order and structure instead of vocabulary, and gates reset
+times on availability clauses only. It also states what is not changed. The five breaks were reproduced first with
+the reviewer's unchanged probes on Jarvis's own Node (v24.22.2): identical verdicts. Real run logs on this machine
+(126 tails) were surveyed to set the rules and a replay baseline. No sidecar code changed in this entry; nothing
+installed, nothing pushed.
+
 ### Orchestration repair, round 2: fixes from the re-review of 3c94e7c (3 Dec 2026)
 The re-review (`rereview-verdict.md`) found the round-1 fixes overcorrected one way and narrowed the other, each
 proven by its probes (`probe-rereview.mjs`) against `3c94e7c`. Both are fixed as classes in `providercondition.mjs`,

@@ -212,7 +212,7 @@ export function createLanes({
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
   // The agent monitor's evidence hub (evidencehub.mjs) and its settings switches: the same evidence and the same
   // classifier as the monitor and the cards, so a lane and its card never say two things (3 Dec).
-  evidence = null, conditions = () => true, measuredStale = () => true,
+  evidence = null, conditions = () => true, measuredStale = () => true, eventReconstruction = () => true,
   // What each lane is for (purpose.mjs createPurposeRegistry), and its settings switch: a lane whose purpose is
   // infrastructure or system ends on record like any other, and is counted instead of told (3 Dec). null: as before.
   purposes = null, purposeClasses = () => true,
@@ -323,7 +323,7 @@ export function createLanes({
       const t = now();
       let extra = [];
       try { extra = evidence?.externalChannels?.(runDir, meta, { now: t }) ?? []; } catch (e) { failed('evidence', e); }
-      const r = inspectExternalRun(runDir, meta, { now: t, isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))), evidence: extra, conditions: flag(conditions), measuredStale: flag(measuredStale) });
+      const r = inspectExternalRun(runDir, meta, { now: t, isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))), evidence: extra, conditions: flag(conditions), measuredStale: flag(measuredStale), eventReconstruction: flag(eventReconstruction) });
       if (!r) continue;
       const pid = Number(r.processId ?? r.runnerPid), w = Number.isInteger(pid) && pid > 0 ? as(pid) : null;
       views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: ticksFor(pid) ?? starts.get(pid) ?? null, identity: w } : {}));
