@@ -52,6 +52,8 @@ assert.equal(resetAt(null, 'resets at 5:15 pm', now), new Date(2026, 10, 16, 17,
 assert.equal(resetAt(null, 'resets 1am', now), new Date(2026, 10, 17, 1, 0).getTime(), 'a time already past is tomorrow');
 assert.equal(resetAt(null, 'resets 12am', now), new Date(2026, 10, 17, 0, 0).getTime());
 assert.equal(resetAt(null, 'nothing useful here', now), null);
+// 3 Dec: Devin's burst limit said seconds; it used to be read as nothing and became a 5-minute cooldown.
+assert.equal(resetAt(null, 'Your limit will reset in 21 seconds (at 07:37 UTC).', now), now + 21_000);
 // Kept sane: at least 30 s, at most a day
 assert.equal(limitFrom(err('429 try again in 1s'), now).until, now + 30_000);
 assert.equal(limitFrom(err('429 resets in 90 hours'), now).until, now + 24 * HOUR);

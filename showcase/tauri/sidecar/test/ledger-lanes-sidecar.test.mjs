@@ -9,6 +9,8 @@
 //   - Killed, a run finishes meanwhile, launched again: its end is on record, queued once and marked delivered once.
 //   - Launched a third time: nothing is queued or delivered again.
 //   - With "ledger": false nothing is looked at and nothing is written.
+//   - A session in an installed plugin's own folder (3 Dec, purpose.mjs): its folder is found and kept in the Data
+//     folder's infrastructure-roots.json, and when its process goes its end is on record and not told.
 // No network, no real keys, and nothing outside the temp folders is read. Run: npm test
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -46,6 +48,7 @@ async function until(pred, what, s, tries = 500) {
 }
 const iso = (t) => new Date(t).toISOString();
 
+let observer = null;
 try {
   for (const d of [dataDir, path.join(runs, 'agy-live'), path.join(runs, 'agy-old'), sessions, proj, path.join(agentsDir, '2026-10-31 Old page')]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(agentsDir, '2026-10-31 Old page', '.agent.json'), JSON.stringify({ id: 'aold', type: 'maker', title: 'Old page', brief: 'a private brief', folder: '2026-10-31 Old page', runs: 1, state: 'done', started: Date.now() - 31 * DAY - 60_000, ended: Date.now() - 31 * DAY, told: true, seen: true, model: { provider: 'p', model: 'm0', route: 'api' }, result: { outcome: 'a private outcome', files: [] } }));
@@ -55,7 +58,16 @@ try {
   fs.writeFileSync(path.join(runs, 'agy-live', 'stdout.log'), 'working on private-plan.txt\n');
   fs.writeFileSync(path.join(runs, 'agy-old', 'run.json'), JSON.stringify({ runId: 'agy-old', agent: 'agy', displayName: 'Old notes', status: 'completed', exitCode: 0, startedAt: iso(Date.now() - 7200_000), completedAt: iso(Date.now() - 7000_000), projectDir: proj }));
   fs.writeFileSync(path.join(sessions, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: '22222222-aaaa-bbbb-cccc-000000000001', cwd: proj, startedAt: Date.now() - 60_000, name: 'ledger work', status: 'idle', updatedAt: Date.now() }));
+  // A Claude Code plugin that keeps its work in a home folder named after it, and a session it started there (kept
+  // alive by a child process of this test, which is stopped while Jarvis is closed).
+  const plugins = path.join(home, '.claude', 'plugins'), toolDir = path.join(home, '.memtool'), obsDir = path.join(toolDir, 'observer-sessions', '7');
+  fs.mkdirSync(plugins, { recursive: true });
+  fs.mkdirSync(obsDir, { recursive: true });
+  fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'memtool@someone': [{ scope: 'user' }] } }));
+  observer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(sessions, `${observer.pid}.json`), JSON.stringify({ pid: observer.pid, sessionId: '33333333-aaaa-bbbb-cccc-000000000002', cwd: obsDir, startedAt: Date.now() - 1000, name: 'memtool observer', status: 'busy', updatedAt: Date.now() + 1000 }));
   const LIVE = 'agentops:agy-live', OLD = 'agentops:agy-old', SESSION = 'claude-code:22222222-aaaa-bbbb-cccc-000000000001', AGENT = 'jarvis-agent:aold';
+  const OBS = 'claude-code:33333333-aaaa-bbbb-cccc-000000000002';
 
   // 1. Launch: it looks by itself. What is going is registered, what was already over is adopted and not announced.
   {
@@ -63,8 +75,10 @@ try {
     s.send({ type: 'ui_ready' });
     await until(() => cycles().length >= 1, 'the first look at the lanes', s);
     const c = cycles()[0];
-    assert.deepEqual([c.registered, c.adopted, c.ended, c.queued, c.failed], [2, 2, 2, 0, 0], JSON.stringify(c));
-    assert.deepEqual(of('lane.registered').map((e) => e.data.lane).sort(), [LIVE, SESSION].sort());
+    assert.deepEqual([c.registered, c.adopted, c.ended, c.queued, c.failed], [3, 2, 2, 0, 0], JSON.stringify(c));
+    assert.deepEqual(of('lane.registered').map((e) => e.data.lane).sort(), [LIVE, SESSION, OBS].sort());
+    const roots = JSON.parse(fs.readFileSync(path.join(dataDir, 'infrastructure-roots.json'), 'utf8')).roots;
+    assert.deepEqual(roots.map((r) => [r.path, r.purpose, r.enabled, r.source, r.owner]), [[toolDir, 'infrastructure', true, 'discovered', 'claude-code-plugin:memtool@someone']], 'the plugin\'s folder is found and kept in the Data folder');
     assert.deepEqual(of('lane.adopted').map((e) => [e.data.lane, e.ev.class]).sort(), [[OLD, 'unverified'], [AGENT, 'unverified']].sort());
     assert.deepEqual(of('lane.ended').map((e) => [e.data.lane, e.data.state, e.data.evidence, e.ev.class]).sort(), [[OLD, 'finished', 'exit=0', 'measured'], [AGENT, 'finished', 'agent=done', 'unverified']].sort(), 'the 31-day-old agent is adopted from its folder');
     assert.equal(of('notify.queued').length, 0, 'history is not announced');
@@ -72,8 +86,9 @@ try {
     await s.kill();
   }
 
-  // Meanwhile, with Jarvis closed: the run finishes and leaves its marker.
+  // Meanwhile, with Jarvis closed: the run finishes and leaves its marker, and the plugin's session process ends.
   fs.writeFileSync(path.join(runs, 'agy-live', 'DONE.txt'), '# DONE\nFixed the tests in private-plan.txt\n');
+  await new Promise((r) => { observer.once('exit', r); observer.kill(); });
 
   // 2. The launch after: its end is on record, queued once, and told once (with no model signed in, in a plain line).
   {
@@ -87,6 +102,9 @@ try {
     assert.equal(of('notify.delivered')[0].data.key, q.data.key);
     await settle(2500);
     assert.deepEqual([of('notify.queued').length, of('notify.delivered').length], [1, 1], 'told once while it stays open');
+    assert.deepEqual(of('lane.ended').filter((e) => e.data.lane === OBS).map((e) => [e.data.state, e.data.evidence]), [['stopped', 'process-gone']], "the plugin's session ended on record");
+    assert.ok(!of('notify.queued').some((e) => e.data.lane === OBS), 'and is not told');
+    assert.ok(cycles().some((x) => x.quiet === 1), 'it is counted in the look instead');
     await s.kill();
   }
 
@@ -97,7 +115,7 @@ try {
     const n = cycles().length;
     await until(() => cycles().length > n, 'the look after the second restart', s);
     await settle(4000);
-    assert.deepEqual([of('notify.queued').length, of('notify.delivered').length, of('lane.registered').length, of('lane.adopted').length, of('lane.ended').length], [1, 1, 2, 2, 3], 'a restart neither repeats nor loses it');
+    assert.deepEqual([of('notify.queued').length, of('notify.delivered').length, of('lane.registered').length, of('lane.adopted').length, of('lane.ended').length], [1, 1, 3, 2, 4], 'a restart neither repeats nor loses it');
     assert.deepEqual(cycles().at(-1).ended, 0);
     await s.stop();
   }
@@ -116,6 +134,7 @@ try {
   }
   console.log('ledger lanes sidecar tests: passed');
 } finally {
+  if (observer && observer.exitCode == null && observer.signalCode == null) observer.kill();
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }
 

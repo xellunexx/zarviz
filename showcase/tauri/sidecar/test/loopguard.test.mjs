@@ -363,4 +363,38 @@ assert.equal(LOOP_LIMIT, 3);
   assert.deepEqual(got, ['failed', 'failed', 'failed', 'failed', 'failed', 'stuck'], 'three free, then two count toward the click_at goal');
 }
 
+// Outcomes say what happened (3 Dec: seven refusals were logged ok:true; launches that went out were logged "aborted").
+{
+  const { recordLaunchCommit, resetLaunchCommits, takeCommittedAfterAbortText } = await import('../launchcommits.mjs');
+  const { ToolRefused } = await import('../toolcapability.mjs');
+  resetLaunchCommits();
+  const lines = [];
+  const cut = new AbortController();
+  const tools = guardTools([
+    { name: 'refused_tool', execute: async () => { throw new ToolRefused('post-launch', 'Refused after a launch'); } },
+    // zuyj1's shape: the request is cancelled while the launch is going out; the launch commits anyway.
+    { name: 'run_agent_policy', execute: async (_a, ctx) => { cut.abort(); recordLaunchCommit(ctx, { tool: 'run_agent_policy', runId: 'devin-20261203-091439-zuyj1', lane: 'agentops:devin-20261203-091439-zuyj1' }); return '{"launched":true}'; } },
+    { name: 'lane_status', execute: async () => 'LANES' },
+    { name: 'slow_read', execute: async (_a, ctx) => { if (ctx.signal.aborted) throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }); return 'x'; } },
+  ], { log: (kind, data) => lines.push({ kind, ...data }) });
+  const call = (name, ctx) => tools.find((t) => t.name === name).execute({}, ctx);
+  // Refused: never ok, never aborted, even with the request cancelled.
+  await assert.rejects(call('refused_tool', { toolCallId: 'r1', signal: cut.signal }), /Refused after a launch/);
+  assert.deepEqual([lines[0].ok, lines[0].outcome, lines[0].reason], [false, 'refused', 'post-launch']);
+  // Committed after abort: ok, with the run id, and kept to be told in the next request's live state, once.
+  assert.equal(await call('run_agent_policy', { toolCallId: 'l1', signal: cut.signal }), '{"launched":true}');
+  assert.deepEqual([lines[1].ok, lines[1].outcome, lines[1].runId, lines[1].lane], [true, 'committed-after-abort', 'devin-20261203-091439-zuyj1', 'agentops:devin-20261203-091439-zuyj1']);
+  assert.match(takeCommittedAfterAbortText(), /run_agent_policy launched devin-20261203-091439-zuyj1 \(lane agentops:devin-20261203-091439-zuyj1\) although its request was cancelled/);
+  assert.equal(takeCommittedAfterAbortText(), '', 'told once');
+  // A call that returned although its request was cancelled: completed, not "aborted". One that did not: aborted.
+  assert.equal(await call('lane_status', { toolCallId: 'o1', signal: cut.signal }), 'LANES');
+  assert.deepEqual([lines[2].ok, lines[2].outcome], [true, 'completed-after-abort']);
+  await assert.rejects(call('slow_read', { toolCallId: 'a1', signal: cut.signal }), /aborted/);
+  assert.deepEqual([lines[3].ok, lines[3].outcome, lines[3].reason], [false, 'aborted', 'aborted']);
+  // Not cancelled: ok as before, with the outcome named; a launch carries its run id.
+  const live = new AbortController();
+  await call('lane_status', { toolCallId: 'o2', signal: live.signal });
+  assert.deepEqual([lines[4].ok, lines[4].outcome], [true, 'ok']);
+}
+
 console.log('loop guard tests: passed');

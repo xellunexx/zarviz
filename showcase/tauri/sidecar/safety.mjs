@@ -427,7 +427,7 @@ export const BLOCKED_PROGRAMS = {
 export const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'python', 'python3', 'node', 'perl', 'ruby', 'php', 'osascript', 'swift', 'deno', 'bun', 'lua']);
 // Read-only programs that are fine to run without asking (paths still checked).
 const READ_ONLY = new Set([
-  'ls', 'cd', 'pwd', 'date', 'cal', 'whoami', 'id', 'uname', 'sw_vers', 'hostname', 'uptime', 'which', 'type', 'whereis', 'echo', 'printf',
+  'ls', 'cd', 'pwd', 'date', 'cal', 'whoami', 'id', 'uname', 'sw_vers', 'hostname', 'uptime', 'which', 'where', 'type', 'whereis', 'echo', 'printf',
   'cat', 'head', 'tail', 'less', 'more', 'wc', 'file', 'stat', 'du', 'df', 'tree', 'basename', 'dirname', 'realpath', 'readlink',
   'grep', 'egrep', 'fgrep', 'rg', 'ag', 'find', 'fd', 'mdfind', 'mdls', 'locate', 'sort', 'uniq', 'cut', 'tr', 'column', 'jq', 'diff', 'cmp',
   'ps', 'pgrep', 'top', 'vm_stat', 'sysctl', 'system_profiler', 'ioreg', 'pmset', 'defaults', 'networksetup', 'scutil', 'ifconfig',
@@ -654,10 +654,27 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if ((name === 'powershell' || name === 'pwsh') && /(-e(nc(odedcommand)?)?\s|iex\b|invoke-expression|downloadstring|downloadfile|invoke-webrequest|\biwr\b|start-bitstransfer|set-executionpolicy|remove-item\b.*-recurse)/i.test(joined)) return verdict(BLOCK, 'that PowerShell command downloads and runs code, or deletes whole folders.');
   if (['rd', 'rmdir', 'del', 'erase'].includes(name) && /\/s\b/i.test(joined)) {
     const t = args.filter((a) => !a.startsWith('/'));
+    // A whole tree named through a variable (%USERPROFILE%, !X!): which folder it is can't be checked, and it may be home.
+    if (tokenizer() && t.some((x) => CMD_EXPANDS_RE.test(x))) return verdict(BLOCK, "that deletes a whole folder named by a variable, so which folder it is (perhaps your home) can't be checked first.");
     if (!t.length || t.some((x) => { const a = norm(x.replace(/[\\/]\*(\.\*)?$/, ''), home); return a === home || /^[a-z]:\/?$/i.test(a) || path.dirname(a) === path.dirname(home) || /\/(Desktop|Documents|Downloads)$/i.test(a); })) return verdict(BLOCK, 'that would delete a whole folder like your home, Desktop or Documents.');
     return verdict(ASK, 'This deletes folders and everything inside them.');
   }
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
+  // cmd /c "…" (and /k): the command line it runs is classified as a command of its own, as sh -c is below, so what
+  // it does is judged, not the wrapper. A block inside stays a block (before 3 Dec, `cmd /c "del /s /q <home>"` only
+  // asked). Never safe by itself: a wrapped shell needs a yes, and with %VAR% expansion the real paths are not known.
+  if (name === 'cmd' && tokenizer()) {
+    const inner = cmdInner(text);
+    if (inner != null) {
+      if (!inner) return verdict(ASK, '`cmd` with nothing after its /c or /k.');
+      const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly, selfDirs: opts.selfDirs, selfEdit: opts.selfEdit, tempDiag: opts.tempDiag, tmpDir: opts.tmpDir, writableDirs: opts.writableDirs });
+      if (v.level === BLOCK) return v;
+      const ex = CMD_EXPANDS_RE.exec(inner);
+      if (ex) return verdict(ASK, `cmd expands ${ex[0]} before it runs the line, so the paths it will use can't be checked first.`, v.opClass ? { opClass: v.opClass } : null);
+      if (v.level === SAFE) return verdict(ASK, '`cmd /c` runs its own command line: what it runs only looks, but a wrapped shell still needs a yes.', v.opClass ? { opClass: v.opClass } : null);
+      return v.reason ? v : verdict(v.level, `In \`cmd /c\`: ${inner.slice(0, 80)} needs a yes.`, { ...(v.opClass ? { opClass: v.opClass } : {}), ...(v.selfEdit ? { selfEdit: true, requiresApproval: true } : {}), ...(v.policyFile ? { policyFile: true } : {}) });
+    }
+  }
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined) && !roSelf) {
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
     const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly, selfDirs: opts.selfDirs, selfEdit: opts.selfEdit, tempDiag: opts.tempDiag, tmpDir: opts.tmpDir, writableDirs: opts.writableDirs });
@@ -737,7 +754,8 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (prog.assigns) return verdict(ASK, 'Setting environment variables can change what that program runs.');
     return verdict(SAFE, '', { opClass: commandTouchesSelf(name, args, pathArgs, joined, cwd, home, selfDirs, ws) ? OP_SELF_EXEC_RO : OP_EXEC });
   }
-  return verdict(ASK);
+  // Not known to only look: a yes, said why (an ASK used to come with no reason at all).
+  return verdict(ASK, `\`${name}\` is not one of the commands known to only look, so it needs a yes.`);
 }
 
 // The files a wildcard argument would match (at most a few thousand), or null when that can't be worked out
@@ -752,8 +770,40 @@ function globHits(t, home, cwd) {
 }
 
 // Files a command writes with > >> &>, quotes removed; /dev/null, NUL and 2>&1 style copies left out.
-const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
+// Before 3 Dec (kept for the shellTokenizer: false rollback): an unquoted target ran into a closing quote, so
+// `cmd /c "where claude 2>nul"` was read as writing a file named `nul"` and blocked.
+const redirectTargetsLegacy = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
   .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null' && !/^nul$/i.test(t));
+// Windows devices a redirect may name instead of a file, in any letter case, with or without a colon or the \\.\
+// prefix (NUL, CON, PRN, AUX, COM1-9, LPT1-9): writing to one writes no file. /dev/null is the POSIX one.
+const WINDOWS_DEVICE_RE = /^(?:\\\\[.?]\\)?(?:nul|con|prn|aux|com[1-9]|lpt[1-9])(?::)?$/i;
+export const isNullSink = (t) => t === '/dev/null' || WINDOWS_DEVICE_RE.test(t);
+// Every redirect is still looked for anywhere in the text, inside quotes too (a wrapped shell's own redirects are
+// real, and PowerShell -Command strings are checked this way): over-reading asks more, never less. What changed is
+// the target: an unquoted one ends at a quote, since no file name has one (Windows forbids it; POSIX needs it escaped).
+const redirectTargetsParsed = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>"]+)/g)]
+  .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && !isNullSink(t));
+// The settings' "orchestrationRepair": { "shellTokenizer": false } switch, for rollback (sidekick.mjs sets the getter).
+let tokenizerOn = () => true;
+export function setShellTokenizer(get) { tokenizerOn = typeof get === 'function' ? get : () => get !== false; }
+const tokenizer = () => { try { return tokenizerOn() !== false; } catch { return true; } };
+const redirectTargets = (text) => (tokenizer() ? redirectTargetsParsed(text) : redirectTargetsLegacy(text));
+
+/**
+ * The command a cmd.exe wrapper runs (`cmd /c …`, `cmd.exe /d /s /c "…"`, `/k`), as cmd reads it: the rest of the line
+ * after the switch, its outer quotes taken off when it is quoted (what /s does, and what cmd does with one quoted
+ * string). null when the text is no such wrapper.
+ */
+export function cmdInner(text) {
+  const m = /^\s*(?:"[^"]*?cmd(?:\.exe)?"|[^\s"]*?cmd(?:\.exe)?)((?:\s+\/[a-bd-jl-z](?::\S*)?)*)\s+\/([ck])(?=\s|"|$)\s*([\s\S]*)$/i.exec(String(text ?? ''));
+  if (!m) return null;
+  let inner = m[3].trim();
+  if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) inner = inner.slice(1, -1).trim();
+  return inner;
+}
+// cmd expands %VAR% (and !VAR! with delayed expansion) before running a line, so a path written with one is not the
+// path that will be used.
+const CMD_EXPANDS_RE = /%[^%\s"]+%|![^!\s"]+!/;
 
 /** run_command. SAFE runs, ASK needs the user's yes, BLOCK never runs. `exists(path)`, if given, lets a redirect
  *  that makes a new file run like write_file making one; without it every redirect asks. */

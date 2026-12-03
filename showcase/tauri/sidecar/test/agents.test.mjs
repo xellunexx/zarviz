@@ -428,21 +428,83 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   await tick();
   fs.rmSync(home, { recursive: true, force: true });
 }
-// After a launch, the rest of that request gets no other tools (a stray screenshot); more agents and the next request do.
+// After a launch, the rest of that request does not do the launched work itself (a stray screenshot, a command): those
+// are refused, typed (ToolRefused, gate post-launch). Watching and steering the lanes, read-only connection tools and
+// further launches stay allowed (3 Dec: lane_status, agent_report and fleet_status were refused right after send_agent).
+// The next request has everything back. The rollback switch restores the old blanket refusal.
 {
   let req = 1; const ran = [];
-  const tools = holdAfterLaunch(['send_agent', 'take_screenshot'].map((name) => ({ name, execute: async () => { ran.push(name); return 'ok'; } })), () => req);
-  const [send, shot] = tools;
-  assert.equal(await shot.execute({}), 'ok', 'tools work before any launch');
-  await send.execute({});
-  assert.match(await shot.execute({}), /^Not done: an agent just launched/, 'no screenshot after a launch in the same request');
-  assert.equal(await send.execute({}), 'ok', 'a second agent in the same request still launches');
+  const names = ['send_agent', 'take_screenshot', 'lane_status', 'agent_report', 'use_connection', 'run_agent_policy', 'run_command', 'tell_agent', 'brand_new_tool'];
+  const readOnly = (server, tool) => server === 'apex-fleet' && tool === 'fleet_status';
+  const tools = holdAfterLaunch(names.map((name) => ({ name, execute: async () => { ran.push(name); return 'ok'; } })), () => req, { mcpReadOnly: readOnly });
+  const t = Object.fromEntries(tools.map((x) => [x.name, x]));
+  assert.equal(await t.take_screenshot.execute({}), 'ok', 'tools work before any launch');
+  await t.send_agent.execute({});
+  await assert.rejects(t.take_screenshot.execute({}), (e) => e.name === 'ToolRefused' && e.gate === 'post-launch' && /take_screenshot is a screen tool/.test(e.message), 'no screenshot after a launch in the same request');
+  await assert.rejects(t.run_command.execute({ command: 'dir' }), (e) => e.refused === true && /a work tool/.test(e.message));
+  await assert.rejects(t.brand_new_tool.execute({}), /not classified as watching or launching/, 'an unclassified tool is refused, not let through');
+  await assert.rejects(t.use_connection.execute({ server: 'apex-fleet', tool: 'fleet_start_unified_engine' }), /use_connection is a work tool/, 'a connection tool that may change things is work');
+  for (const [name, args] of [['lane_status', {}], ['agent_report', { id: 'aapx' }], ['use_connection', { server: 'apex-fleet', tool: 'fleet_status' }], ['run_agent_policy', { id: 'devin' }], ['tell_agent', { id: 'aapx' }]]) {
+    assert.equal(await t[name].execute(args), 'ok', `${name} still works after a launch`);
+  }
+  assert.equal(await t.send_agent.execute({}), 'ok', 'a second agent in the same request still launches');
   req = 2;
-  assert.equal(await shot.execute({}), 'ok', 'the next request has its tools back');
-  assert.deepEqual(ran, ['take_screenshot', 'send_agent', 'send_agent', 'take_screenshot']);
+  assert.equal(await t.take_screenshot.execute({}), 'ok', 'the next request has its tools back');
+  assert.deepEqual(ran, ['take_screenshot', 'send_agent', 'lane_status', 'agent_report', 'use_connection', 'run_agent_policy', 'tell_agent', 'send_agent', 'take_screenshot']);
   const failing = holdAfterLaunch([{ name: 'send_agent', execute: async () => { throw new Error('no model'); } }, { name: 'draw', execute: async () => 'drawn' }], () => 3);
   await assert.rejects(failing[0].execute({}), /no model/);
   assert.equal(await failing[1].execute({}), 'drawn', 'a launch that failed holds nothing back');
+  // Rollback: postLaunchGate off gives the old refusal text for every other tool.
+  const old = holdAfterLaunch(['send_agent', 'lane_status'].map((name) => ({ name, execute: async () => 'ok' })), () => 4, { gate: () => false });
+  await old[0].execute({});
+  assert.match(await old[1].execute({}), /^Not done: an agent just launched/);
+}
+
+// Usage is published, not only counted (3 Dec: aorj's card said 0 while it had used 109,327 tokens), and a turn that
+// ended without the provider reporting its usage is counted as unmeasured, never as 0 tokens. A continued run gets its
+// own clock: its last event is not the previous run's.
+{
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentusage-')));
+  const children = [], uis = [], logs = [];
+  const fork = () => { const c = new EventEmitter(); Object.assign(c, { sent: [], connected: true, send(m) { c.sent.push(m); }, kill() {} }); children.push(c); return c; };
+  const config = { model: async () => ({ provider: 'devin', model: 'swe-2-1-high', route: 'devin' }), creds: async () => ({}), allowActions: () => true, userWords: () => '', image: () => null };
+  let clock = 1_000_000;
+  const mgr = createAgents({ fork, ui: (m) => uis.push(m), config, root: path.join(home, 'Jarvis'), userName: 'Ken', runner: '/x/agentrun.mjs', safety: { checkRead, checkWrite, checkOpen, checkLink }, home, now: () => clock, log: (k, d) => logs.push([k, d]) });
+  const a = await mgr.start({ type: 'researcher', title: 'Watch burn-in', brief: 'Watch it.' });
+  assert.equal(mgr.get(a.id).lastEventAt, null, 'a new run has had no event yet');
+  assert.equal(mgr.get(a.id).runStartedAt, clock);
+  clock += 1000;
+  children[0].emit('message', { t: 'turn', usage: { in: 109327, out: 114 } });
+  await new Promise((r) => setTimeout(r, 400));
+  const upd = uis.filter((m) => m.kind === 'agents' && m.e.type === 'update').at(-1);
+  assert.ok(upd, 'a turn sends an update');
+  assert.deepEqual(upd.e.agent.usage, { turns: 1, in: 109327, out: 114, unmeasuredTurns: 0, costUsd: null, completeness: 'complete' });
+  // The card path: the monitor's projection of the same agent carries the same usage.
+  const { normalizeInternalAgent } = await import('../agentmonitor.mjs');
+  assert.deepEqual(normalizeInternalAgent(mgr.get(a.id), { now: clock }).usage, upd.e.agent.usage);
+  // A turn that fails before any usage is reported: partial, and its end says so.
+  children[0].emit('message', { t: 'turn_unmeasured' });
+  children[0].emit('message', { t: 'end', ok: false, error: 'Devin stopped: The model ended its turn without a response.' });
+  children[0].emit('close', 1, null);
+  await new Promise((r) => setTimeout(r, 400));
+  const end = logs.filter(([k]) => k === 'agent_end').at(-1)[1];
+  assert.deepEqual([end.turns, end.in, end.unmeasuredTurns, end.usage], [1, 109327, 1, 'partial']);
+  // An agent whose only turn failed unmeasured is "unmeasured", not 0 tokens of a measured turn.
+  const b = await mgr.start({ type: 'researcher', title: 'Second', brief: 'Look.' });
+  children[1].emit('message', { t: 'turn_unmeasured' });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(uis.filter((m) => m.kind === 'agents' && m.e.type === 'update' && m.e.agent.id === b.id).at(-1).e.agent.usage.completeness, 'unmeasured');
+  // Continued: a new run, its own clock (the first run's last event is not this run's).
+  const first = mgr.get(a.id).lastEventAt;
+  clock += 30 * 60_000;
+  await mgr.start({ type: 'researcher', title: 'Watch burn-in', brief: 'Again.', continue: a.id });
+  assert.ok(first != null);
+  assert.equal(mgr.get(a.id).lastEventAt, null);
+  assert.equal(mgr.get(a.id).runStartedAt, clock);
+  assert.equal(normalizeInternalAgent(mgr.get(a.id), { now: clock }).state, 'running', 'not stale the moment it starts');
+  for (const c of children) { c.emit('message', { t: 'end', ok: false }); c.emit('close', 0, null); }
+  await new Promise((r) => setTimeout(r, 400));
+  fs.rmSync(home, { recursive: true, force: true });
 }
 
 // Handoffs carry the user's exact words: into the agent's brief, into steering, and back in the news.

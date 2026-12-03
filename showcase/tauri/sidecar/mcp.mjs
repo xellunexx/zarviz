@@ -175,6 +175,14 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     return l.tools.map((t) => ({ name: t.name.startsWith(PREFIX(server)) ? t.name.slice(PREFIX(server).length) : t.name, description: t.description ?? '', schema: t.rawInputSchema ?? null, annotations: t.annotations ?? null }))
       .filter((t) => !words.length || words.some((w) => `${t.name} ${t.description}`.toLowerCase().includes(w)));
   }
+  /** Whether a connected server marks one of its tools read-only (MCP readOnlyHint): true or false, or null when that
+   *  server or tool is not known right now. Synchronous, for the gate after a launch (agents.mjs holdAfterLaunch). */
+  function readOnlyHint(server, tool) {
+    const l = live.get(String(server));
+    if (!l?.ok || !Array.isArray(l.tools)) return null;
+    const t = l.tools.find((x) => (x.name.startsWith(PREFIX(server)) ? x.name.slice(PREFIX(server).length) : x.name) === String(tool));
+    return t ? t.annotations?.readOnlyHint === true : null;
+  }
   /** The live tool to call, or an Error saying what's wrong. */
   async function tool(server, name) {
     await ready();
@@ -195,7 +203,7 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
     return out;
   }
 
-  return { ready, probe, add, remove, setEnabled, login, status, liveText, toolIndexText, tools, tool, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
+  return { ready, probe, add, remove, setEnabled, login, status, liveText, toolIndexText, tools, tool, readOnlyHint, importable, has: (name) => !!read().mcpServers[name], dispose: async () => { await mgr?.dispose?.().catch(() => {}); } };
 }
 
 // gg's client, loaded only when a connection is first needed.

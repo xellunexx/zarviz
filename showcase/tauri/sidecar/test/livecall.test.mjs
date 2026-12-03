@@ -134,14 +134,15 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   assert.match(fs.readFileSync(new URL('../livecall.mjs', import.meta.url), 'utf8'), /log\('tool', toolLog\(/);
 }
 
-{ // Each of their turns in the call is a new request, as in Classic: after send_agent the rest of that turn is held,
-  // and a tool in their next turn runs.
+{ // Each of their turns in the call is a new request, as in Classic: after send_agent the rest of that turn does not do
+  // the launched work (a screen tool is refused, typed), watching tools still run (3 Dec), and their next turn has it all.
   const { z } = await import('zod');
   let requestNo = 0;
   const ran = [];
   const tools = holdAfterLaunch([
     { name: 'send_agent', description: 'Agent.', parameters: z.object({}), execute: async () => { ran.push('send_agent'); return 'launched'; } },
     { name: 'list_commitments', description: 'List.', parameters: z.object({}), execute: async () => { ran.push('list'); return 'none'; } },
+    { name: 'take_screenshot', description: 'Look.', parameters: z.object({}), execute: async () => { ran.push('shot'); return 'a picture'; } },
   ], () => requestNo);
   const { t, call } = setup({ tools, newTurn: () => { requestNo++; } });
   await call.toggle();
@@ -154,14 +155,20 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   await until(() => answered('a1'));
   s.server({ toolCall: { functionCalls: [{ id: 'a2', name: 'list_commitments', args: {} }] } });
   await until(() => answered('a2'));
-  assert.match(answered('a2'), /^Not done: an agent just launched/);
+  assert.equal(answered('a2'), 'none', 'watching still works after a launch');
+  s.server({ toolCall: { functionCalls: [{ id: 'a2s', name: 'take_screenshot', args: {} }] } });
+  // A refusal is a tool error (response.error), never an ok output.
+  const refusedWith = (id) => s.sent.find((m) => m.tool?.functionResponses[0].id === id)?.tool.functionResponses[0].response.error;
+  await until(() => refusedWith('a2s'));
+  assert.match(refusedWith('a2s'), /Refused after a launch: take_screenshot is a screen tool/);
+  assert.equal(answered('a2s'), undefined);
   s.server({ serverContent: { turnComplete: true } });
   s.server({ serverContent: { inputTranscription: { text: 'What is on my list?' } } });
   assert.equal(requestNo, 2);
   s.server({ toolCall: { functionCalls: [{ id: 'a3', name: 'list_commitments', args: {} }] } });
   await until(() => answered('a3'));
   assert.equal(answered('a3'), 'none');
-  assert.deepEqual(ran, ['send_agent', 'list']);
+  assert.deepEqual(ran, ['send_agent', 'list', 'list']);
   call.hangUp('tap');
 }
 

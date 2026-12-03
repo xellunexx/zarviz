@@ -517,8 +517,14 @@ export class DevinChatAgent {
     if (chatLink && (chatLink.key !== key || chatLink.link.dead)) closeDevinChat();
     if (!chatLink) {
       const o = this.options;
-      chatLink = { key, seen: null, turns: 0, link: new DevinLink({ model: devinModelOf(o.model), tools: o.tools, signal: () => this.options.signal, cwd: o.cwd, devin: o.devin }) };
+      // The link outlives the agent that made it (settings changes rebuild the agent): its tools run under the signal
+      // of whichever agent uses it now, read through `holder`, never the first agent's. Before 3 Dec they ran under the
+      // first agent's last signal, so after that request was cut off every later tool call started already cancelled
+      // (logged "aborted", and connection calls refused in 0-2 ms).
+      const holder = { agent: this };
+      chatLink = { key, seen: null, turns: 0, holder, link: new DevinLink({ model: devinModelOf(o.model), tools: o.tools, signal: () => holder.agent.options.signal, cwd: o.cwd, devin: o.devin }) };
     }
+    chatLink.holder.agent = this;
     return chatLink;
   }
   /** Starts Devin now, so the first message doesn't wait for it (they started talking or typing). */

@@ -22,6 +22,7 @@ import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { recordLaunchCommit } from './launchcommits.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -1543,6 +1544,8 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         }
         // Detached background CLI lane through embedded AgentOps (mints run.json atomically under Windows job object).
         if (detached && agentOps?.availability?.().ok) {
+          // A request cancelled before this point launches nothing (the last moment before the side effect).
+          if (ctx?.signal?.aborted) throw Object.assign(new Error(`Not launched: the request was cancelled before policy "${auth.policy.id}" started.`), { name: 'AbortError' });
           const launched = await agentOps.launch({
             agentId: auth.policy.id,
             cwd: auth.resolvedCwd,
@@ -1559,6 +1562,8 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             error: launched.ok ? null : launched.error,
           });
           if (!launched.ok) throw new Error(`Policy "${auth.policy.id}" detached launch ${auth.launchId} failed: ${launched.error}`);
+          // The lane exists now: its outcome is "launched", even if the request is cancelled before this call returns.
+          recordLaunchCommit(ctx, { tool: 'run_agent_policy', runId: launched.runId, lane: `agentops:${launched.runId}` });
           try { agentMonitor?.poll({ forceEmit: true }); } catch {}
           return JSON.stringify({
             launched: true,

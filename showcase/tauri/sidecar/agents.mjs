@@ -12,6 +12,9 @@ import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mj
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 import { ACTIONS_WHERE } from './toggles.mjs';
+import { recordLaunchCommit } from './launchcommits.mjs';
+import { usageOf } from './usage.mjs';
+import { ALLOWED_AFTER_LAUNCH, ToolRefused, capabilityOf } from './toolcapability.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
 export const agentsRoot = jarvisRoot;
@@ -140,6 +143,8 @@ const newsBlock = (items, userName) => items.map((i) => {
   if (i.kind === 'ask') return `${head}: waiting for ${userName}'s yes: "${i.question ?? ''}"${asked}`;
   if (i.kind === 'blocked') return `${head}: blocked / needs input: ${i.evidence ?? i.question ?? i.reason ?? 'needs attention'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'quota') return `${head}: hit quota/rate limit: ${i.evidence ?? i.reason ?? 'rate limited'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
+  // A limit that passes by itself (a burst rate limit, an overload): said as such, never as quota running out.
+  if (i.kind === 'throttled') return `${head}: hit a limit that passes by itself (not quota): ${i.evidence ?? i.reason ?? 'rate limited'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'stale') return `${head}: appears stale (no recent output): ${i.evidence ?? i.reason ?? 'no activity'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'timeout') return `${head}: timed out: ${i.evidence ?? i.reason ?? 'timeout'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'stopped') return `${head}: ended, and how it went was not measured: ${i.evidence ?? i.reason ?? 'it stopped'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
@@ -233,14 +238,27 @@ const REPORT_MAX = 1200;
 /** finish's arguments checked: a short outcome, a report (needed when it returns an answer), where it worked, and
  *  files that really exist in the agent's folder (or where it delivers).
  *  → { error } or { result: { outcome, report, place, needs_you, files: [{ path, rel, name, what }] } } */
-// The launch is the request's reply: once send_agent runs, the chat's other tools are refused until the next request
-// (it once took a screenshot of the whole screen right after launching a currency lookup).
-export function holdAfterLaunch(tools, requestOf) {
+// The launch is the request's reply: once send_agent runs, the chat does not do the launched work itself (it once took
+// a screenshot of the whole screen right after launching a currency lookup). Since 3 Dec by capability
+// (toolcapability.mjs, operator decision): watching the lanes (observe), steering them (control) and further launches
+// stay allowed; the screen, the hands, work-doing and unclassified tools are refused with a typed ToolRefused, which the
+// outcome log records as refused, never ok and never aborted. gate() false (settings "orchestrationRepair":
+// { "postLaunchGate": false }): the old rule, every other tool answered with a refusal text, for rollback.
+// mcpReadOnly(server, tool): whether a connection marks a tool read-only (mcp.mjs), so a read-only one is watching.
+export function holdAfterLaunch(tools, requestOf, { gate = () => true, mcpReadOnly = null } = {}) {
   let launchedIn = null;
   for (const t of tools) {
     const run = t.execute;
     t.execute = async (args, ctx) => {
-      if (t.name !== 'send_agent' && launchedIn != null && launchedIn === requestOf()) return 'Not done: an agent just launched, and the launch is your whole reply to this request. Stop now and write nothing more.';
+      if (t.name !== 'send_agent' && launchedIn != null && launchedIn === requestOf()) {
+        let capable = true;
+        try { capable = gate() !== false; } catch {}
+        if (!capable) return 'Not done: an agent just launched, and the launch is your whole reply to this request. Stop now and write nothing more.';
+        const cap = capabilityOf(t.name, args, { mcpReadOnly });
+        if (!ALLOWED_AFTER_LAUNCH.has(cap)) {
+          throw new ToolRefused('post-launch', `Refused after a launch: ${t.name} is ${cap === 'unclassified' ? 'not classified as watching or launching' : `a ${cap} tool`}, and the agent launched in this request does that work. Watching and steering it still work (lane_status, agent_report, agent_monitor, read_file, tell_agent), and so do further launches. Otherwise say what was launched and stop.`);
+        }
+      }
       const out = await run(args, ctx);
       if (t.name === 'send_agent') launchedIn = requestOf();
       return out;
@@ -343,6 +361,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     workMs: a.workMs + (a.state === 'working' && a.workFrom ? now() - a.workFrom : 0), live: a.state === 'working',
     model: a.model ? { provider: a.model.provider ?? null, model: a.model.model ?? null, route: a.model.route ?? null } : null,
     ask: a.ask ? { question: a.ask.question } : null, reason: a.reason ?? null,
+    // Turns and tokens as measured, with whether every turn reported its usage (usage.mjs).
+    usage: usageOf(a),
     result: a.result ? { outcome: a.result.outcome, needs_you: a.result.needs_you, files: a.result.files.map((f) => ({ name: f.name, rel: f.rel, what: f.what, dir: !!f.dir })),
       place: a.result.place ? { kind: a.result.place.kind, name: a.result.place.name } : null } : null,
   });
@@ -432,7 +452,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       for (const sub of ['files', 'work', 'inputs']) await fs.promises.mkdir(path.join(a.dir, sub), { recursive: true });
     }
     a.returns = returnsOf(a);
-    Object.assign(a, { state: 'working', told: true, started: now(), workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, ask: null, model: { provider: md.provider, model: md.model, route: md.route } });
+    // Each run has its own clock: when it started working and its last event so far (none yet). A continued or
+    // scheduled run used to keep the previous run's last event, and was "stale" the moment it started (3 Dec).
+    Object.assign(a, { state: 'working', told: true, started: now(), runStartedAt: now(), lastEventAt: null, workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, unmeasuredTurns: 0, costUsd: null, ask: null, model: { provider: md.provider, model: md.model, route: md.route } });
     const images = [], given = [];
     for (const item of (Array.isArray(inputs) ? inputs : []).slice(0, 10)) {
       if (item === 'snap') {
@@ -554,7 +576,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const busy = running().length;
     if (busy >= LIMITS.running) return (release(), { error: `${busy} agents are already working, and ${LIMITS.running} at once is the most. It stays waiting: say yes again when one is done.` });
     const md = { provider: 'anthropic', model: a.ccModel ?? undefined, route: 'claude-own', cc: { executable: cc.executable }, own: { trusted: trustedByClaudeCode(a.project, claudeJson()) } };
-    Object.assign(a, { ask: null, state: 'working', told: true, workFrom: now() });
+    // Its run starts now (it was prepared earlier, and waited for this yes): the run's clock starts here.
+    Object.assign(a, { ask: null, state: 'working', told: true, workFrom: now(), runStartedAt: now(), lastEventAt: null, unmeasuredTurns: 0 });
     let before = '';
     if (a.runs > 1) before = `\n\nThis continues earlier work. Earlier runs:\n${(await fs.promises.readFile(path.join(a.dir, 'history.md'), 'utf8').catch(() => '')).slice(-4000)}`;
     const opening = a.request ? `${userWordsBlock(userName, a.request)}\n\nBrief from ${userName}'s assistant:\n${a.brief}` : `Brief from ${userName}:\n${a.brief}`;
@@ -591,7 +614,13 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     }
     else if (m.t === 'turn') {
       p.event = now(); a.lastEventAt = p.event; a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
+      // Published, not only counted (3 Dec: the cards said zero while the agent had used 109,327 tokens).
+      update(a);
       if (a.turns > limitsOf(a).turns) stop(a.id, { state: 'failed', reason: `Used all its ${limitsOf(a).turns} turns` });
+    } else if (m.t === 'turn_unmeasured') {
+      // A turn that ended without the provider reporting its usage (it failed first): counted as unmeasured, never as 0.
+      p.event = now(); a.lastEventAt = p.event; a.unmeasuredTurns = (a.unmeasuredTurns ?? 0) + 1;
+      update(a);
     } else if (m.t === 'plan') { p.event = now(); a.lastEventAt = p.event; a.step = one(m.text, 60); update(a); }
     else if (m.t === 'ask' && config.skipAllow?.()) {
       // "Skip Allow prompts": the agent's yes/no is answered yes here, and nothing else changes (BLOCK verdicts never ask).
@@ -605,7 +634,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
     } else if (m.t === 'finish') a.result = m.result;
-    else if (m.t === 'cost' && typeof m.usd === 'number') a.costUsd = (a.costUsd ?? 0) + m.usd;
+    else if (m.t === 'cost' && typeof m.usd === 'number') { a.costUsd = (a.costUsd ?? 0) + m.usd; update(a); }
     else if (m.t === 'end') p.end = m;
   }
   function resume(a) {
@@ -634,7 +663,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (a.state === 'done' && a.deliverTo) await deliver(a);
     await record(a);
     tell(a.state === 'done' ? 'done' : a.state === 'failed' ? 'fail' : 'gone', a);
-    log('agent_end', { id: a.id, state: a.state, reason: a.reason ?? null, turns: a.turns, in: a.tokens.in, out: a.tokens.out, ms: a.workMs, ...(typeof a.costUsd === 'number' ? { costUsd: a.costUsd } : {}) });
+    log('agent_end', { id: a.id, state: a.state, reason: a.reason ?? null, turns: a.turns, in: a.tokens.in, out: a.tokens.out, unmeasuredTurns: a.unmeasuredTurns ?? 0, usage: usageOf(a).completeness, ms: a.workMs, ...(typeof a.costUsd === 'number' ? { costUsd: a.costUsd } : {}) });
     lane('finished', a);
   }
   // A copy of each file it made goes where they asked; nothing there is overwritten.
@@ -791,12 +820,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         returns: z.enum(RETURNS).optional(),
         model: z.string().max(80).optional(),
       }),
-      execute: async (args) => {
+      execute: async (args, ctx) => {
+        // A request cancelled before the launch launches nothing.
+        if (ctx?.signal?.aborted) throw Object.assign(new Error('Not launched: the request was cancelled before the agent started.'), { name: 'AbortError' });
         let a;
-        try { a = await start(args); }
+        try { a = await start(args); if (a?.id) recordLaunchCommit(ctx, { tool: 'send_agent', runId: a.id, lane: `jarvis-agent:${a.runs > 1 ? `${a.id}.${a.runs}` : a.id}` }); }
         catch (e) { throw new Error(`${e.message} The launch failed, so there is no agent: say plainly that the handoff didn't start and why, never that it's handed off or on its way, right away in one short sentence, and what you will do instead (do it yourself if you can), and never go quiet.`); }
         if (a.sub) return `Started ${a.subLabel} as ${a.id} "${a.title}" in ${a.dir}, on its own model. It shows in the corner of the screen. If another part of the request needs another subagent, start it now with its own complete prompt; otherwise write nothing more: the launch is your reply.`;
-        return `Started ${a.id} "${a.title}" (${a.type}, returns ${a.returns}) in ${a.dir}. It shows in the corner of the screen. Write nothing more and call no other tools: the launch is your reply.`;
+        return `Started ${a.id} "${a.title}" (${a.type}, returns ${a.returns}) in ${a.dir}. It shows in the corner of the screen. Watching it (lane_status, agent_report) and further launches still work; doing its work yourself does not. Write nothing more: the launch is your reply.`;
       },
     },
     {

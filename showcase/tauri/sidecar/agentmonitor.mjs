@@ -11,6 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { isQuota, limitFrom } from './limits.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
+import { TRANSIENT_CLASSES, classifyCondition, conditionStatus, describeCondition, isCurrent, legacySubtype } from './providercondition.mjs';
+import { usageOf } from './usage.mjs';
 
 export const DEFAULT_STALE_NO_OUTPUT_MS = 5 * 60_000;
 export const DEFAULT_STALE_IDLE_MS = 10 * 60_000;
@@ -22,16 +24,21 @@ const MAX_MARKER_BYTES = 8 * 1024;
 const MAX_STORED_ACKS = 200;
 const MAX_NOTIFICATIONS = 40;
 
-export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'stale', 'timeout', 'quota'];
+// throttled: a provider condition that passes by itself (a burst rate limit, an overload): told apart from quota, which
+// is a hard limit (billing, plan usage), since 3 Dec (providercondition.mjs).
+export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'stale', 'timeout', 'quota', 'throttled'];
 
 const SEVERITY_FOR = {
   finished: 'info',
   stale: 'warn',
   blocked: 'warn',
   quota: 'warn',
+  throttled: 'warn',
   timeout: 'error',
   failed: 'error',
 };
+// Provider conditions that end in "throttled" (they pass by themselves) and in "quota" (they do not).
+const THROTTLE_CLASSES = new Set(['burst_rate_limit', 'capacity_overload']);
 const SEVERITY_RANK = { error: 3, warn: 2, info: 1 };
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -95,6 +102,10 @@ function clockHHMM(ms) {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
+function clockHHMMSS(ms) {
+  if (!Number.isFinite(ms)) return '';
+  return `${clockHHMM(ms)}:${String(new Date(ms).getSeconds()).padStart(2, '0')}`;
+}
 
 function parseTimestamp(v) {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -117,8 +128,19 @@ export function evidenceFingerprint(text) {
   return createHash('sha256').update(norm || 'empty').digest('hex').slice(0, 10);
 }
 
-/** Classifies general quota / rate-limit / billing-credit evidence in log lines or reasons. */
+/**
+ * Quota / rate-limit / capacity evidence in a failure reason or lines, in the old shape ({ matched, kind: 'quota',
+ * subtype, line }) with the provider condition it came from (`condition`, providercondition.mjs). The class decides:
+ * a burst limit is subtype rate_limit, never a plan quota.
+ */
 export function classifyQuotaEvidence(linesOrText) {
+  const c = classifyCondition(linesOrText, { channel: 'reason' });
+  if (!c || !(c.class === 'hard_quota' || THROTTLE_CLASSES.has(c.class))) return null;
+  return { matched: true, kind: 'quota', subtype: legacySubtype(c), line: c.line, condition: c };
+}
+
+/** The classifier as it was before 3 Dec (every limit, burst or plan, was "quota"), kept for the providerConditions: false rollback. */
+export function classifyQuotaEvidenceLegacy(linesOrText) {
   const lines = Array.isArray(linesOrText) ? linesOrText : meaningfulLines(linesOrText, 24);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = String(lines[i] ?? '').trim();
@@ -256,6 +278,11 @@ function checkPidWithIdentity(pid, startTicks, isPidAlive, startsMap, notAfterMs
 
 /**
  * Inspects a single external AgentOps run folder (strictly read-only) and classifies its measured state.
+ * evidence: what other sources measured about the run's work ([{ channel, at, ... }], evidencehub.mjs: a vendor's own
+ * log), counted with its pipes when deciding whether work advanced. conditions (default true): provider conditions by
+ * class (providercondition.mjs); false: the classifier as it was before 3 Dec. measuredStale (default true): stale only
+ * on measured lack of work; false: the old pipe-silence rule. Both false only to roll back (settings
+ * "orchestrationRepair").
  */
 export function inspectExternalRun(runDir, meta, {
   now = Date.now(),
@@ -265,6 +292,9 @@ export function inspectExternalRun(runDir, meta, {
   staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
   staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
+  evidence: extraEvidence = [],
+  conditions = true,
+  measuredStale = true,
 } = {}) {
   if (!meta || typeof meta !== 'object') return null;
   const runId = String(meta.runId || path.basename(runDir));
@@ -294,7 +324,7 @@ export function inspectExternalRun(runDir, meta, {
   const startedAt = parseTimestamp(meta.startedAt) ?? createdAt;
   const completedAt = parseTimestamp(meta.completedAt);
   const lastLogMtime = Math.max(stdout.mtimeMs || 0, stderr.mtimeMs || 0);
-  const lastActivityAt = Math.max(
+  const lastActivityAt0 = Math.max(
     lastLogMtime,
     doneMarker.mtimeMs || 0,
     blockedMarker.mtimeMs || 0,
@@ -305,6 +335,38 @@ export function inspectExternalRun(runDir, meta, {
   const latestLogLine = stdout.lines.at(-1) || stderr.lines.at(-1) || '';
   const exitCode = meta.exitCode === undefined ? null : meta.exitCode;
   const activeRaw = rawStatus === 'created' || rawStatus === 'starting' || rawStatus === 'running';
+
+  // Work channels: a pipe counts once it has written something; another source (a vendor's log) counts when it was
+  // written during this run. The newest of them is when work was last measured; none at all: not measured.
+  const channels = [];
+  if (stdout.bytes > 0 && stdout.mtimeMs) channels.push({ channel: 'stdout', at: stdout.mtimeMs });
+  if (stderr.bytes > 0 && stderr.mtimeMs) channels.push({ channel: 'stderr', at: stderr.mtimeMs });
+  for (const e of Array.isArray(extraEvidence) ? extraEvidence : []) {
+    if (e && typeof e.channel === 'string' && Number.isFinite(e.at) && e.at >= (startedAt || 0) - 60_000) channels.push({ channel: e.channel, at: Math.min(e.at, now) });
+  }
+  const newest = channels.reduce((m, c) => (!m || c.at > m.at ? c : m), null);
+  const progressAt = newest ? newest.at : null;
+  const progressChannel = newest ? newest.channel : null;
+  // The last activity is evidence time (a pipe, a marker, the vendor's log), never the time of this look.
+  const lastActivityAt = Math.max(lastActivityAt0, progressAt ?? 0);
+  let condition = null;
+  // How a provider condition ended a run (its own error lines and the runner's words), as { quota } or { throttle }.
+  const endCondition = (texts) => {
+    if (!conditions) {
+      const q = classifyQuotaEvidenceLegacy(texts);
+      return { quota: q ? { evidence: q.line, subtype: q.subtype } : null, throttle: null };
+    }
+    const fromErr = classifyCondition(stderr.lines, { channel: 'log', observedAt: stderr.mtimeMs || null });
+    const fromOut = classifyCondition(stdout.lines, { channel: 'log', observedAt: stdout.mtimeMs || null });
+    const fromReason = classifyCondition([meta.error, meta.reason].filter(Boolean), { channel: 'reason', observedAt: completedAt ?? (runJsonMtime || null) });
+    const cond = [fromErr, fromReason, fromOut].filter(Boolean).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
+    if (!cond) return { quota: null, throttle: null };
+    condition = { ...cond, status: conditionStatus(cond, { now }) };
+    const words = `${describeCondition(cond, { now, status: condition.status })} · ${cond.line}`;
+    if (cond.class === 'hard_quota') return { quota: { evidence: words, subtype: legacySubtype(cond) }, throttle: null };
+    if (THROTTLE_CLASSES.has(cond.class)) return { quota: null, throttle: { cond, evidence: words } };
+    return { quota: null, throttle: null };
+  };
 
   let state = 'running';
   let effectiveStatus = rawStatus;
@@ -391,16 +453,24 @@ export function inspectExternalRun(runDir, meta, {
     needsAttention = true;
     effectiveStatus = 'failed';
     const extraText = [meta.error, meta.reason, ...combinedLines].filter(Boolean);
-    const quotaHit = classifyQuotaEvidence(extraText);
-    const timeoutHit = !quotaHit ? classifyTimeoutEvidence(extraText) : null;
-    const blockedHit = !quotaHit && !timeoutHit ? classifyBlockedEvidence(extraText) : null;
+    const end = endCondition(extraText);
+    const quotaHit = end.quota;
+    const timeoutHit = !quotaHit && !end.throttle ? classifyTimeoutEvidence(extraText) : null;
+    const blockedHit = !quotaHit && !end.throttle && !timeoutHit ? classifyBlockedEvidence(extraText) : null;
     if (quotaHit) {
       state = 'quota';
       effectiveStatus = 'quota';
       attentionKind = 'quota';
       attentionSeverity = SEVERITY_FOR.quota;
-      evidence = quotaHit.line;
+      evidence = quotaHit.evidence;
       dedupeDetail = `quota:${quotaHit.subtype}`;
+    } else if (end.throttle) {
+      // A limit that passes by itself ended the run: failed, retryable, with when it resets. Never "quota".
+      state = 'failed';
+      attentionKind = 'throttled';
+      attentionSeverity = SEVERITY_FOR.throttled;
+      evidence = end.throttle.evidence;
+      dedupeDetail = `throttled:${end.throttle.cond.class}`;
     } else if (timeoutHit) {
       state = 'failed';
       effectiveStatus = 'timeout';
@@ -431,15 +501,22 @@ export function inspectExternalRun(runDir, meta, {
       active = false;
       needsAttention = true;
       effectiveStatus = 'exited-unread';
-      const quotaHit = classifyQuotaEvidence(combinedLines);
-      const timeoutHit = !quotaHit ? classifyTimeoutEvidence(combinedLines) : null;
-      const blockedHit = !quotaHit && !timeoutHit ? classifyBlockedEvidence(combinedLines) : null;
+      const end = endCondition(combinedLines);
+      const quotaHit = end.quota;
+      const timeoutHit = !quotaHit && !end.throttle ? classifyTimeoutEvidence(combinedLines) : null;
+      const blockedHit = !quotaHit && !end.throttle && !timeoutHit ? classifyBlockedEvidence(combinedLines) : null;
       if (quotaHit) {
         state = 'quota';
         attentionKind = 'quota';
         attentionSeverity = SEVERITY_FOR.quota;
-        evidence = quotaHit.line;
+        evidence = quotaHit.evidence;
         dedupeDetail = `quota:${quotaHit.subtype}`;
+      } else if (end.throttle) {
+        state = 'failed';
+        attentionKind = 'throttled';
+        attentionSeverity = SEVERITY_FOR.throttled;
+        evidence = end.throttle.evidence;
+        dedupeDetail = `throttled:${end.throttle.cond.class}`;
       } else if (timeoutHit) {
         state = 'failed';
         attentionKind = 'timeout';
@@ -461,25 +538,66 @@ export function inspectExternalRun(runDir, meta, {
       }
       latestActivity = evidence;
     } else {
-      // Live running process: classify active evidence (quota / blocked / stale / healthy running).
+      // Live running process: classify active evidence (quota / throttled / blocked / stale / healthy running).
       active = true;
       effectiveStatus = rawStatus;
       const recentCombined = [...stderr.lines.slice(-6), ...stdout.lines.slice(-6)];
-      const quotaHit = classifyQuotaEvidence(recentCombined);
-      const blockedHit = !quotaHit ? classifyBlockedEvidence(recentCombined, { tailCount: 6 }) : null;
+      let quotaHit = null, throttleHit = null;
+      if (conditions) {
+        // A condition in the tail holds only while it is current: its reset has not passed and no newer work was seen
+        // on any other channel (the vendor's log, the other pipe). An old tail line never outranks newer evidence.
+        const fromErr = classifyCondition(stderr.lines.slice(-6), { channel: 'log', observedAt: stderr.mtimeMs || null });
+        const fromOut = classifyCondition(stdout.lines.slice(-6), { channel: 'log', observedAt: stdout.mtimeMs || null });
+        const cond = [fromErr, fromOut].filter(Boolean).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
+        if (cond) {
+          const others = [cond === fromErr ? (stdout.bytes ? stdout.mtimeMs : null) : (stderr.bytes ? stderr.mtimeMs : null), ...channels.filter((c) => c.channel !== 'stdout' && c.channel !== 'stderr').map((c) => c.at)];
+          const otherAt = others.filter(Number.isFinite).reduce((m, x) => Math.max(m, x), -Infinity);
+          const status = conditionStatus(cond, { now, progressAt: Number.isFinite(otherAt) ? otherAt : null });
+          condition = { ...cond, status };
+          if (isCurrent(status)) {
+            if (cond.class === 'hard_quota') quotaHit = { evidence: `${describeCondition(cond, { now, status })} · ${cond.line}`, subtype: legacySubtype(cond) };
+            else if (THROTTLE_CLASSES.has(cond.class)) throttleHit = { cond, evidence: `${describeCondition(cond, { now, status })} · ${cond.line}` };
+          }
+        }
+      } else {
+        const q = classifyQuotaEvidenceLegacy(recentCombined);
+        if (q) quotaHit = { evidence: q.line, subtype: q.subtype };
+      }
+      const blockedHit = !quotaHit && !throttleHit ? classifyBlockedEvidence(recentCombined, { tailCount: 6 }) : null;
       const noOutput = stdout.bytes === 0 && stderr.bytes === 0;
-      const refTime = noOutput ? startedAt : Math.max(lastLogMtime || 0, startedAt || 0);
-      const silentMs = Math.max(0, now - refTime);
-      const isStale = (noOutput && silentMs >= staleNoOutputMs) || (!noOutput && silentMs >= staleIdleMs);
+      let isStale, silentMs, staleEvidence;
+      if (measuredStale) {
+        // Stale needs measured lack of work: some work channel (a pipe, the vendor's own log) advanced during this run
+        // and none advanced for staleIdleMs. With no channel measurable, it is running with progress not measured:
+        // an empty pipe alone is never "no work" (3 Dec: four Devin lanes worked for 20 minutes with 0-byte stdout).
+        silentMs = progressAt != null ? Math.max(0, now - progressAt) : null;
+        isStale = progressAt != null && silentMs >= staleIdleMs;
+        staleEvidence = `No measured progress since ${clockHHMMSS(progressAt)} (last on ${progressChannel})${latestLogLine ? ` · last: ${oneLine(latestLogLine, 80)}` : ''}`;
+      } else {
+        const refTime = noOutput ? startedAt : Math.max(lastLogMtime || 0, startedAt || 0);
+        silentMs = Math.max(0, now - refTime);
+        isStale = (noOutput && silentMs >= staleNoOutputMs) || (!noOutput && silentMs >= staleIdleMs);
+        staleEvidence = noOutput
+          ? `No output for ${formatDuration(silentMs)} (stdout 0 B, stderr 0 B)`
+          : `No log activity for ${formatDuration(silentMs)}${latestLogLine ? ` · last: ${oneLine(latestLogLine, 80)}` : ''}`;
+      }
 
       if (quotaHit) {
         state = 'quota';
         needsAttention = true;
         attentionKind = 'quota';
         attentionSeverity = SEVERITY_FOR.quota;
-        evidence = quotaHit.line;
-        latestActivity = quotaHit.line;
+        evidence = quotaHit.evidence;
+        latestActivity = quotaHit.evidence;
         dedupeDetail = `quota:${quotaHit.subtype}`;
+      } else if (throttleHit) {
+        state = 'throttled';
+        needsAttention = true;
+        attentionKind = 'throttled';
+        attentionSeverity = SEVERITY_FOR.throttled;
+        evidence = throttleHit.evidence;
+        latestActivity = throttleHit.evidence;
+        dedupeDetail = `throttled:${throttleHit.cond.class}`;
       } else if (blockedHit) {
         state = 'blocked';
         needsAttention = true;
@@ -493,17 +611,19 @@ export function inspectExternalRun(runDir, meta, {
         needsAttention = true;
         attentionKind = 'stale';
         attentionSeverity = SEVERITY_FOR.stale;
-        evidence = noOutput
-          ? `No output for ${formatDuration(silentMs)} (stdout 0 B, stderr 0 B)`
-          : `No log activity for ${formatDuration(silentMs)}${latestLogLine ? ` · last: ${oneLine(latestLogLine, 80)}` : ''}`;
+        evidence = staleEvidence;
         latestActivity = evidence;
         // Stable dedupe detail (ignores ticking duration) so stale does not re-alert every poll.
-        dedupeDetail = noOutput ? 'stale:no-output' : `stale:idle:${lastLogMtime}`;
+        dedupeDetail = measuredStale ? `stale:idle:${progressAt}` : (noOutput ? 'stale:no-output' : `stale:idle:${lastLogMtime}`);
       } else {
         state = 'running';
         needsAttention = false;
         attentionKind = null;
-        latestActivity = oneLine(latestLogLine, 140) || (rawStatus === 'starting' ? 'Starting…' : 'Running…');
+        // Stable wording (no ticking ages): the card's snapshot is re-sent only when what it says changes.
+        if (latestLogLine) latestActivity = oneLine(latestLogLine, 140);
+        else if (measuredStale && progressAt != null) latestActivity = `Running · work measured on ${progressChannel} (stdout ${stdout.bytes ? 'has output' : '0 B'})`;
+        else if (measuredStale) latestActivity = 'Running · no work signal measured yet (stdout 0 B, stderr 0 B, no vendor log found): progress not measured';
+        else latestActivity = rawStatus === 'starting' ? 'Starting…' : 'Running…';
         evidence = latestActivity;
       }
     }
@@ -565,16 +685,43 @@ export function inspectExternalRun(runDir, meta, {
     askQuestion: null,
     canOpenFolder: true,
     dedupeDetail,
+    // The provider condition the run met (providercondition.mjs) with its status now, when there is one.
+    condition: condition ? conditionView(condition) : null,
+    retryable: !active && !!condition && TRANSIENT_CLASSES.has(condition.class) && condition.retryable === true,
+    retryAt: !active && condition && Number.isFinite(condition.resetAt) ? condition.resetAt : null,
+    // A run that ended on a limit that passes by itself can be launched again, but only by the operator's own press
+    // (the card's Retry): never automatically, since it spends the same limited pool (operator decision, 3 Dec).
+    canRetry: !!stoppable && !active && !!condition && TRANSIENT_CLASSES.has(condition.class) && condition.retryable === true,
+    progressAt,
+    progressChannel,
+    progressMeasured: progressAt != null,
+    // An external CLI's own token usage is not read yet: said as not measured, never as zero.
+    usage: { turns: 0, in: 0, out: 0, unmeasuredTurns: 0, costUsd: null, completeness: 'unmeasured', source: 'external-cli-not-read' },
+  };
+}
+
+/** A condition as the snapshot carries it: what it is and when, never more of the log than its one line. */
+function conditionView(c) {
+  return {
+    class: c.class, retryable: c.retryable, retryableSource: c.retryableSource, resetAt: c.resetAt, resetAtStated: c.resetAtStated,
+    resetBasis: c.resetBasis, observedAt: c.observedAt, source: c.source, status: c.status ?? null, line: c.line,
   };
 }
 
 /** Normalizes an internal Jarvis background agent (from agents.mjs) into the unified monitor shape. */
-export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFAULT_STALE_IDLE_MS } = {}) {
+export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFAULT_STALE_IDLE_MS, conditions = true, measuredStale = true } = {}) {
   if (!a || !a.id) return null;
   const startedAt = Number(a.started) || now;
   const endedAt = Number(a.ended) || null;
   const typeLabel = a.subLabel || a.type || 'agent';
   const rawState = String(a.state || 'working');
+  // This run's own clock: an event from before this run started (a scheduled agent's previous run, 30 minutes ago)
+  // is not this run's last activity. Before 3 Dec it was, so every scheduled run was "stale" the moment it started.
+  const lastEventAt = Number(a.lastEventAt) || 0;
+  // When this run started working (a Claude Code run is prepared first and starts at its Start): agents.mjs runStartedAt.
+  const runStart = Number(a.runStartedAt) || startedAt;
+  const runEventAt = measuredStale ? (lastEventAt >= runStart ? lastEventAt : null) : (lastEventAt || null);
+  const runClock = measuredStale ? (runEventAt ?? runStart) : runEventAt;
 
   let state = 'running';
   let active = false;
@@ -584,11 +731,14 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
   let latestActivity = '';
   let evidence = '';
   let dedupeDetail = '';
+  let condition = null;
 
   if (rawState === 'working') {
     active = true;
     const stepText = oneLine(a.step || 'Working…', 140);
-    const quotaHit = classifyQuotaEvidence([stepText]);
+    // An agent's plan line is its own narrative ("Reporting the proven quota mechanism", 3 Dec), never a provider's
+    // error: only the legacy rollback still reads it.
+    const quotaHit = conditions ? null : classifyQuotaEvidenceLegacy([stepText]);
     if (quotaHit) {
       state = 'quota';
       needsAttention = true;
@@ -597,14 +747,14 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
       evidence = quotaHit.line;
       latestActivity = quotaHit.line;
       dedupeDetail = `quota:${quotaHit.subtype}`;
-    } else if (a.lastEventAt && now - a.lastEventAt >= staleIdleMs) {
+    } else if (runClock && now - runClock >= staleIdleMs) {
       state = 'stale';
       needsAttention = true;
       attentionKind = 'stale';
       attentionSeverity = SEVERITY_FOR.stale;
-      evidence = `No progress for ${formatDuration(now - a.lastEventAt)}`;
+      evidence = `No progress since ${clockHHMMSS(runClock)}${runEventAt == null && measuredStale ? ' (no event at all this run)' : ''}`;
       latestActivity = evidence;
-      dedupeDetail = `stale:${a.lastEventAt}`;
+      dedupeDetail = `stale:${runClock}`;
     } else {
       state = 'running';
       latestActivity = stepText;
@@ -633,14 +783,32 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
   } else if (rawState === 'failed') {
     active = false;
     needsAttention = true;
-    const reason = oneLine(a.reason || 'Agent failed', 180);
-    const quotaHit = classifyQuotaEvidence([reason]);
-    const timeoutHit = !quotaHit ? classifyTimeoutEvidence([reason]) : null;
+    let reason = oneLine(a.reason || 'Agent failed', 180);
+    let quotaHit = null, throttleHit = null;
+    if (conditions) {
+      // The runner's failure reason is the provider's error as the agent met it, written when it ended.
+      const c = classifyCondition([String(a.reason ?? '')], { channel: 'reason', observedAt: endedAt });
+      if (c) {
+        condition = { ...c, status: conditionStatus(c, { now }) };
+        if (c.class === 'hard_quota') quotaHit = { subtype: legacySubtype(c) };
+        else if (THROTTLE_CLASSES.has(c.class)) throttleHit = c;
+        if (quotaHit || throttleHit) reason = oneLine(`${describeCondition(c, { now, status: condition.status })} · ${a.reason ?? ''}`, 240);
+      }
+    } else {
+      const q = classifyQuotaEvidenceLegacy([reason]);
+      if (q) quotaHit = { subtype: q.subtype };
+    }
+    const timeoutHit = !quotaHit && !throttleHit ? classifyTimeoutEvidence([reason]) : null;
     if (quotaHit) {
       state = 'quota';
       attentionKind = 'quota';
       attentionSeverity = SEVERITY_FOR.quota;
       dedupeDetail = `quota:${quotaHit.subtype}`;
+    } else if (throttleHit) {
+      state = 'failed';
+      attentionKind = 'throttled';
+      attentionSeverity = SEVERITY_FOR.throttled;
+      dedupeDetail = `throttled:${throttleHit.class}:${endedAt || 0}`;
     } else if (timeoutHit) {
       state = 'failed';
       attentionKind = 'timeout';
@@ -682,7 +850,8 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
     startedAt,
     endedAt: active ? null : endedAt,
     elapsedMs,
-    lastActivityAt: active ? now : (endedAt ?? startedAt),
+    // Evidence time (this run's last event, else its start), never the time of this look.
+    lastActivityAt: active ? (measuredStale ? runClock : now) : (endedAt ?? startedAt),
     latestActivity,
     evidence,
     stdoutTail: a.result?.report ? meaningfulLines(a.result.report, 8) : [],
@@ -709,6 +878,14 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
     askQuestion: a.ask?.question ?? null,
     canOpenFolder: !!a.dir,
     dedupeDetail,
+    condition: condition ? conditionView(condition) : null,
+    retryable: !active && !!condition && TRANSIENT_CLASSES.has(condition.class) && condition.retryable === true,
+    retryAt: !active && condition && Number.isFinite(condition.resetAt) ? condition.resetAt : null,
+    canRetry: false,
+    progressAt: active ? runEventAt : null,
+    progressChannel: active && runEventAt != null ? 'agent-events' : null,
+    progressMeasured: active ? runEventAt != null : null,
+    usage: usageOf(a),
   };
 }
 
@@ -766,11 +943,12 @@ function eventSummaryFor(agent) {
     case 'timeout': return `${who} timed out: ${oneLine(agent.evidence || 'timeout', 96)}`;
     case 'stale': return `${who} appears stale: ${oneLine(agent.evidence || 'no recent output', 96)}`;
     case 'quota': return `${who} hit quota/rate limit: ${oneLine(agent.evidence || 'rate limited', 96)}`;
+    case 'throttled': return `${who} was ${agent.active ? 'throttled' : 'stopped by a passing limit'}: ${oneLine(agent.evidence || 'rate limited', 120)}`;
     default: return `${who}: ${oneLine(agent.evidence || agent.state, 96)}`;
   }
 }
 
-const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, stale: 2, failed: 3, running: 4, finished: 5, stopped: 6 };
+const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, throttled: 1, stale: 2, failed: 3, running: 4, finished: 5, stopped: 6 };
 
 function sortAgents(list) {
   return [...list].sort((a, b) => {
@@ -837,12 +1015,24 @@ export function createAgentMonitor({
   recentWindowMs = DEFAULT_RECENT_WINDOW_MS,
   recentFinishGraceMs = DEFAULT_RECENT_FINISH_GRACE_MS,
   alertOnBaselineTerminal = false,
+  // evidencehub.mjs's hub (or anything with externalChannels(runDir, meta, { now }) → [{ channel, at }]): what a
+  // vendor's own logs measured about a run's work. The lane registry is given the same hub, so both read one truth.
+  evidence = null,
+  // The settings' "orchestrationRepair" switches, read at every look (false: the behavior before 3 Dec, to roll back).
+  conditions = () => true,
+  measuredStale = () => true,
 } = {}) {
   const launchAt = now();
+  const on = (f) => { try { return f() !== false; } catch { return true; } };
   const rootDir = agentOpsRoot || (runsDir ? path.dirname(runsDir) : '');
   const scanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const ackedKeys = new Set();
   const reportedKeys = new Set();
+  // Runs the operator launched again from their card (Retry): old run id → the new run's id. Kept, so a card never
+  // offers a second retry of the same run, even after a restart.
+  const retried = new Map();
+  // Why the operator's last Retry press on a run did not launch (shown on its card until the next look that changes it).
+  const retryNotes = new Map();
   const eventsByKey = new Map(); // dedupeKey -> event
   // Non-blocking OS process start-time cache for PID-reuse protection (Map(pid -> startMs)).
   // Deterministic tests can pass a Map directly or a sync/async function via `processStarts`.
@@ -876,6 +1066,9 @@ export function createAgentMonitor({
     if (Array.isArray(saved?.ackedKeys)) {
       for (const k of saved.ackedKeys.slice(-MAX_STORED_ACKS)) ackedKeys.add(String(k));
     }
+    if (saved?.retried && typeof saved.retried === 'object') {
+      for (const [k, v] of Object.entries(saved.retried).slice(-MAX_STORED_ACKS)) if (typeof v === 'string') retried.set(String(k), v);
+    }
   }
 
   function persistState() {
@@ -883,7 +1076,7 @@ export function createAgentMonitor({
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       const arr = [...ackedKeys].slice(-MAX_STORED_ACKS);
-      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, ackedKeys: arr }, null, 2));
+      fs.writeFileSync(stateFile, JSON.stringify({ version: 1, ackedKeys: arr, ...(retried.size ? { retried: Object.fromEntries([...retried].slice(-MAX_STORED_ACKS)) } : {}) }, null, 2));
     } catch (e) {
       log('agent_monitor_save', { error: String(e?.message ?? e).slice(0, 120) });
     }
@@ -910,6 +1103,8 @@ export function createAgentMonitor({
         const runKey = String(meta.runId || ent.name);
         if (seen.has(runKey)) continue;
         seen.add(runKey);
+        let extra = [];
+        try { extra = evidence?.externalChannels?.(runDir, meta, { now: t }) ?? []; } catch (e) { log('agent_monitor_evidence', { error: String(e?.message ?? e).slice(0, 120) }); }
         const inspected = inspectExternalRun(runDir, meta, {
           now: t,
           isPidAlive,
@@ -918,6 +1113,9 @@ export function createAgentMonitor({
           staleNoOutputMs,
           staleIdleMs,
           startGraceMs,
+          evidence: extra,
+          conditions: on(conditions),
+          measuredStale: on(measuredStale),
         });
         if (!inspected) continue;
         if (inspected.active) {
@@ -939,7 +1137,7 @@ export function createAgentMonitor({
     const list = Array.isArray(internalAgents?.()) ? internalAgents() : [];
     const out = [];
     for (const a of list) {
-      const norm = normalizeInternalAgent(a, { now: t, staleIdleMs });
+      const norm = normalizeInternalAgent(a, { now: t, staleIdleMs, conditions: on(conditions), measuredStale: on(measuredStale) });
       if (!norm) continue;
       const ref = norm.endedAt ?? norm.startedAt ?? t;
       if (!norm.active && t - ref > recentWindowMs) continue;
@@ -1074,6 +1272,18 @@ export function createAgentMonitor({
         askQuestion: ag.askQuestion,
         canOpenFolder: ag.canOpenFolder,
         unreadEventIds,
+        condition: ag.condition ?? null,
+        retryable: !!ag.retryable,
+        retryAt: ag.retryAt ?? null,
+        retriedAs: retried.get(String(ag.id)) ?? null,
+        retryNote: retryNotes.get(String(ag.id)) ?? null,
+        canRetry: !!ag.canRetry && !retried.has(String(ag.id)),
+        // Whether the limit has passed by now, so the card's Retry turns from "Retry at …" into "Retry now".
+        retryReady: !!ag.canRetry && (ag.retryAt == null || t >= ag.retryAt),
+        progressAt: ag.progressAt ?? null,
+        progressChannel: ag.progressChannel ?? null,
+        progressMeasured: ag.progressMeasured ?? null,
+        usage: ag.usage ?? null,
       };
     }));
 
@@ -1116,7 +1326,8 @@ export function createAgentMonitor({
     return JSON.stringify({
       summary: snap.summary,
       dashboard: snap.dashboard,
-      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.provider ?? '', a.route ?? '', a.model ?? '', a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '']),
+      agents: snap.agents.map((a) => [a.source, a.id, a.state, a.active, a.needsAttention, a.attentionKind, a.provider ?? '', a.route ?? '', a.model ?? '', a.latestActivity, a.evidence, a.unreadEventIds, a.stdoutTail.at(-1) ?? '', a.stderrTail.at(-1) ?? '',
+        a.condition?.status ?? '', a.canRetry, a.retryReady, a.retriedAs ?? '', a.retryNote ?? '', a.usage ? [a.usage.turns, a.usage.in, a.usage.out, a.usage.completeness] : '']),
       notifications: snap.notifications.map((n) => [n.id, n.acknowledged, n.summary]),
     });
   }
@@ -1305,8 +1516,19 @@ export function createAgentMonitor({
     return { ...ag, notifications: notifs };
   }
 
+  /** The operator retried this run from its card; newRunId is the run that was launched. Kept across restarts. */
+  function markRetried(runId, newRunId) {
+    retried.set(String(runId), String(newRunId));
+    retryNotes.delete(String(runId));
+    persistState();
+    log('agent_monitor_retried', { id: String(runId), as: String(newRunId) });
+  }
+
   return {
     poll,
+    markRetried,
+    noteRetry: (id, text) => { retryNotes.set(String(id), String(text).slice(0, 240)); },
+    retriedAs: (id) => retried.get(String(id)) ?? null,
     syncInternal: () => poll({ forceEmit: false }),
     snapshot: () => buildSnapshot(now()),
     acknowledge,

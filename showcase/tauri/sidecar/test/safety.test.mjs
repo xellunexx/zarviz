@@ -252,6 +252,49 @@ assert.equal(classifyCommand('ls > "$OUT"', HOME, none).level, ASK, 'variable ta
 assert.equal(classifyCommand('ls 2>/dev/null > /tmp/a.txt', HOME, none).level, SAFE, 'dev null and new file');
 assert.equal(classifyCommand('rm a.txt > /tmp/log.txt', HOME, none).level, ASK, 'the command itself still asks');
 console.log('redirect into new file tests: all passed');
+
+// Windows commands read as cmd reads them (3 Dec). A redirect target never runs into a quote, Windows devices are not
+// files, cmd /c's own command line is classified as a command of its own (a block inside stays a block), %VAR% is never
+// safe, and the rollback switch restores the old reading.
+{
+  const { cmdInner, isNullSink, setShellTokenizer } = await import('../safety.mjs');
+  const WHOME = String.raw`C:\Users\ken`, REPO = String.raw`C:\lab\repo`;
+  const win = (c, o = {}) => classifyCommand(c, WHOME, { cwd: REPO, exists: () => false, ...o });
+  // log line 8203: blocked as a write to `nul"`. Now: not a file at all, and an ASK that says why.
+  const measured = win('cmd /c "where claude 2>nul && claude --version 2>nul"');
+  assert.equal(measured.level, ASK);
+  assert.ok(measured.reason && !/nul"/.test(measured.reason), measured.reason);
+  // The real redirected file name, without the closing quote (outside home: blocked, as a write there always is).
+  assert.match(win('cmd /c "dir > out.txt"').reason, /not C:\/lab\/repo\/out\.txt\.$/);
+  for (const d of ['nul', 'NUL', 'NUL:', 'con', 'COM1', 'lpt9', String.raw`\\.\NUL`, '/dev/null']) assert.ok(isNullSink(d), d);
+  for (const f of ['nul.txt', 'null', 'nulx', 'COM10', 'out']) assert.ok(!isNullSink(f), f);
+  assert.equal(win(String.raw`dir > \\.\NUL`).level, ASK, 'a device is not a file write');
+  assert.equal(win('where claude 2>nul').level, SAFE, 'where only looks');
+  // cmd's command line, as cmd reads it.
+  assert.equal(cmdInner('cmd /c "where claude 2>nul"'), 'where claude 2>nul');
+  assert.equal(cmdInner('cmd.exe /d /s /c "dir"'), 'dir');
+  assert.equal(cmdInner(String.raw`"C:\Windows\System32\cmd.exe" /K echo hi`), 'echo hi');
+  assert.equal(cmdInner('dir /s'), null);
+  // Nested blocks stay blocks, and some that only asked now block.
+  assert.equal(win(String.raw`cmd /c "del /s /q C:\Users\ken"`).level, BLOCK, 'a wrapped delete of home');
+  assert.equal(win('cmd /c "rd /s /q %USERPROFILE%"').level, BLOCK, 'a tree named by a variable');
+  assert.equal(win('rd /s /q %USERPROFILE%\\Documents').level, BLOCK);
+  assert.equal(win(String.raw`cmd /c "echo x > C:\Windows\System32\x.txt"`).level, BLOCK);
+  assert.equal(win(String.raw`cmd /c "type C:\Users\ken\.ssh\id_rsa"`).level, BLOCK);
+  assert.equal(win(String.raw`powershell -Command "Get-Process > C:\Windows\p.txt"`).level, BLOCK, 'PowerShell strings are still read for redirects');
+  assert.equal(win('cmd /c "echo %PATH%"').level, ASK, 'expansion is never safe');
+  assert.match(win('cmd /c "echo %PATH%"').reason, /expands %PATH%/);
+  assert.match(win('cmd /c "where claude"').reason, /wrapped shell still needs a yes/);
+  assert.equal(win('cmd /c "where claude" | cmd').level, BLOCK, 'piping into a shell still blocks');
+  // Every ask says why.
+  assert.ok(win('frobnicate --now').reason);
+  // Rollback: the old reading (the quote swallowed into the target) comes back with the switch off.
+  setShellTokenizer(() => false);
+  assert.match(win('cmd /c "where claude 2>nul && claude --version 2>nul"').reason, /nul"/);
+  setShellTokenizer(() => true);
+  assert.equal(win('cmd /c "where claude 2>nul && claude --version 2>nul"').level, ASK);
+  console.log('windows command dialect tests: all passed');
+}
 // sed that only prints lines runs without a yes; anything that edits, writes or runs still asks.
 assert.equal(classifyCommand("sed -n '54318,54326p' /tmp/x/server.log", HOME).level, SAFE, 'sed print range');
 assert.equal(classifyCommand("sed -n '/FATAL/p' /tmp/x/server.log", HOME).level, SAFE, 'sed print match');

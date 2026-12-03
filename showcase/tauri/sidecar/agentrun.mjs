@@ -188,10 +188,12 @@ async function run({ agent: a, model: md, content }) {
       else if (e.type === 'tool_call_start') send({ t: 'tool', name: e.name });
       else if (e.type === 'tool_call_end') tick();
       else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
-      else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
+      // A turn's usage as the provider reported it; a turn that ended with no usage at all is said as unmeasured.
+      else if (e.type === 'turn_end') { const u = e.usage; if (u == null) send({ t: 'turn_unmeasured' }); else send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
       else if (e.type === 'max_turns') outOfTurns = true;
       else if (e.type === 'agent_done' && typeof e.costUsd === 'number') send({ t: 'cost', usd: e.costUsd });
-      else if (e.type === 'error') throw e.error;
+      // The turn failed before any usage was reported for it (3 Dec: axy2 ran 289 s and was logged as 0 tokens).
+      else if (e.type === 'error') { send({ t: 'turn_unmeasured' }); throw e.error; }
     }
   };
   await once(content);

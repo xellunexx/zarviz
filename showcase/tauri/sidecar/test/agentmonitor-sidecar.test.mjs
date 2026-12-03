@@ -92,12 +92,14 @@ try {
   await until(() => monitors().length >= 1, 'initial agent_monitor snapshot');
   const first = monitors().at(-1);
   assert.equal(first.summary.activeCount, 3, 'all 3 active fixture runs seen');
-  assert.equal(first.summary.unreadCount, 2, 'blocked + quota alerts are unread');
+  assert.equal(first.summary.unreadCount, 2, 'blocked + throttled alerts are unread');
   assert.equal(first.dashboard.available, true, 'refreshing HTML dashboard detected');
   assert.equal(first.dashboard.mode, 'static');
   assert.equal(first.agents.find((a) => a.id === 'agy-live-1').state, 'running');
   assert.equal(first.agents.find((a) => a.id === 'devin-blocked-1').state, 'blocked');
-  assert.equal(first.agents.find((a) => a.id === 'codex-quota-1').state, 'quota');
+  // A burst 429 on a live run is a limit that passes by itself (providercondition.mjs): throttled, not quota (3 Dec).
+  assert.equal(first.agents.find((a) => a.id === 'codex-quota-1').state, 'throttled');
+  assert.equal(first.agents.find((a) => a.id === 'codex-quota-1').condition.class, 'burst_rate_limit');
 
   // Acknowledge all -> unread drops to 0 and persists in Jarvis's own Data dir (never inside runsDir).
   const beforeAck = monitors().length;
@@ -115,6 +117,16 @@ try {
   const afterFinish = monitors().at(-1);
   assert.equal(afterFinish.agents.find((a) => a.id === 'agy-live-1').state, 'finished');
   assert.equal(afterFinish.notifications.find((n) => !n.acknowledged).kind, 'finished');
+
+  // The card's Retry is the operator's press, and only for a run that ended on a limit that passes by itself (3 Dec):
+  // pressed on one that is still running, nothing is launched and the card says why.
+  const beforeRetry = monitors().length;
+  send({ type: 'agent_monitor_retry', id: 'codex-quota-1' });
+  await until(() => monitors().length > beforeRetry && monitors().at(-1).agents.find((a) => a.id === 'codex-quota-1')?.retryNote, 'retry refusal shown on the card');
+  const refused = monitors().at(-1).agents.find((a) => a.id === 'codex-quota-1');
+  assert.match(refused.retryNote, /did not end on a limit that passes by itself/);
+  assert.equal(refused.retriedAs, null);
+  assert.equal(fs.readdirSync(runsDir).length, 3, 'no run was launched');
 
   console.log('agentmonitor sidecar tests: passed');
 } finally {

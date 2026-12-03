@@ -406,6 +406,26 @@ function makeSnapshot({ agents = [], notifications = [], dashboard = { available
   assert.equal(quiet.elapsed, '', 'no time known: none shown');
   assert.deepEqual(plain(quiet.actions), ['copy']);
   assert.equal(C.model(null), null);
+  // A run that ended on a limit that passes by itself (3 Dec): failed and retryable, with a Retry that is the
+  // operator's own press — "Retry at HH:MM" (off) until the limit resets, then "Retry now". Never offered twice.
+  const resetAt = new Date(2026, 11, 3, 9, 36, 0).getTime();
+  const burst = { ...outside, id: 'devin-x', attentionKind: 'throttled', retryable: true, canRetry: true, retryAt: resetAt, retryReady: false };
+  assert.equal(C.stateLabel(burst), 'Failed · retryable');
+  const early = C.model(burst, { host: 'home' });
+  assert.ok(plain(early.actions).includes('retry'), 'the home card keeps Retry');
+  assert.equal(early.retryLabel, 'Retry at 09:36');
+  assert.equal(early.retryReady, false);
+  assert.equal(C.model({ ...burst, retryReady: true }, { host: 'box' }).retryLabel, 'Retry now');
+  const done = C.model({ ...burst, canRetry: false, retriedAs: 'devin-20261203-093700-abcde' }, { host: 'box' });
+  assert.ok(!plain(done.actions).includes('retry'));
+  assert.match(done.evidence, /Retried as devin-20261203-093700-abcde/);
+  assert.match(C.model({ ...burst, canRetry: false, retryReady: false, retryNote: 'Already retried as y.' }).evidence, /Retry: Already retried as y\./);
+  assert.match(C.model({ ...burst, source: 'internal', canRetry: false }).evidence, /Retryable after 09:36: ask Jarvis to run it again/);
+  assert.equal(C.stateLabel({ state: 'throttled' }), 'Throttled (passes by itself)');
+  // Usage as measured, or plainly not measured.
+  assert.ok(plain(C.model({ ...quiet, id: 'u', usage: { turns: 1, in: 109327, out: 114, unmeasuredTurns: 0, completeness: 'complete' } }).chips).some((c) => c.text === 'turns 1 · in 109k · out 114'));
+  assert.ok(plain(C.model({ ...quiet, id: 'u2', usage: { turns: 1, in: 900, out: 10, unmeasuredTurns: 1, completeness: 'partial' } }).chips).some((c) => c.text === 'turns 1 · in 900 · out 10 · 1 turn unmeasured'));
+  assert.ok(plain(C.model({ ...quiet, id: 'u3', usage: { turns: 0, in: 0, out: 0, unmeasuredTurns: 1, completeness: 'unmeasured' } }).chips).some((c) => c.text === 'usage: not measured'));
   // Copy details: what the card says, as text.
   assert.equal(C.copyText(outside, 5000), 'Devin CLI (external · devin) — Failed · 5s\nEvidence: exit 3');
 

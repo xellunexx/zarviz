@@ -4,6 +4,8 @@
 // back when it's free again. Pure pieces here; the turn itself is handled in sidekick.mjs (the failed request is
 // retried on the next model, with a handoff note).
 
+import { parseResetAt } from './providercondition.mjs';
+
 const MIN = 60_000, HOUR = 60 * MIN;
 // How long a platform is left alone when the error doesn't say when it resets.
 export const COOLDOWN = { limit: 5 * MIN, credit: 60 * MIN, busy: 2 * MIN, auth: 10 * MIN, missing: 30 * MIN, down: 2 * MIN };
@@ -28,36 +30,15 @@ function textOf(err) {
   return parts.join(' <- ');
 }
 
-const UNIT = (u) => (/^h/i.test(u) ? HOUR : /^m(?!s|illi)/i.test(u) ? MIN : /^(ms|milli)/i.test(u) ? 1 : 1000);
-
-/** When the platform says it resets (epoch ms), or null: a retry-after header, "try again in 20 minutes", "resets 3pm". */
+/**
+ * When the platform says it resets (epoch ms), or null: a retry-after header, "try again in 20 minutes", "reset in 21
+ * seconds", "at 07:37 UTC", "resets 3pm". now: when the error was observed (the base of a relative time). The parsing
+ * is providercondition.mjs's (parseResetAt), so the chat's failover and the agent monitor read a reset the same way;
+ * before, "reset in 21 seconds" was not understood and became a 5-minute cooldown (measured 3 Dec).
+ */
 export function resetAt(err, text, now = Date.now()) {
-  const h = err?.headers ?? err?.response?.headers;
-  const ra = (typeof h?.get === 'function' ? h.get('retry-after') : h?.['retry-after']) ?? err?.retryAfter;
-  if (ra != null && ra !== '') {
-    const n = Number(ra);
-    if (Number.isFinite(n)) return now + n * 1000;
-    const d = Date.parse(String(ra));
-    if (Number.isFinite(d)) return d;
-  }
-  let m = /try again in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b/i.exec(text);
-  if (m) return now + Number(m[1]) * UNIT(m[2]);
-  m = /retry[- ]after[:=\s]+(\d+)/i.exec(text);
-  if (m) return now + Number(m[1]) * 1000;
-  m = /resets?\s+in\s+(\d+(?:\.\d+)?)\s*(h|hrs?|hours?|m|mins?|minutes?)\b/i.exec(text);
-  if (m) return now + Number(m[1]) * UNIT(m[2]);
-  m = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i.exec(text);
-  if (m) {
-    let hr = Number(m[1]); const min = Number(m[2] ?? 0), ap = m[3]?.toLowerCase();
-    if (hr <= 24 && min < 60 && (ap || m[2] || hr > 12)) {
-      if (ap === 'pm' && hr < 12) hr += 12;
-      if (ap === 'am' && hr === 12) hr = 0;
-      const d = new Date(now); d.setHours(hr % 24, min, 0, 0);
-      if (d.getTime() <= now) d.setDate(d.getDate() + 1);
-      return d.getTime();
-    }
-  }
-  return null;
+  const headers = err?.headers ?? err?.response?.headers ?? null;
+  return parseResetAt(text, { observedAt: now, headers, retryAfter: err?.retryAfter ?? null }).at;
 }
 
 /**

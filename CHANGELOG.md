@@ -2,6 +2,107 @@
 
 ## Unreleased
 
+### Orchestration repair, P0 (3 Dec 2026): partial evidence no longer becomes final truth
+On the night of 3 Dec the cards and lanes said things the evidence did not: Devin CLI lanes that worked for 20 minutes
+were "stale", a 21-second burst limit was "quota" and ended the lanes for good, refused tools were logged ok, a launch
+that went out was logged aborted, `cmd /c "… 2>nul"` was blocked as a write to a file named `nul"`, and turn usage was
+counted but never shown. One illness under all of it: partial evidence turned into final truth. This branch is based on
+`c841e19` (the build that was installed and measured that night). Every mechanism has a settings switch for rollback,
+`"orchestrationRepair": { "providerConditions" | "measuredStale" | "postLaunchGate" | "shellTokenizer" | "purposeClasses": false }`, each on
+unless set to false. Replays below ran the same inputs through the untouched `c841e19` modules and this branch.
+- **Limits told apart by class** (new `providercondition.mjs`; `agentmonitor.mjs`, `lanes.mjs`, `limits.mjs`, `agents.mjs`).
+  Classes: burst rate limit, hard quota, auth, capacity overload, model unavailable, network, platform stall, vendor
+  unknown. A vendor's own structured fields come first (any `…retryable: true|false`, an error kind), wording second;
+  log lines count only with an error's marks, and an agent's own plan line never (aqpk's "quota" alert came from its
+  plan step "Reporting the proven quota mechanism": key `internal:aqpk:quota:quota:limit`). Reset times are anchored
+  to when the line was written: relative seconds/minutes/hours, absolute UTC and ISO, local clock times, Retry-After;
+  none said: not measured (null), never a default. A condition stops being current when its reset passed or newer work
+  was seen. Replay, v9rpb's stderr: before `quota`, lane end `quota-limited`; after `failed`, throttled,
+  `burst_rate_limit`, retryable on the vendor's word, reset 07:36:00Z (+21 s from 07:35:39Z; the vendor also stated
+  07:37 UTC), lane end `failed` `burst-rate-limit:retryable:reset=…`. `limits.resetAt("…reset in 21 seconds…")` was
+  null and became a 5-minute cooldown; now +21 s. Only a hard quota (billing, plan usage) ends a lane `quota-limited`.
+  New state and event kind `throttled` (cards: "Throttled (passes by itself)", "Failed · retryable", event THROTTLED).
+- **Retry is the operator's press, never automatic** (operator decision; `sidekick.mjs` `retryExternalRun`,
+  `process-card.js`). An external run that ended on a limit that passes by itself shows "Retry at HH:MM" (off until the
+  reset) then "Retry now"; the press relaunches once, from the run's own prompt copy, through the same gates as a chat
+  launch (master switch, approved policy, folder and safety checks); a launch that needs a boundary confirmation is
+  not made here. Every refusal is shown on the card and logged. Verified end to end for the refusal path only
+  (`test/agentmonitor-sidecar.test.mjs`); a real relaunch was not run.
+- **Stale needs measured lack of work** (`agentmonitor.mjs`, new `evidencehub.mjs`). A run is stale only when some work
+  channel advanced during the run and none advanced for the stale window; with nothing measurable it is "running,
+  progress not measured", never stale. New evidence: Devin CLI's own logs (`%APPDATA%\devin\cli\logs`), attributed from
+  the vendor's files (the launcher's log says when it spawned its agent child; the child's log starts within 2 s and
+  names itself; two candidates: not attributed). The monitor and the lane registry read the same hub. Replay of the four
+  Vercel lanes at the monitor's own stale events (07:18:26-07:19:42Z): before stale 17/17, 17/17, 16/16, 16/16 looks
+  a minute until 07:35; after 0/17, 0/17, 0/16, 0/16 (vendor log last advanced within 1 s of each look).
+- **Each run has its own clock** (`agents.mjs` `runStartedAt`, `lastEventAt` reset; `agentmonitor.mjs`). A continued or
+  scheduled run used to keep the previous run's last event (aorj: stale at the same moment as its start, 30 times in
+  the ack file); a Claude Code run's clock starts at its Start, not when it was prepared. `lastActivityAt` is evidence
+  time, never the time of the look. Replay: aorj at 10:52:00Z, before stale "No progress for 25m 40s", after running.
+- **Tool outcomes say what happened** (`loopguard.mjs`, new `launchcommits.mjs`, `tools.mjs`, `agents.mjs`).
+  `refused` (a gate, typed `ToolRefused`: never ok, never aborted), `committed-after-abort` (the request was cancelled
+  but the launch had gone out: ok, with its run id, told once in the next request's live state), `completed-after-abort`,
+  `aborted`, `error`, `ok`. A launch checks for a cancel just before its side effect. Replay: the seven refusals of 08:07
+  were logged ok:true before; zuyj1's launch was logged aborted before, `committed-after-abort` with
+  `devin-20261203-091439-zuyj1` after.
+- **After a launch, watching stays allowed** (operator decision; `agents.mjs` `holdAfterLaunch`, new
+  `toolcapability.mjs`, `mcp.mjs` `readOnlyHint`). Observe, control and further launch tools run; screen, work-doing and
+  unclassified tools are refused, typed. A connection tool counts as watching only when its server marks it read-only.
+  Replay: after send_agent, `read_file`, `use_connection apex-fleet/fleet_status`, `lane_status`, `agent_report` were all
+  refused before and all run after; `take_screenshot` is refused and logged `refused`. send_agent's result no longer
+  says "call no other tools" (the gate no longer means that); it says watching and further launches still work, and
+  still ends with "the launch is your reply" (`test/e2e-classic.test.mjs` holds that ending).
+- **Tools on the kept Devin chat link ran under a cut-off request's signal** (`devin.mjs`). The link outlives the chat
+  agent that made it, and read that first agent's signal: once its request was interrupted and the agent rebuilt with
+  the same conversation, every tool call started already cancelled. Measured with the fake Devin: before
+  `signal.aborted = true` on a live request, after `false` (`test/devinchat.test.mjs`). That this explains the 23:54Z
+  APEX MCP aborts and the "aborted" outcomes of 09:53-09:55 is consistent with the log but not measured.
+- **Windows commands read as cmd reads them** (`safety.mjs`). A redirect target never runs into a quote; Windows
+  devices (NUL, CON, PRN, AUX, COM1-9, LPT1-9, with `:` or `\\.\`) are not files; `cmd /c`/`/k` command lines are
+  classified as commands of their own (a block inside stays a block); `%VAR%`/`!VAR!` is never safe, and a recursive
+  delete of a folder named by a variable is blocked; `where` only looks; every ASK says why. Replay:
+  `cmd /c "where claude 2>nul && claude --version 2>nul"` block (`nul"`) → ask with a reason; `cmd /c "dir > out.txt"`
+  checked as `out.txt` (outside home: block); `cmd /c "del /s /q <home>"` and `cmd /c "rd /s /q %USERPROFILE%"` ask →
+  block; every out-of-home, secret and PowerShell variant still blocks.
+- **Usage is published** (new `usage.mjs`; `agents.mjs`, `agentrun.mjs`, `agentmonitor.mjs`, `process-card.js`). Every
+  turn sends an update carrying `{ turns, in, out, unmeasuredTurns, costUsd, completeness }`; a turn that ends without
+  the provider reporting usage counts as unmeasured, never as 0 tokens; external CLI lanes say "not measured". Replay:
+  aorj's turn (109,327 in, 114 out) sent 0 updates before, 1 with that usage after; axy2's failed turn was logged
+  `in=0 out=0` before, `unmeasuredTurns=1 usage=unmeasured` after.
+- **Tools' own background sessions are counted, not told one by one** (the operator's call on this branch; new
+  `purpose.mjs`, `lanes.mjs`, `sidekick.mjs`). Every Claude Code session whose process went away was "stopped" news,
+  and a memory plugin starts one in its own data folder for a few seconds at a time: in December's ledger 402 of 721
+  ended lanes, all 402 told. Telling each lane once can not fix that, since the tool makes a new lane each time. A lane
+  now has a purpose: who launched it (Jarvis or AgentOps: delegated work; the operator: user work), else a registered
+  folder holding its working folder (the most specific wins), else unknown. Unknown is never taken for user work
+  and stays news. The folders are found from what is installed (an adapter for Claude Code's plugins: each folder in
+  `~/.claude/plugins/data`, and a home folder named after an installed plugin; never the home folder or the one that
+  holds the plugins) and kept in `infrastructure-roots.json` in Jarvis's Data folder, the operator's to edit: a folder
+  turned off stays off, their own folders are kept, a file mid-edit is never written over. No product name is in the
+  code. An infrastructure lane ends on record like any other and is counted in the look (`quiet`); `lane_status` and
+  the live line show those lanes as one count per folder, and `lane_status <id>` gives a lane's purpose and why. The
+  ledger's format does not change: purpose is worked out from the lane's folder and launcher when needed. Replay of
+  the real December journal through the folders found on this machine: told before 673, after 271; the 402
+  observer-folder sessions 402 → 0; Jarvis agents 132 → 132, AgentOps runs 108 → 108, other Claude Code sessions
+  (unknown) 31 → 31; no lane outside an observer folder went quiet. Not built: a digest when such sessions end
+  abnormally often (its threshold is the operator's call); what an observer session's own file says (`entrypoint`,
+  `kind`) was not measured (none started during a 3-minute capture).
+- Tests: new `test/providercondition.test.mjs`, `test/evidencehub.test.mjs`, `test/purpose.test.mjs`; the real sidecar
+  in `test/ledger-lanes-sidecar.test.mjs` now also finds a plugin's folder, writes the registry and leaves that
+  plugin's session end untold; updated `agentmonitor`, `agentmonitor-sidecar`,
+  `lanes`, `limits`, `agents`, `loopguard`, `livecall`, `devinchat`, `agentbox`, `safety` (old assertions of the false
+  verdicts were changed to the measured truth; each has its rollback case). Suite results: see the end of this entry.
+- **Not measured:** user-visible card latency; that Devin CLI logs advance for every kind of work (only tonight's four
+  lanes were replayed); a real Retry relaunch; the stale-signal path in the installed app; which hook rewrote commands in
+  the Claude Code session that built this (seen three times: `\\` arriving as `\`).
+- **Suite results** (every `test/*.test.mjs` in its own process with its own temp HOME/USERPROFILE, as `test/run.mjs`
+  does, continuing past failures; Git Bash, node v26.8.1): `c841e19` before 164 pass, 1 fail; this branch 167 pass,
+  1 fail (165 files + the 3 new ones). The one failing file is the same before and after, `brainsetup-sidecar.test.mjs`:
+  this machine's registry Desktop is an absolute OneDrive path, not the temp home's Desktop the test expects (before,
+  its cleanup's ENOTEMPTY in `finally` hid that assertion). The first full run on this branch also failed
+  `e2e-classic.test.mjs`: send_agent's new sentence had been put after "the launch is your reply", which the test holds
+  as the ending; moved before it, the file passes.
+
 ### Speed work, fixed after a review before installing (3 Dec 2026)
 A blind, read-only review of the whole speed diff (three reviewers by area, each finding then attacked by a fourth
 that tried to refute it) found five defects that held up and six smaller ones it did not check. Each fix below has a

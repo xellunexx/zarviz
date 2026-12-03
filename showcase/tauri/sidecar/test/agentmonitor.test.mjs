@@ -200,21 +200,37 @@ try {
     assert.equal(rPromptBlocked.active, true);
     assert.equal(rPromptBlocked.attentionKind, 'blocked');
 
-    // (f) Stale / no-output run (0 bytes for 6+ minutes)
+    // (f) A live run with 0-byte pipes and no other work signal: progress NOT MEASURED, never "stale" (3 Dec: four
+    // Devin lanes worked 20 minutes with 0-byte stdout). The legacy switch still gives the old verdict, for rollback.
     const staleNoOutDir = writeFixtureRun(runsDir, 'devin-silent', {
       meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 5004, runnerPid: 5004, startedAt: new Date(now - 6 * 60_000).toISOString() },
       stdout: '',
       stderr: '',
       mtimeMs: now - 6 * 60_000,
     });
-    const rStaleNoOut = inspectExternalRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive });
-    assert.equal(rStaleNoOut.state, 'stale');
+    const silentMeta = JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8'));
+    const rStaleNoOut = inspectExternalRun(staleNoOutDir, silentMeta, { now, isPidAlive });
+    assert.equal(rStaleNoOut.state, 'running');
     assert.equal(rStaleNoOut.active, true);
-    assert.equal(rStaleNoOut.needsAttention, true);
-    assert.equal(rStaleNoOut.attentionKind, 'stale');
-    assert.match(rStaleNoOut.evidence, /No output for 6m/);
+    assert.equal(rStaleNoOut.needsAttention, false);
+    assert.equal(rStaleNoOut.attentionKind, null);
+    assert.equal(rStaleNoOut.progressMeasured, false);
+    assert.match(rStaleNoOut.evidence, /progress not measured/);
+    assert.equal(rStaleNoOut.lastActivityAt <= now - 6 * 60_000 + 1000, true, 'last activity is evidence time, never the look');
+    const rLegacySilent = inspectExternalRun(staleNoOutDir, silentMeta, { now, isPidAlive, measuredStale: false });
+    assert.equal(rLegacySilent.state, 'stale', 'rollback switch keeps the old rule');
+    assert.match(rLegacySilent.evidence, /No output for 6m/);
+    // The same silent pipes, but the vendor's own log advanced 20 s ago: running, work measured there.
+    const rVendor = inspectExternalRun(staleNoOutDir, silentMeta, { now, isPidAlive, evidence: [{ channel: 'vendor-log', at: now - 20_000 }] });
+    assert.equal(rVendor.state, 'running');
+    assert.equal(rVendor.progressChannel, 'vendor-log');
+    assert.match(rVendor.evidence, /work measured on vendor-log/);
+    // …and a vendor log silent for 11 minutes is measured lack of work: stale.
+    const rVendorIdle = inspectExternalRun(staleNoOutDir, { ...silentMeta, startedAt: new Date(now - 15 * 60_000).toISOString() }, { now, isPidAlive, evidence: [{ channel: 'vendor-log', at: now - 11 * 60_000 }] });
+    assert.equal(rVendorIdle.state, 'stale');
+    assert.match(rVendorIdle.evidence, /No measured progress since .* \(last on vendor-log\)/);
 
-    // (g) Stale / idle run (had output, then silent past staleIdleMs)
+    // (g) Stale / idle run (had output, then silent past staleIdleMs): measured lack of work.
     const staleIdleDir = writeFixtureRun(runsDir, 'agy-idle', {
       meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 5005, runnerPid: 5005, startedAt: new Date(now - 15 * 60_000).toISOString() },
       stdout: 'Starting long build...\n',
@@ -223,19 +239,35 @@ try {
     const rStaleIdle = inspectExternalRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive });
     assert.equal(rStaleIdle.state, 'stale');
     assert.equal(rStaleIdle.attentionKind, 'stale');
-    assert.match(rStaleIdle.evidence, /No log activity for 11m/);
+    assert.match(rStaleIdle.evidence, /No measured progress since .* \(last on stdout\)/);
 
-    // (h) Quota / rate-limit evidence on running process AND on failed process
+    // (h) A burst rate limit on a running process: throttled (it passes by itself), never quota; current until its
+    // reset (60 s after the line was written) or newer work. The legacy switch still says quota.
     const quotaLiveDir = writeFixtureRun(runsDir, 'agy-quota', {
       meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 5006, runnerPid: 5006, startedAt: new Date(now - 45_000).toISOString() },
       stderr: 'WARN provider returned HTTP 429 Too Many Requests; rate limit exceeded, retry-after: 60\n',
       mtimeMs: now - 3_000,
     });
-    const rQuotaLive = inspectExternalRun(quotaLiveDir, JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8')), { now, isPidAlive });
-    assert.equal(rQuotaLive.state, 'quota');
+    const quotaMeta = JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8'));
+    const rQuotaLive = inspectExternalRun(quotaLiveDir, quotaMeta, { now, isPidAlive });
+    assert.equal(rQuotaLive.state, 'throttled');
     assert.equal(rQuotaLive.active, true);
     assert.equal(rQuotaLive.needsAttention, true);
-    assert.equal(rQuotaLive.attentionKind, 'quota');
+    assert.equal(rQuotaLive.attentionKind, 'throttled');
+    assert.equal(rQuotaLive.condition.class, 'burst_rate_limit');
+    assert.equal(rQuotaLive.condition.resetAt, now - 3_000 + 60_000);
+    assert.equal(inspectExternalRun(quotaLiveDir, quotaMeta, { now: now + 60_000, isPidAlive }).state, 'running', 'its reset passed: no longer current');
+    assert.equal(inspectExternalRun(quotaLiveDir, quotaMeta, { now, isPidAlive, evidence: [{ channel: 'vendor-log', at: now }] }).state, 'running', 'newer work supersedes it');
+    assert.equal(inspectExternalRun(quotaLiveDir, quotaMeta, { now, isPidAlive, conditions: false }).state, 'quota', 'rollback switch keeps the old verdict');
+    // A hard quota (billing) on a running process stays quota.
+    const hardDir = writeFixtureRun(runsDir, 'codex-billing', {
+      meta: { agent: 'codex', displayName: 'Codex CLI', status: 'running', processId: 5007, runnerPid: 5007, startedAt: new Date(now - 45_000).toISOString() },
+      stderr: 'ERROR: You exceeded your current quota, please check your plan and billing details (insufficient_quota)\n',
+      mtimeMs: now - 3_000,
+    });
+    const rHard = inspectExternalRun(hardDir, JSON.parse(fs.readFileSync(path.join(hardDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    assert.equal(rHard.state, 'quota');
+    assert.equal(rHard.condition.class, 'hard_quota');
 
     const timeoutDir = writeFixtureRun(runsDir, 'claude-timeout', {
       meta: { agent: 'claude', displayName: 'Claude Code', status: 'failed', processId: 9009, runnerPid: 9009, exitCode: 124, startedAt: new Date(now - 300_000).toISOString(), completedAt: new Date(now - 10_000).toISOString() },
@@ -272,10 +304,10 @@ try {
       mtimeMs: clock - 1800_000,
     });
 
-    // Active run that starts clean (0 bytes initially, 30s old -> NOT stale yet)
+    // Active run that printed one line 30 s ago (a measured work channel) -> NOT stale yet
     const runDir = writeFixtureRun(runsDir, 'live-run-1', {
       meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 6001, runnerPid: 6001, startedAt: new Date(clock - 30_000).toISOString() },
-      stdout: '',
+      stdout: 'Booting agent...\n',
       stderr: '',
       mtimeMs: clock - 30_000,
     });
@@ -328,8 +360,8 @@ try {
     mon.poll();
     assert.equal(updates.length, updatesBefore, 'unchanged poll must not flood UI updates');
 
-    // Advance clock to 6 minutes with 0 bytes output -> becomes STALE, emits 1 notification.
-    clock += 6 * 60_000;
+    // Advance the clock past staleIdleMs with no channel advancing -> measured lack of work: STALE, 1 notification.
+    clock += 10 * 60_000;
     const sStale1 = mon.poll();
     assert.equal(sStale1.summary.unreadCount, 1);
     assert.equal(emittedEvents.length, 1);
@@ -430,17 +462,37 @@ try {
       reason: 'HTTP 429 Too Many Requests: rate limit exceeded',
       dir: path.join(tmp, 'internal-a2'),
     });
+    internal.push({
+      id: 'a3', title: 'Billing run', type: 'researcher', state: 'failed',
+      started: clock - 60_000, ended: clock - 5_000, workMs: 55_000,
+      reason: 'Error: You exceeded your current quota, please check your plan and billing details (insufficient_quota)',
+      dir: path.join(tmp, 'internal-a3'),
+    });
+    // A working agent whose own plan line talks about quotas (aqpk, 3 Dec) is working, not "quota".
+    internal.push({
+      id: 'a4', title: 'Audit quota contradiction', type: 'researcher', state: 'working',
+      started: clock - 60_000, lastEventAt: clock - 1_000, workMs: 59_000, step: 'Reporting the proven quota mechanism',
+      dir: path.join(tmp, 'internal-a4'),
+    });
     const sMerged = mon.poll();
     const a1 = sMerged.agents.find((x) => x.id === 'a1');
     const a2 = sMerged.agents.find((x) => x.id === 'a2');
+    const a3 = sMerged.agents.find((x) => x.id === 'a3');
+    const a4 = sMerged.agents.find((x) => x.id === 'a4');
     assert.equal(a1.source, 'internal');
     assert.equal(a1.state, 'waiting');
     assert.equal(a1.canAnswer, true);
     assert.equal(a1.canStop, true);
-    assert.equal(a2.state, 'quota');
-    assert.equal(a2.attentionKind, 'quota');
-    // Internal quota failure surfaces in pendingNews while internal done/failed/waiting stay owned by agents.news()
-    assert.ok(mon.pendingNews().some((n) => n.agentId === 'a2' && n.kind === 'quota'));
+    assert.equal(a2.state, 'failed', 'a burst limit ended it: failed, retryable');
+    assert.equal(a2.attentionKind, 'throttled');
+    assert.equal(a2.retryable, true);
+    assert.equal(a2.condition.class, 'burst_rate_limit');
+    assert.equal(a3.state, 'quota', 'a billing stop is a hard quota');
+    assert.equal(a4.state, 'running');
+    assert.equal(a4.lastActivityAt, clock - 1_000, 'its last event, not the time of the look');
+    // Internal throttled/quota failures surface in pendingNews while internal done/failed/waiting stay owned by agents.news()
+    assert.ok(mon.pendingNews().some((n) => n.agentId === 'a2' && n.kind === 'throttled'));
+    assert.ok(mon.pendingNews().some((n) => n.agentId === 'a3' && n.kind === 'quota'));
     assert.ok(!mon.pendingNews().some((n) => n.agentId === 'a1'), 'internal ask is not double-announced with agents.news()');
 
     // Ack all clears every unread notification cleanly.
@@ -454,7 +506,9 @@ try {
       { id: 'e2', title: 'Codex', type: 'external · codex', kind: 'quota', evidence: '429 rate limit exceeded' },
       { id: 'e3', title: 'Antigravity', type: 'external · agy', kind: 'stale', evidence: 'No output for 6m' },
       { id: 'e4', title: 'Claude', type: 'external · claude', kind: 'timeout', evidence: 'ETIMEDOUT' },
+      { id: 'e5', title: 'Devin', type: 'external · devin', kind: 'throttled', evidence: 'rate-limited (a short burst limit), retryable; resets ~07:36:00 UTC' },
     ], 'Alex');
+    assert.match(formatted, /hit a limit that passes by itself \(not quota\): rate-limited \(a short burst limit\), retryable; resets ~07:36:00 UTC/);
     assert.match(formatted, /blocked \/ needs input: Need staging key/);
     assert.match(formatted, /hit quota\/rate limit: 429 rate limit exceeded/);
     assert.match(formatted, /appears stale \(no recent output\): No output for 6m/);

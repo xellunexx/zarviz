@@ -17,7 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { newsDesk, newsText } from '../agents.mjs';
 import { createLedger, notifyKey } from '../ledger.mjs';
-import { createLanes } from '../lanes.mjs';
+import { agentView, createLanes } from '../lanes.mjs';
 
 const T = 1_796_000_000_000, MIN = 60_000, DAY = 24 * 60 * MIN;
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-lanes-')));
@@ -98,19 +98,32 @@ try {
     lanes.laneStarted(a);
     let l2 = ledger.lanes().find((l) => l.id === 'jarvis-agent:acvt.2');
     assert.deepEqual([l2.parent, l2.state, ledger.lanes().find((l) => l.id === 'jarvis-agent:acvt').state], ['jarvis-agent:acvt', 'running', 'finished']);
-    // It fails on a rate limit: quota-limited, and the provider's own words are not kept.
+    // It fails on a burst rate limit: failed and retryable, never the final "quota-limited" (a limit that passes by
+    // itself is not quota running out, 3 Dec), and the provider's own words are not kept.
     Object.assign(a, { state: 'failed', ended: now, told: false, reason: 'Error 429: rate limit exceeded for key sk-live-1234567890abcdef' });
     now += MIN;
     lanes.laneFinished(a);
     l2 = ledger.lanes().find((l) => l.id === 'jarvis-agent:acvt.2');
-    assert.deepEqual([l2.state, l2.ended.evidence, l2.ended.class], ['quota-limited', 'quota=rate_limit', 'measured']);
+    assert.deepEqual([l2.state, l2.ended.evidence, l2.ended.class], ['failed', 'burst-rate-limit:retryable:reset=unmeasured', 'measured']);
     assert.ok(!textOf(where).includes('sk-live'));
     // Nothing covers it this time (say the agents' news is gone): the ledger's own item is what gets told, once.
     let pending = lanes.notifyPending();
-    assert.deepEqual(pending.map((n) => [n.kind, n.title, n.id]), [['quota', 'Build the page', notifyKey('jarvis-agent:acvt.2', 'quota-limited', l2 && ledger.notifications().at(-1).fingerprint)]]);
-    assert.match(pending[0].evidence, /quota-limited/);
+    assert.deepEqual(pending.map((n) => [n.kind, n.title, n.id]), [['failed', 'Build the page', notifyKey('jarvis-agent:acvt.2', 'failed', l2 && ledger.notifications().at(-1).fingerprint)]]);
+    assert.match(pending[0].evidence, /Ended as failed \(evidence burst-rate-limit:retryable:reset=unmeasured, measured\)/);
     lanes.delivered([pending[0].id]);
     assert.deepEqual(lanes.notifyPending(), []);
+    // Its next run stops on a billing limit: that is a hard quota, and quota-limited.
+    Object.assign(a, { state: 'working', runs: 3, result: null, ended: null, told: true, reason: null });
+    now += MIN;
+    lanes.laneStarted(a);
+    Object.assign(a, { state: 'failed', ended: now, told: false, reason: 'Error: You exceeded your current quota, please check your plan and billing details (insufficient_quota)' });
+    now += MIN;
+    lanes.laneFinished(a);
+    const l3 = ledger.lanes().find((l) => l.id === 'jarvis-agent:acvt.3');
+    assert.deepEqual([l3.state, l3.ended.evidence], ['quota-limited', 'quota=hard']);
+    lanes.delivered(lanes.notifyPending().map((n) => n.id));
+    // The rollback switch reads it as before (every limit is quota-limited).
+    assert.deepEqual(agentView({ ...a, reason: 'Error 429: rate limit exceeded' }, 'failed', { conditions: false }).end.state, 'quota-limited');
     // An agent the manager already told about (its own flag says so): the ledger's mark follows, nothing is said again.
     const b = { id: 'abcd', type: 'researcher', title: 'Find the numbers', dir, runs: 1, state: 'failed', started: now, ended: now, told: true, reason: 'It crashed (1)', model: { model: 'm' } };
     list.push(b);

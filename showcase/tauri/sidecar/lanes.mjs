@@ -27,9 +27,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { classifyQuotaEvidence, defaultIsPidAlive, inspectExternalRun } from './agentmonitor.mjs';
+import { classifyQuotaEvidenceLegacy, defaultIsPidAlive, inspectExternalRun } from './agentmonitor.mjs';
+import { TRANSIENT_CLASSES, classifyCondition } from './providercondition.mjs';
 import { LANE_ENDS, MAX_ITEM_LANES, freshness, itemMayMove, laneId, newId, newItemId, notifyKey } from './ledger.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
+import { QUIET_PURPOSES } from './purpose.mjs';
 
 // One cycle starts no new look after this long; what was not reached waits for the next one.
 export const CYCLE_BUDGET_MS = 30_000;
@@ -83,9 +85,19 @@ const ownOf = (id) => id.slice(id.indexOf(':') + 1);
 // A view: { id, kind, title, launchedBy, dir, process, engine, model, parent, source, cls } and either
 // { state, detail } (it is there) or { end: { state, evidence, cls }, endedAt } (it is over).
 
+// How a provider condition that ended a lane is written on its end, as a coded label: its class, retryable or not,
+// and when it resets (epoch ms) or that this was not measured. A transient condition is never "quota-limited": that
+// end is final, and a burst limit that lifts in 21 s is not (3 Dec). Only a hard quota is.
+export function conditionEnd(c) {
+  if (!c) return null;
+  if (c.class === 'hard_quota') return { state: 'quota-limited', evidence: `quota=hard${Number.isFinite(c.resetAt) ? `:reset=${c.resetAt}` : ''}` };
+  if (TRANSIENT_CLASSES.has(c.class)) return { state: 'failed', evidence: `${c.class.replace(/_/g, '-')}:${c.retryable ? 'retryable' : 'not-retryable'}:reset=${Number.isFinite(c.resetAt) ? c.resetAt : 'unmeasured'}` };
+  return null;
+}
+
 /** One of Jarvis's own agents (agents.mjs), as a lane. Each run is its own lane: an end is final, so a continued
- *  run gets the next id and names the run before it. */
-export function agentView(a, outcome) {
+ *  run gets the next id and names the run before it. conditions: false rolls back to the old quota reading. */
+export function agentView(a, outcome, { conditions = true } = {}) {
   const run = Number(a.runs) > 1 ? Number(a.runs) : 1;
   const idOf = (n) => laneId('jarvis-agent', n > 1 ? `${a.id}.${n}` : a.id);
   const base = {
@@ -99,7 +111,11 @@ export function agentView(a, outcome) {
   // Its own "done" is a claim: the end is certain, what it achieved is not measured.
   if (state === 'done') return { ...base, end: { state: 'finished', evidence: 'agent=done', cls: 'unverified' }, endedAt };
   if (state === 'failed') {
-    const quota = classifyQuotaEvidence([String(a.reason ?? '')]);
+    if (conditions) {
+      const ce = conditionEnd(classifyCondition([String(a.reason ?? '')], { channel: 'reason', observedAt: endedAt }));
+      return { ...base, end: ce ? { ...ce, cls: 'measured' } : { state: 'failed', evidence: 'agent=failed', cls: 'measured' }, endedAt };
+    }
+    const quota = classifyQuotaEvidenceLegacy([String(a.reason ?? '')]);
     return { ...base, end: quota ? { state: 'quota-limited', evidence: `quota=${label(quota.subtype, 40)}`, cls: 'measured' } : { state: 'failed', evidence: 'agent=failed', cls: 'measured' }, endedAt };
   }
   // Stopped: by whom is on its record as a code (cut off by Jarvis closing, first). "stopped" alone: not on record.
@@ -111,11 +127,11 @@ export function agentView(a, outcome) {
  *  machine or time). writtenAt: when the file was last written, for an agent whose end is not in it.
  *  It is over whatever the file still says (nothing runs it), and it is history: nobody watched it end, so it is
  *  adopted and never announced. null when the file is not an agent's. */
-export function savedAgentView(a, dir, writtenAt) {
+export function savedAgentView(a, dir, writtenAt, { conditions = true } = {}) {
   if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !a.id.trim()) return null;
   // A file that still says "working": cut off, and nobody wrote that down. That it stopped is an inference.
   const cut = a.state === 'working' || a.state === 'waiting';
-  const v = agentView({ ...a, dir, ended: Number.isFinite(a.ended) ? a.ended : Number.isFinite(writtenAt) ? writtenAt : null, ask: null, ...(cut ? { interrupted: true } : {}) }, cut ? 'stopped' : undefined);
+  const v = agentView({ ...a, dir, ended: Number.isFinite(a.ended) ? a.ended : Number.isFinite(writtenAt) ? writtenAt : null, ask: null, ...(cut ? { interrupted: true } : {}) }, cut ? 'stopped' : undefined, { conditions });
   return v.end ? { ...v, end: cut ? { ...v.end, cls: 'inferred' } : v.end, history: true } : null;
 }
 
@@ -134,8 +150,15 @@ export function runView(id, r, { processStart = null, identity = null } = {}) {
   const status = `status=${label(r.rawStatus, 40)}`;
   const alive = (why) => ({ alive: true, ...(identity ? { identity } : {}), ...(why ? { why } : {}) });
   if (r.state === 'running') return { ...base, state: 'running', detail: alive() };
-  if (r.state === 'stale') return { ...base, state: 'stale-process', detail: alive('no-output') };
+  // Stale is measured lack of work now (agentmonitor.mjs), not an empty pipe; a run whose progress is not measured is running.
+  if (r.state === 'stale') return { ...base, state: 'stale-process', detail: alive(r.progressMeasured === false ? 'no-output' : 'no-progress') };
   if (r.state === 'quota' && r.active) return { ...base, state: 'blocked', detail: alive('quota') };
+  // A limit that passes by itself, met while the process lives: an observation, never an end.
+  if (r.state === 'throttled' && r.active) return { ...base, state: 'blocked', detail: alive(label(`throttled:${r.condition?.class ?? 'unknown'}`, 60)) };
+  if (!r.active && r.condition && (r.state === 'failed' || r.state === 'quota')) {
+    const ce = conditionEnd(r.condition);
+    if (ce) return { ...base, end: { ...ce, evidence: label(ce.evidence), cls: 'measured' }, endedAt };
+  }
   if (r.state === 'blocked' && (r.active || r.hasBlockedMarker)) return { ...base, state: 'blocked', detail: r.pidAlive ? alive(r.hasBlockedMarker ? 'marker' : 'needs-input') : { alive: false, why: r.hasBlockedMarker ? 'marker' : 'needs-input' } };
   // A DONE marker or an exit code is measured; a bare status field is someone's word.
   if (r.state === 'finished') return { ...base, end: { state: 'finished', evidence: r.hasDoneMarker ? 'marker=done' : exit === 0 ? 'exit=0' : status, cls: r.hasDoneMarker || exit === 0 ? 'measured' : 'unverified' }, endedAt };
@@ -187,7 +210,17 @@ export function createLanes({
   ledger, agentsManager = null, agentsDir = null, enabled = () => true, now = () => Date.now(), log = () => {}, userName = 'the user',
   home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), extraRunsDirs = [], sessionsDir = path.join(home, '.claude', 'sessions'),
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
+  // The agent monitor's evidence hub (evidencehub.mjs) and its settings switches: the same evidence and the same
+  // classifier as the monitor and the cards, so a lane and its card never say two things (3 Dec).
+  evidence = null, conditions = () => true, measuredStale = () => true,
+  // What each lane is for (purpose.mjs createPurposeRegistry), and its settings switch: a lane whose purpose is
+  // infrastructure or system ends on record like any other, and is counted instead of told (3 Dec). null: as before.
+  purposes = null, purposeClasses = () => true,
 } = {}) {
+  const flag = (f) => { try { return f() !== false; } catch { return true; } };
+  const purposeOn = () => !!purposes && flag(purposeClasses);
+  const purposeOf = (l) => { if (!purposeOn()) return null; try { return purposes.purposeOf(l); } catch (e) { failed('purpose', e); return null; } };
+  const quiet = (l) => QUIET_PURPOSES.includes(purposeOf(l)?.purpose);
   const agentopsScanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const say = (kind, data) => { try { log(kind, data); } catch { /* the log never breaks a request */ } };
   const failed = (what, e) => say('ledger_error', { what, error: one(e?.message ?? e, 160) });
@@ -222,7 +255,7 @@ export function createLanes({
       await Promise.resolve(agentsManager.loaded).catch(() => {});
       listed = agentsManager.list().filter((a) => a?.id);
     }
-    const views = listed.map((a) => agentView(a));
+    const views = listed.map((a) => agentView(a, undefined, { conditions: flag(conditions) }));
     if (!agentsDir || foldersRead) return { ok: true, views };
     // Every agent that ever worked left a folder, and the manager lists only the last 30 days of them. So once per
     // launch the folders themselves are read, and each agent that is neither listed nor on record is adopted as
@@ -241,7 +274,7 @@ export function createLanes({
       let a, writtenAt;
       try { a = JSON.parse(fs.readFileSync(file, 'utf8')); writtenAt = Math.trunc(fs.statSync(file).mtimeMs); } catch { continue; } // not an agent's folder
       if (mine.has(String(a?.id))) continue;
-      const v = savedAgentView(a, path.join(agentsDir, name), writtenAt);
+      const v = savedAgentView(a, path.join(agentsDir, name), writtenAt, { conditions: flag(conditions) });
       if (v && !st.lanes[v.id]) views.push(v);
     }
     foldersRead = true;
@@ -287,7 +320,10 @@ export function createLanes({
         const knownStart = ticksFor(pid) ?? (rec && rec.pid === pid && Number.isFinite(rec.startedAt) ? rec.startedAt : null);
         return who(pid, Number.isFinite(knownStart) ? { startedAt: knownStart } : { notAfter: writtenAt });
       };
-      const r = inspectExternalRun(runDir, meta, { now: now(), isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))) });
+      const t = now();
+      let extra = [];
+      try { extra = evidence?.externalChannels?.(runDir, meta, { now: t }) ?? []; } catch (e) { failed('evidence', e); }
+      const r = inspectExternalRun(runDir, meta, { now: t, isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))), evidence: extra, conditions: flag(conditions), measuredStale: flag(measuredStale) });
       if (!r) continue;
       const pid = Number(r.processId ?? r.runnerPid), w = Number.isInteger(pid) && pid > 0 ? as(pid) : null;
       views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: ticksFor(pid) ?? starts.get(pid) ?? null, identity: w } : {}));
@@ -335,6 +371,8 @@ export function createLanes({
     const evidence = label(v.end.evidence);
     if (!put({ actor: actorOf(v.source), type: 'lane.ended', project: l.where.project, ev: { class: v.end.cls, source: v.source, at: Number.isFinite(v.endedAt) ? Math.min(v.endedAt, t) : t }, data: { lane: v.id, state: v.end.state, evidence } })) return;
     c.ended++;
+    // A tool's own background lane (its purpose, purpose.mjs): on record like any other, counted, never told alone.
+    if (notify && quiet(l)) { c.quiet = (c.quiet ?? 0) + 1; notify = false; }
     if (notify && isNews({ ...v, end: { ...v.end, evidence } })) {
       const fp = fingerprint(v.end.state, evidence);
       if (put({ actor: actorOf(v.source), type: 'notify.queued', project: l.where.project, lane: v.id, ev: { class: v.end.cls, source: v.source, at: t }, data: { key: notifyKey(v.id, v.end.state, fp), kind: v.end.state, lane: v.id, subject: l.title, fingerprint: fp } })) c.queued++;
@@ -403,7 +441,9 @@ export function createLanes({
   // ---------- the cycle ----------
   let running = null, lastCycleAt = 0;
   async function cycle() {
-    const t0 = Date.now(), c = { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, errors: [] };
+    const t0 = Date.now(), c = { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, quiet: 0, failed: 0, errors: [] };
+    // The registered folders as they are now (what is installed, and the operator's edits), before any end is judged.
+    if (purposeOn()) { try { purposes.refresh?.(); } catch (e) { failed('purpose registry', e); } }
     const start = read();
     starts = new Map();
     if (start) {
@@ -426,6 +466,7 @@ export function createLanes({
     lastCycleAt = now();
     const out = { ...c, ms: Date.now() - t0 };
     if (!out.errors.length) delete out.errors;
+    if (!out.quiet) delete out.quiet;
     if (c.registered || c.adopted || c.observed || c.same || c.ended) { try { await ledger.saveSnapshot(); } catch (e) { failed('snapshot', e); } }
     say('ledger_lanes', out);
     return out;
@@ -439,7 +480,7 @@ export function createLanes({
   // ---------- the agents' own start and finish (agents.mjs calls these) ----------
   const hook = (a, outcome) => {
     if (!on() || !a?.id) return;
-    try { see(agentView(a, outcome), { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0 }, { live: true }); } catch (e) { failed('hook', e); }
+    try { see(agentView(a, outcome, { conditions: flag(conditions) }), { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0 }, { live: true }); } catch (e) { failed('hook', e); }
   };
   /** An agent started (or was prepared and waits for its Start). */
   const laneStarted = (agent) => hook(agent);
@@ -610,10 +651,20 @@ export function createLanes({
   function oneLane(st, l, t, proc) {
     const L = [`LANE ${l.id} "${l.title}"`, `Kind: ${l.kind}${l.engine ? `, ${l.engine}` : ''}${l.model ? `, model ${l.model}` : ''}; launched by ${l.launchedBy}${l.adopted ? `; adopted from ${l.adoptedFrom} (history: nobody measured it while it ran)` : ''}`,
       `Where: ${l.where.dir}${l.where.project && st.projects[l.where.project] ? ` (project ${st.projects[l.where.project].name})` : ' (no tracked project)'}`, line(st, l, t).slice(2)];
+    const p = purposeOf(l);
+    if (p) L.push(`Purpose: ${p.purpose} (${p.root ? `under ${p.root.path}${p.root.owner ? `, ${p.root.owner}` : ''}, ${p.root.source}` : p.why})${QUIET_PURPOSES.includes(p.purpose) ? '; its end is counted, not told' : ''}`);
     if (l.process) L.push(`Process: pid ${l.process.pid}${l.ended || !proc ? '' : `, ${PROCESS_SAYS[proc]}`}`);
     if (l.parent) L.push(`Continues: ${l.parent}`);
     L.push(NOT_MEASURED);
     return L.join('\n');
+  }
+  // The background lanes as one line: how many work now and ended in the last day, and under which folders (whose).
+  function backgroundLine(bg, t) {
+    const working = bg.filter((l) => !l.ended).length, recent = bg.filter((l) => l.ended && t - l.ended.at < DAY_MS).length;
+    const at = new Map();
+    for (const l of bg) { const r = purposeOf(l)?.root; const k = r ? `${r.path}${r.owner ? ` (${r.owner})` : ''}` : '(no folder)'; at.set(k, (at.get(k) ?? 0) + 1); }
+    const where = [...at].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k).join('; ');
+    return `Tools' own background sessions (not news): ${[working ? `${working} working` : '', `${recent} ended in the last day`].filter(Boolean).join(', ')}, under ${where}. ${bg.length} on record in all; lane_status with one's id shows it. The folders are in infrastructure-roots.json in Jarvis's Data folder, yours to edit.`;
   }
   /** The view of one lane (its id, an agent's id, a run or session id) or of all of them, grouped by state. It looks
    *  again first unless it looked in the last minute; refresh: true always looks, false never does. */
@@ -632,7 +683,9 @@ export function createLanes({
       return oneLane(st, l, t, proc);
     }
     if (!all.length) return `No lane is on record yet. One goes on record when an agent starts, an AgentOps run or a Claude Code session is found, or one is prepared.`;
-    const open = all.filter((l) => !l.ended), ended = all.filter((l) => l.ended).sort((a, b) => b.ended.at - a.ended.at);
+    // Tools' own background lanes (purpose.mjs) are one count per folder, not a list that pushes the rest out.
+    const bg = all.filter(quiet), mine = bg.length ? all.filter((l) => !bg.includes(l)) : all;
+    const open = mine.filter((l) => !l.ended), ended = mine.filter((l) => l.ended).sort((a, b) => b.ended.at - a.ended.at);
     const recent = ended.filter((l) => t - l.ended.at < DAY_MS), earlier = ended.length - recent.length;
     const L = [`LANES (the ledger; looked at ${ago(Math.max(0, t - lastCycleAt))})`];
     const group = (title, list) => { if (list.length) L.push(`${title}:`, ...list.slice(0, 20).map((l) => line(st, l, t)), ...(list.length > 20 ? [`- and ${list.length - 20} more`] : [])); };
@@ -640,6 +693,7 @@ export function createLanes({
     group('Waiting or blocked', open.filter((l) => STUCK.includes(l.state)));
     group('Ended in the last day', recent);
     if (earlier) L.push(`Earlier: ${earlier} more ended lane${earlier === 1 ? '' : 's'} on record.`);
+    if (bg.length) L.push(backgroundLine(bg, t));
     const wired = Object.values(st.items).filter((i) => !i.closed && i.lanes.length);
     if (wired.length) L.push('Items with lanes:', ...wired.slice(0, 12).map((i) => `- "${i.title}" (${i.status}): ${i.lanes.map((id) => `${id} ${st.lanes[id]?.state ?? 'unknown'}`).join(', ')}`));
     L.push(NOT_MEASURED);
@@ -649,12 +703,15 @@ export function createLanes({
   function liveLine() {
     if (!on()) return '';
     try {
-      const st = ledger.state(), t = now(), all = Object.values(st.lanes);
+      const st = ledger.state(), t = now(), every = Object.values(st.lanes);
+      const bg = every.filter(quiet), all = bg.length ? every.filter((l) => !bg.includes(l)) : every;
       const open = all.filter((l) => !l.ended), recent = all.filter((l) => l.ended && t - l.ended.at < DAY_MS);
-      if (!open.length && !recent.length) return '';
+      const bgRecent = bg.filter((l) => l.ended && t - l.ended.at < DAY_MS).length, bgOpen = bg.filter((l) => !l.ended).length;
+      if (!open.length && !recent.length && !bgRecent && !bgOpen) return '';
       const tally = (list, of) => { const n = {}; for (const l of list) n[of(l)] = (n[of(l)] ?? 0) + 1; return Object.entries(n).map(([k, v]) => `${v} ${k}`).join(', '); };
       const untold = recent.filter((l) => toldOf(st, l) === 'not told yet').length;
-      return `- Lanes on record (the ledger; lane_status gives the full view): ${tally(open, (l) => l.state) || 'none working'}${recent.length ? `; ended in the last day: ${tally(recent, (l) => l.ended.state)}${untold ? ` (${untold} not told yet)` : ''}` : ''}.`;
+      const back = bgRecent || bgOpen ? `; tools' own background sessions: ${[bgOpen ? `${bgOpen} working` : '', bgRecent ? `${bgRecent} ended` : ''].filter(Boolean).join(', ')} (not news)` : '';
+      return `- Lanes on record (the ledger; lane_status gives the full view): ${tally(open, (l) => l.state) || 'none working'}${recent.length ? `; ended in the last day: ${tally(recent, (l) => l.ended.state)}${untold ? ` (${untold} not told yet)` : ''}` : ''}${back}.`;
     } catch { return ''; }
   }
 

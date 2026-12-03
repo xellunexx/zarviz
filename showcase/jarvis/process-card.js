@@ -28,6 +28,7 @@
     blocked: 'Blocked',
     stale: 'Stale',
     quota: 'Quota / Limit',
+    throttled: 'Throttled (passes by itself)',
     finished: 'Finished',
     failed: 'Failed',
     stopped: 'Stopped',
@@ -36,7 +37,18 @@
   function stateLabel(agent) {
     if (!agent) return 'Unknown';
     if (agent.attentionKind === 'timeout') return 'Timed out';
+    if (agent.state === 'failed' && agent.retryable) return 'Failed · retryable';
     return STATE_LABELS[agent.state] || String(agent.state || 'Unknown');
+  }
+
+  /** A local clock time, HH:MM, for when a limit resets. */
+  const clock = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  /** Usage in a few words: turns and tokens, and whether every turn's usage was reported. */
+  function usageText(u) {
+    if (!u || u.completeness === 'none-yet') return '';
+    if (u.completeness === 'unmeasured') return 'usage: not measured';
+    const k = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : String(n));
+    return `turns ${u.turns} · in ${k(u.in)} · out ${k(u.out)}${u.completeness === 'partial' ? ` · ${u.unmeasuredTurns} turn${u.unmeasuredTurns === 1 ? '' : 's'} unmeasured` : ''}`;
   }
 
   /** Painted red: it failed, or it timed out. */
@@ -69,12 +81,18 @@
     }
     if (a.model) chips.push({ text: `model: ${a.model}${a.effort ? ` ${a.effort}` : ''}` });
     if (a.exitCode != null) chips.push({ text: `exit: ${a.exitCode}` });
+    // Turns and tokens as measured (agents.mjs), or plainly that they were not.
+    const used = usageText(a.usage);
+    if (used) chips.push({ text: used, ...(a.usage.completeness === 'partial' ? { title: 'A turn ended without the provider reporting its usage' } : {}) });
     if (a.projectDir) chips.push({ text: String(a.projectDir), title: String(a.projectDir) });
 
     const lines = [];
     if (a.askQuestion) lines.push(`Question: ${a.askQuestion}`);
     else if (a.evidence && a.evidence !== a.latestActivity) lines.push(`Evidence: ${a.evidence}`);
     if (a.latestActivity) lines.push(`Latest: ${a.latestActivity}`);
+    if (a.retriedAs) lines.push(`Retried as ${a.retriedAs}`);
+    else if (a.retryNote) lines.push(`Retry: ${a.retryNote}`);
+    else if (a.retryable && !a.canRetry) lines.push(`Retryable${a.retryAt ? ` after ${clock(a.retryAt)}` : ''}: ask Jarvis to run it again`);
     const stderrTail = (a.stderrTail || []).slice(-4);
     const stdoutTail = (a.stdoutTail || []).slice(-5);
     if (stderrTail.length) lines.push('--- stderr ---', ...stderrTail);
@@ -84,6 +102,8 @@
     if ((a.unreadEventIds?.length ?? 0) > 0) all.push('ack');
     if (a.canAnswer) all.push('allow', 'deny');
     if (a.canStop) all.push('stop');
+    // Only the operator's own press relaunches it, never by itself (it would spend the same limited pool).
+    if (a.canRetry) all.push('retry');
     if (a.canOpenFolder) all.push('folder');
     if (a.source === 'external' && dashboard) all.push('dashboard');
     all.push('copy');
@@ -100,6 +120,8 @@
       actions: all.filter((k) => !out.includes(k)),
       external: a.source === 'external',
       stopLabel: armed ? 'Confirm stop' : 'Stop',
+      retryLabel: a.retryReady || !a.retryAt ? 'Retry now' : `Retry at ${clock(a.retryAt)}`,
+      retryReady: !!a.retryReady,
     };
   }
 
@@ -229,7 +251,7 @@
     const elapsedNow = () => (ctx.elapsedMs ? ctx.elapsedMs(a) : null);
     const m = model(a, { host: ctx.host, dashboard: !!ctx.dashboard, elapsedMs: elapsedNow(), armed: st.armed });
     // A button that was pressed is drawn again with the next picture, as it always was: it does not stay switched off.
-    const sig = JSON.stringify([m.id, m.title, m.chips, m.evidence, m.actions, m.stopLabel, ctx.host ?? 'box']);
+    const sig = JSON.stringify([m.id, m.title, m.chips, m.evidence, m.actions, m.stopLabel, m.retryLabel, m.retryReady, ctx.host ?? 'box']);
     if (sig === st.sig && !st.pressed) {
       if (st.elapsedEl) st.elapsedEl.textContent = m.elapsed;
       return;
@@ -288,6 +310,12 @@
       allowB.addEventListener('click', answer(true));
       denyB.addEventListener('click', answer(false));
       acts.append(allowB, denyB);
+    }
+    if (has('retry')) {
+      const retryB = button('primary pcard-retry', m.retryLabel, m.retryReady ? `Launch ${m.name} again` : `${m.name} can be retried once its limit resets`);
+      retryB.disabled = !m.retryReady;
+      retryB.addEventListener('click', (e) => { e.stopPropagation(); retryB.disabled = true; st.pressed = true; send({ type: 'agent_monitor_retry', id: a.id }); });
+      acts.append(retryB);
     }
     if (has('stop')) {
       // Stop asks first: the first press arms it (Confirm stop), the second stops; 4 s puts it back.

@@ -27,6 +27,7 @@
     stale: 'STALE',
     timeout: 'TIMEOUT',
     quota: 'QUOTA',
+    throttled: 'THROTTLED',
   };
 
   const SEVERITY_RANK = { error: 3, warn: 2, info: 1 };
@@ -432,7 +433,7 @@
   function dotClassFor(agent, unreadCount = 0) {
     if (!agent) return unreadCount > 0 ? 'agb-dot warn' : 'agb-dot idle';
     if (isRed(agent)) return 'agb-dot err';
-    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota') return 'agb-dot warn';
+    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota' || agent.state === 'throttled') return 'agb-dot warn';
     if (agent.state === 'finished') return (agent.unreadEventIds?.length ?? 0) > 0 ? 'agb-dot ok blink' : 'agb-dot ok';
     if (agent.active) return 'agb-dot';
     return 'agb-dot idle';
@@ -441,7 +442,7 @@
   function pillClassFor(agent) {
     if (!agent) return 'agb-pill idle';
     if (isRed(agent)) return 'agb-pill err';
-    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota') return 'agb-pill warn';
+    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota' || agent.state === 'throttled') return 'agb-pill warn';
     if (agent.state === 'finished') return 'agb-pill ok';
     if (agent.active) return 'agb-pill';
     return 'agb-pill idle';

@@ -11,11 +11,14 @@ import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, KEEP_WARM_EVERY_MIN, KEEP_WARM_FOR_MIN, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, keepWarmMs, probeDevin, resolveDevin } from './devin.mjs';
-import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
+import { READ_ONLY_REASON, SAFE, setShellTokenizer, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createSelfEditGate, scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
 import { createAgentMonitor } from './agentmonitor.mjs';
+import { createEvidenceHub } from './evidencehub.mjs';
+import { claudePluginRoots, createPurposeRegistry } from './purpose.mjs';
+import { takeCommittedAfterAbortText } from './launchcommits.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
@@ -861,7 +864,59 @@ const AGENTOPS_EXTRA_RUNS_DIRS = LEGACY_AGENTOPS_RUNS_DIR && path.resolve(LEGACY
   ? [LEGACY_AGENTOPS_RUNS_DIR]
   : [];
 let agentMonitorTimer = null;
+// The orchestration repair's switches (3 Dec), each on unless settings.json says "orchestrationRepair": { "<name>": false }:
+// providerConditions (limits told apart by class), measuredStale (stale only on measured lack of work), postLaunchGate
+// (after a launch only work-doing tools are refused, by capability), shellTokenizer (commands parsed by dialect),
+// purposeClasses (tools' own background sessions counted, not told one by one).
+// Turning one off restores the behavior from before, for rollback.
+const repairOn = (name) => config.orchestrationRepair?.[name] !== false;
+// What each lane is for (purpose.mjs): the folders that hold tools' own background work, found from the Claude Code
+// plugins installed here and kept in a file in Jarvis's Data folder that the operator edits (their edits stand).
+const purposes = createPurposeRegistry({ file: path.join(DATA_DIR, 'infrastructure-roots.json'), adapters: [() => claudePluginRoots({ home: HOME })], log: (kind, data) => logLine(kind, data) });
+// Commands parsed by dialect (safety.mjs): cmd /c classified as its own command line, Windows devices not files.
+setShellTokenizer(() => repairOn('shellTokenizer'));
+/**
+ * The card's Retry on an external run that ended on a limit that passes by itself (a burst rate limit, an overload).
+ * Never automatic (it spends the same limited pool): only this press of the operator's own, once the limit has reset,
+ * once per run, and through exactly the gates a launch from the chat passes (the master switch, the approved policy,
+ * the folder and safety checks in agentpolicy.mjs). A launch that would need a boundary confirmation is not made here:
+ * the card says to ask in the chat. Every outcome is logged and shown on the card.
+ */
+async function retryExternalRun(id) {
+  const refuse = (reason) => { agentMonitor.noteRetry(id, reason); logLine('agent_monitor_retry', { id, ok: false, reason: reason.slice(0, 160) }); agentMonitor.poll({ forceEmit: true }); };
+  const row = agentMonitor.inspectAgent(id);
+  if (!row || row.source !== 'external' || !row.runDir) return refuse('No such external run.');
+  const prior = agentMonitor.retriedAs(id);
+  if (prior) return refuse(`Already retried as ${prior}.`);
+  if (!row.canRetry) return refuse('This run did not end on a limit that passes by itself, so it is not retried from here.');
+  if (Number.isFinite(row.retryAt) && Date.now() < row.retryAt) return refuse(`The limit resets at ${new Date(row.retryAt).toLocaleTimeString()}; retry after that.`);
+  if (!config.allowActions) return refuse('File edits and commands are switched off, so nothing is launched.');
+  if (!agentOps.availability().ok || !agentOps.ownsRunDir(row.runDir)) return refuse("This run was not launched by Jarvis's AgentOps, so it is not relaunched from here.");
+  let meta, prompt;
+  try {
+    meta = JSON.parse(await fs.readFile(path.join(row.runDir, 'run.json'), 'utf8'));
+    // The run's own copy of its prompt, inside its run folder only.
+    const promptFile = path.resolve(row.runDir, 'prompt.txt');
+    prompt = await fs.readFile(promptFile, 'utf8');
+  } catch (e) { return refuse(`Its prompt could not be read (${String(e?.message ?? e).slice(0, 80)}).`); }
+  if (!prompt.trim() || prompt.length > 64_000) return refuse('Its prompt is empty or too long to launch again.');
+  const auth = agentPolicies.authorizeLaunch({ id: String(meta.agent ?? ''), cwd: String(meta.projectDir ?? ''), prompt, readOnly: lockedDirs(), actor: 'operator-card-retry' });
+  if (auth.confirmRequired) return refuse(`It needs a boundary confirmation (${auth.reason}): ask for it in the chat.`);
+  if (!auth.ok) return refuse(`Blocked for safety: ${auth.reason}`);
+  const launched = await agentOps.launch({ agentId: auth.policy.id, cwd: auth.resolvedCwd, prompt, launchId: auth.launchId });
+  agentPolicies.recordLaunchResult({ launchId: auth.launchId, id: auth.policy.id, actor: 'operator-card-retry', ok: !!launched.ok, exitCode: launched.ok ? 0 : (launched.exitCode ?? 1), durationMs: 0, error: launched.ok ? null : launched.error });
+  if (!launched.ok) return refuse(`The relaunch failed: ${String(launched.error ?? 'unknown').slice(0, 120)}`);
+  agentMonitor.markRetried(id, launched.runId);
+  logLine('agent_monitor_retry', { id, ok: true, as: launched.runId });
+  agentMonitor.poll({ forceEmit: true });
+}
+
+// A vendor's own logs as evidence of a run's work, one hub for the monitor and the lane registry alike.
+const evidenceHub = createEvidenceHub({ log: (kind, data) => logLine(kind, data) });
 const agentMonitor = createAgentMonitor({
+  evidence: evidenceHub,
+  conditions: () => repairOn('providerConditions'),
+  measuredStale: () => repairOn('measuredStale'),
   runsDir: AGENTOPS_RUNS_DIR,
   extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS,
   agentOpsRoot: LEGACY_AGENTOPS_ROOT,
@@ -977,7 +1032,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false, evidence: evidenceHub, conditions: () => repairOn('providerConditions'), measuredStale: () => repairOn('measuredStale'), purposes, purposeClasses: () => repairOn('purposeClasses') });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.
@@ -1005,7 +1060,7 @@ const sinks = createMemorySinks({
   ask: async (o) => oneShot({ ...(await sideRoute()), ...o }), log: (kind, data) => logLine(kind, data), onChange: () => { if (panelOpen) panel(); },
 });
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
-holdAfterLaunch(tools, () => requestNo);
+holdAfterLaunch(tools, () => requestNo, { gate: () => repairOn('postLaunchGate'), mcpReadOnly: (server, tool) => mcp.readOnlyHint(server, tool) });
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
 guardTools(tools, { log: (kind, data) => logLine(kind, data), request: () => requestNo, goals: true });
 // A new request: Classic starts one per message, a Live call one per turn of theirs. Per-turn Allows, screenshot and
@@ -1169,11 +1224,13 @@ const livePrompt = (context = '', { live = false } = {}) => {
   if (!live) lastFactIds = facts.map((f) => f.id);
   const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), monitored = agentMonitor.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText(), linkedTools = mcp.toolIndexText();
   const approvedPolicies = agentPolicies.promptSummary();
+  // Launches that went out although their request was cancelled (launchcommits.mjs): told once, here.
+  const committed = takeCommittedAfterAbortText();
   const se = selfEditGate.status();
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const policyLine = approvedPolicies ? `\n- Approved local agent CLI policies (run_agent_policy runs routine local launches without re-asking; agent_policy manages via trusted approval):\n${approvedPolicies}` : '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${frontRead && !live ? `${frontRead}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${frontRead && !live ? `${frontRead}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${committed ? `- ${committed}\n` : ''}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
@@ -3807,6 +3864,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     agentMonitor.acknowledge({ id: m.id ? String(m.id) : null, agentId: m.agentId ? String(m.agentId) : null, all: m.all === true });
   } else if (m.type === 'agent_monitor_refresh') {
     agentMonitor.poll({ forceEmit: true });
+  } else if (m.type === 'agent_monitor_retry') {
+    // The operator's own press on a card (operator decision, 3 Dec): never sent by the model.
+    retryExternalRun(String(m.id ?? '')).catch((e) => logLine('agent_monitor_retry', { id: String(m.id ?? ''), ok: false, reason: String(e?.message ?? e).slice(0, 160) }));
   } else if (m.type === 'agent_monitor_open') {
     const reqKind = String(m.kind ?? '');
     const resolved = agentMonitor.resolveOpenTarget({ kind: reqKind, id: m.id ? String(m.id) : null });

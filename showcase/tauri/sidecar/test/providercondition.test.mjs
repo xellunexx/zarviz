@@ -1,0 +1,107 @@
+// Provider conditions (providercondition.mjs): classes kept apart, structured vendor fields first, reset times anchored
+// to when the line was written, and currentness. The fixtures are tonight's (3 Dec 2026) measured texts.
+// Run: npm test
+import assert from 'node:assert/strict';
+import { classifyCondition, conditionStatus, describeCondition, isCurrent, legacySubtype, parseResetAt, proseClass } from '../providercondition.mjs';
+
+const S = 1000, MIN = 60_000;
+// v9rpb's stderr.log, written 2026-12-03T07:35:39Z (its mtime).
+const V9RPB_STDERR = 'Error: Agent error: Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 21 seconds (at 07:37 UTC).: {\n  "cognition.ai/errorKind": "unavailable",\n  "cognition.ai/retryable": true\n}\n';
+const V9RPB_AT = Date.parse('2026-12-03T07:35:39Z');
+
+// 1. Tonight's burst limit: a burst, retryable on the vendor's word, reset ~21 s after it was written, never quota.
+{
+  const c = classifyCondition(V9RPB_STDERR, { channel: 'log', observedAt: V9RPB_AT });
+  assert.ok(c, 'classified');
+  assert.equal(c.class, 'burst_rate_limit');
+  assert.equal(c.retryable, true);
+  assert.equal(c.retryableSource, 'vendor');
+  assert.equal(c.source, 'vendor-json');
+  assert.equal(c.vendorKind, 'unavailable');
+  assert.equal(c.resetAt, V9RPB_AT + 21 * S, 'reset is measured from observedAt');
+  assert.equal(c.resetBasis, 'relative');
+  assert.equal(c.resetAtStated, Date.parse('2026-12-03T07:37:00Z'), 'the stated UTC clock time is kept beside it');
+  assert.equal(legacySubtype(c), 'rate_limit');
+  // The same text read later (the monitor's scan time) still resets 21 s after it was written, not after the scan.
+  const later = classifyCondition(V9RPB_STDERR, { channel: 'log', observedAt: V9RPB_AT });
+  assert.equal(later.resetAt, c.resetAt);
+}
+
+// 2. The same text as a failure reason (an internal agent's "Devin stopped: …"), and the other measured variants.
+for (const [text, secs] of [
+  ['Devin stopped: Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 13 seconds (at 07:37 UTC).', 13],
+  ['Devin stopped: Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 1 minute (at 07:38 UTC).', 60],
+  ['Error: Agent error: Reached free model rate limit. Your limit will reset in 59 seconds (at 07:38 UTC).', 59],
+]) {
+  const c = classifyCondition(text, { channel: 'reason', observedAt: V9RPB_AT });
+  assert.equal(c.class, 'burst_rate_limit', text);
+  assert.equal(c.resetAt, V9RPB_AT + secs * S, text);
+  assert.equal(c.retryable, true);
+}
+
+// 3. Classes kept apart.
+const cls = (t, o = {}) => classifyCondition(t, { channel: 'reason', observedAt: V9RPB_AT, ...o })?.class ?? null;
+assert.equal(cls('Error: You have exceeded your current quota, please check your plan and billing details (insufficient_quota)'), 'hard_quota');
+assert.equal(cls('API failed with 402 Payment Required: credit balance is too low'), 'hard_quota');
+assert.equal(cls('Usage limit reached; try again in 15 minutes'), 'hard_quota');
+assert.equal(cls('You have hit your daily rate limit'), 'hard_quota', 'a limit over a day is not a burst');
+assert.equal(cls('HTTP 429 Too Many Requests: slow down'), 'burst_rate_limit');
+assert.equal(cls('Rate limit exceeded for tokens per minute (TPM). Retry-After: 45'), 'burst_rate_limit');
+assert.equal(cls('anthropic overloaded_error 529 overloaded'), 'capacity_overload');
+assert.equal(cls('401 Unauthorized: invalid api key'), 'auth');
+assert.equal(cls('model_not_found: no such model'), 'model_unavailable');
+assert.equal(cls('Devin stopped: The model ended its turn without a response. Send a message to continue.'), 'platform_stall');
+assert.equal(cls('connect ECONNREFUSED 127.0.0.1:11434'), 'network');
+assert.equal(cls('Upgrade to Max for higher limits'), null, 'an upsell line alone is no condition');
+assert.equal(cls('Exit code 1: }'), null, 'a bare exit is not a provider condition');
+assert.equal(cls('{"error":{"code":"x","retryable":true}}'), 'vendor_unknown', 'only a vendor retryable flag: a provider condition of unknown kind');
+// Burst wording with hard-quota upsell: still a burst. Billing wording: hard, whatever else is said.
+assert.equal(cls('429 quota exceeded for requests per minute'), 'burst_rate_limit');
+assert.equal(cls('429 You exceeded your current quota, please check your plan and billing details'), 'hard_quota');
+
+// 4. Log lines: an agent's narrative is work, not a provider condition; a line with an error's marks is.
+assert.equal(classifyCondition('Reporting the proven quota mechanism', { channel: 'log' }), null, "an agent's own plan line (aqpk, 3 Dec) is not evidence");
+assert.equal(classifyCondition('Found a rate limit bypass in /api/login (lane02 finding)', { channel: 'log' }), null);
+assert.equal(classifyCondition('✓ quota tests: passed\nAll 42 tests green', { channel: 'log' }), null);
+assert.equal(classifyCondition('WARN provider returned HTTP 429 Too Many Requests; rate limit exceeded, retry-after: 60', { channel: 'log', observedAt: V9RPB_AT }).resetAt, V9RPB_AT + 60 * S);
+assert.equal(classifyCondition('google.api_core.exceptions.ResourceExhausted: 429 RESOURCE_EXHAUSTED quota exceeded', { channel: 'log' }).class, 'burst_rate_limit');
+
+// 5. Reset parsing: relative units, absolute UTC, ISO, local clock, header, unanchored, nothing.
+const at0 = Date.parse('2026-12-03T07:35:39Z');
+assert.equal(parseResetAt('reset in 21 seconds', { observedAt: at0 }).at, at0 + 21 * S);
+assert.equal(parseResetAt('try again in 1.5s', { observedAt: at0 }).at, at0 + 1500);
+assert.equal(parseResetAt('try again in 20 minutes', { observedAt: at0 }).at, at0 + 20 * MIN);
+assert.equal(parseResetAt('resets in 2 hours', { observedAt: at0 }).at, at0 + 120 * MIN);
+assert.equal(parseResetAt('resets in 1 hour and 30 minutes', { observedAt: at0 }).at, at0 + 90 * MIN);
+assert.equal(parseResetAt('Retry-After: 45', { observedAt: at0 }).at, at0 + 45 * S);
+assert.equal(parseResetAt('limit lifts at 07:37 UTC', { observedAt: at0 }).at, Date.parse('2026-12-03T07:37:00Z'));
+assert.equal(parseResetAt('limit lifts at 07:37 UTC', { observedAt: at0 }).basis, 'absolute-utc');
+assert.equal(parseResetAt('resets at 00:05 UTC', { observedAt: Date.parse('2026-12-03T23:58:00Z') }).at, Date.parse('2026-12-04T00:05:00Z'), 'nearest occurrence crosses midnight');
+assert.equal(parseResetAt('retry after 2026-12-03T08:00:00Z', { observedAt: at0 }).at, Date.parse('2026-12-03T08:00:00Z'));
+assert.equal(parseResetAt('x', { observedAt: at0, headers: { 'retry-after': '90' } }).at, at0 + 90 * S);
+assert.equal(parseResetAt('x', { observedAt: at0, headers: { get: (k) => (k === 'retry-after' ? '30' : null) } }).basis, 'header');
+assert.deepEqual(parseResetAt('reset in 21 seconds', {}), { at: null, stated: null, basis: 'unanchored' }, 'no observedAt: not measured, not invented');
+assert.deepEqual(parseResetAt('nothing useful here', { observedAt: at0 }), { at: null, stated: null, basis: null });
+{
+  const local = new Date(2026, 10, 16, 12, 0).getTime();
+  assert.equal(parseResetAt("You've hit your limit · resets 4pm", { observedAt: local }).at, new Date(2026, 10, 16, 16, 0).getTime());
+  assert.equal(parseResetAt('resets 1am', { observedAt: local }).at, new Date(2026, 10, 17, 1, 0).getTime());
+}
+assert.equal(classifyCondition('Usage limit reached', { channel: 'reason', observedAt: at0 }).resetAt, null, 'no reset said: null, never a default');
+
+// 6. Currentness: reset passed, newer work, unmeasured reset.
+{
+  const c = classifyCondition(V9RPB_STDERR, { channel: 'log', observedAt: V9RPB_AT });
+  assert.equal(conditionStatus(c, { now: V9RPB_AT + 5 * S }), 'current');
+  assert.equal(conditionStatus(c, { now: V9RPB_AT + 30 * S }), 'reset-passed');
+  assert.equal(conditionStatus(c, { now: V9RPB_AT + 5 * S, progressAt: V9RPB_AT + 1 * S }), 'current', 'within the clock tolerance is not newer');
+  assert.equal(conditionStatus(c, { now: V9RPB_AT + 5 * S, progressAt: V9RPB_AT + 4 * S }), 'superseded', 'later work clears it (aqpk class)');
+  assert.ok(isCurrent('current') && isCurrent('current-reset-unmeasured') && !isCurrent('superseded') && !isCurrent('reset-passed'));
+  const u = classifyCondition('429 Too Many Requests', { channel: 'reason', observedAt: V9RPB_AT });
+  assert.equal(conditionStatus(u, { now: V9RPB_AT + 3600 * S }), 'current-reset-unmeasured');
+  assert.match(describeCondition(c, { now: V9RPB_AT + 5 * S }), /rate-limited.*retryable \(the provider says so\).*resets ~07:36:00 UTC.*07:37 UTC/);
+  assert.match(describeCondition(u, { now: V9RPB_AT }), /reset time not measured/);
+}
+assert.equal(proseClass('Reached free model rate limit'), 'burst_rate_limit');
+
+console.log('providercondition tests: passed');

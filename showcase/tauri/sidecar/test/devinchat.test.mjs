@@ -202,6 +202,27 @@ const onboarding = fs.readFileSync(new URL('../../../onboarding/onboarding.js', 
 assert.match(onboarding, /devinCard\(d\)/);
 assert.match(onboarding, /send\(\{ type: 'ob_devin' \}\)/);
 
+// 3 Dec: the kept link served a rebuilt agent's tool calls under the signal of the agent that first made the link, so
+// once that agent's request was cut off, every later tool call started already cancelled (logged "aborted"; connection
+// calls refused in 0-2 ms). A rebuilt agent's tools run under its own, live, request.
+{
+  closeDevinChat();
+  const seen = [];
+  const sigTools = [{ name: 'probe', description: 'Probe', parameters: z.object({}), execute: async (_args, ctx) => { seen.push(!!ctx?.signal?.aborted); return 'probed'; } }];
+  const asIs = async (msgs) => msgs; // no live block after the request, so its last line is the call
+  const first = make({ tools: sigTools, transformContext: asIs, sessionKey: 'sig' });
+  const c1 = new AbortController();
+  await turn(first, 'Hello', c1.signal);
+  c1.abort(); // that request is cut off (a new message came)
+  // Settings changed: the agent is rebuilt with the same conversation (sidekick's makeAgent passes the session's
+  // messages), so the link is kept. With an empty history a fresh link would be made and the bug would not show.
+  const rebuilt = make({ tools: sigTools, transformContext: asIs, sessionKey: 'sig', priorMessages: first.getMessages().filter((m) => m.role !== 'system') });
+  const c2 = new AbortController();
+  const r2 = await turn(rebuilt, 'call probe {}', c2.signal);
+  assert.deepEqual(seen, [false], 'the tool ran under the live request, not the cut-off one');
+  assert.ok(!r2.events.some((e) => e.type === 'error'));
+}
+
 closeDevinChat();
 await new Promise((r) => setTimeout(r, 300));
 fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
