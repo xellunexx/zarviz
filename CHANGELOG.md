@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Speed work, built from `c841e19` and installed (3 Dec 2026, at the operator's word)
+- **Built** beside the running app, in a folder of its own (`git archive` of the commit; the main checkout's cargo
+  output copied in to save the Rust build): `TAURI_BUNDLES=nsis ./build.sh`, exit 0, 0 errors, 2.5 minutes;
+  `Jarvis_0.2.12_x64-setup.exe` 50,287,592 bytes, SHA-256 `bbddbc64cccfd8cc9bae2bb02deb1b6a25fca92679de9bb8dc64fbeebc4ba6d2`.
+  Its bundled sidecar holds every fix of this lane (eight of their phrases searched for, all there).
+- **Run headless before installing** (the built `sidekick.mjs` on its own Node 24.22.2, a temp profile, the real
+  Devin CLI, default settings): warm-up ok in 14.3 s; three questions answered in 2.0 to 3.4 s, each reading about
+  76,000 tokens from the cache (411 to 488 not); the note one minute after the first answer read 76,288 from the cache;
+  the next two notes were cancelled by a question 0.75 s in, and those questions went on in the same session with
+  no stall; nothing on stderr; one chat Devin for the whole run, none left running.
+- **Installed** once the operator had quit Jarvis (05:55:22 local) and nothing ran from its folder: the old install
+  was copied aside first (2,354 files, all but the speech model), the installer ran silently (exit 0, 5 s), and the
+  installed `jarvis.exe`, `jarvis-node.exe`, `jarvis-voice.exe`, `jarvis-hands.exe`, `sidecar\sidekick.mjs` and
+  `sidecar\agentrun.mjs` are the built ones (`jarvis.exe` differs only in the 3 bytes of Tauri's bundle-type marker,
+  NSS against UNK). Started through Explorer at 05:56:13; its log shows `start` on 0.2.12 and `devin/swe-2-1`.
+- **Seen in the operator's own use afterwards** (their log, 03:56 to 04:05 UTC): the first request after the start came
+  during the warm-up (8.0 s, 94,281 tokens read fresh), waited for it and went on that session, reading 94,208 tokens
+  from the cache and 6,736 not. The keep-warm tick at 03:57:41 found the typing bar open (opened at 03:57:14, sent
+  at 03:58:19) and sent nothing, as the review fix has it. A note itself is not seen yet: no gap between their
+  requests so far had a quiet minute.
+- This build also carries what `feat/cli-lanes-first-class` had beyond the build it replaced (that one was from
+  1 Dec, `7a077ad`): `bcd8a29`, `eaa4610`, `a26bf63`, `0c78d54`, `c8fc98d`, `2555def`, `e8d83a6`.
+
 ### Speed work, fixed after a review before installing (3 Dec 2026)
 A blind, read-only review of the whole speed diff (three reviewers by area, each finding then attacked by a fourth
 that tried to refute it) found five defects that held up and six smaller ones it did not check. Each fix below has a
