@@ -34,7 +34,7 @@ export const MAX_LINE_BYTES = 8192;
 export const CLASSES = ['measured', 'inferred', 'operator', 'unverified'];
 export const ACTORS = ['jarvis', 'operator', 'probe', 'agent', 'migration'];
 export const TYPES = ['project.declared', 'project.updated', 'project.archived', 'project.observed', 'project.probe_failed',
-  'item.opened', 'item.status', 'item.owner', 'item.closed', 'lane.registered', 'lane.observed', 'lane.ended', 'lane.adopted', 'notify.queued', 'notify.delivered'];
+  'item.opened', 'item.status', 'item.owner', 'item.closed', 'lane.registered', 'lane.observed', 'lane.ended', 'lane.adopted', 'lane.usage', 'notify.queued', 'notify.delivered'];
 // How long a look stays current, by where it came from. Git: 15 minutes for work that is going on. A registry of
 // processes (Jarvis's own agents, AgentOps runs, Claude Code sessions): two minutes.
 export const TTL_MS = { git: 15 * 60_000, 'jarvis-agents': 2 * 60_000, agentops: 2 * 60_000, 'claude-sessions': 2 * 60_000 };
@@ -165,6 +165,17 @@ function sliceTwoWhy(type, data, e) {
     if (data.detail.alive !== undefined && typeof data.detail.alive !== 'boolean') return 'alive must be true or false';
     if (data.detail.identity !== undefined && !IDENTITIES.includes(data.detail.identity)) return `identity must be one of ${IDENTITIES.join(', ')}`;
     if (data.detail.why !== undefined && !isId(data.detail.why, LABEL)) return 'why must be a short label';
+    return null;
+  }
+  // What a lane used in one turn: counts, and a coded label for who the turn was for. Never what was asked or said.
+  // The cost is in millionths of a dollar, as the tool itself reported it; null when it reported none (not measured).
+  if (type === 'lane.usage') {
+    const x = extra(data, ['lane', 'turns', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'costMicroUsd', 'for']);
+    if (x) return `a usage record has no "${x}": it holds counts, never what a lane said or read`;
+    if (!isId(data.lane, LANE_ID)) return LANE_WHY;
+    for (const k of ['turns', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite']) if (!isCount(data[k])) return `${k} must be a count`;
+    if (data.costMicroUsd !== null && !isCount(data.costMicroUsd)) return 'costMicroUsd must be a count (millionths of a dollar), or null when no cost was measured';
+    if (data.for !== null && !isId(data.for, LABEL)) return 'for must be a short label saying who the turn was for, or null';
     return null;
   }
   if (type === 'lane.ended') {
@@ -319,6 +330,15 @@ function applyLane(state, e) {
     if (l.ended) { if (l.ended.state !== d.state) reject(state, e, `that lane already ended as ${l.ended.state}: an end is final`); return state; }
     l.ended = { state: d.state, evidence: d.evidence, at: e.ev.at, class: e.ev.class, eventId: e.id };
     l.state = d.state; l.stateAt = e.ev.at;
+    return state;
+  }
+  // What it used only adds up. It stands after the end too: the last turn's record can arrive with the end, and a
+  // count changes nothing about how the lane went.
+  if (e.type === 'lane.usage') {
+    const u = (l.usage ??= { turns: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, costMicroUsd: 0, records: 0, at: null });
+    for (const k of ['turns', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite']) u[k] += d[k];
+    if (d.costMicroUsd != null) u.costMicroUsd += d.costMicroUsd;
+    u.records++; u.at = e.ev.at;
     return state;
   }
   // lane.observed. After the end: a look from before it that was written late is dropped; one from after it would

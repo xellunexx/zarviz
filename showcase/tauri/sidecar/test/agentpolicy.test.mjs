@@ -829,4 +829,42 @@ export default class FakePolicyWorker {
   console.log('agentpolicy (forked worker end-to-end): passed');
 }
 
+// ============================================================================
+// A policy for Claude Code never starts a process of its own: its launch goes to the Claude Code lane
+// (claudecode-lane.mjs), the one session Jarvis keeps. Everything before the launch is unchanged: the approved
+// policy, its digest, the folder gates. Any other policy launches as it always did.
+// ============================================================================
+{
+  const store = createAgentPolicyStore({ dataDir: DATA, home: HOME, operatorName: 'Operator' });
+  assert.ok(store.getPolicy('claude'), 'the approved Claude Code policy from above is still in the store');
+  const noop = async () => {};
+  const toLane = [], spawned = [];
+  const base = {
+    allowActions: () => true, readOnly: () => [], workdir: HOME, agentPolicies: store, allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: 'chat',
+    ui: () => {}, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Operator', ask: async () => null,
+    runPolicyLaunch: async (o) => { spawned.push(o.policyId); return { ok: true, exitCode: 0, signal: null, stdout: 'spawned', stderr: '', durationMs: 1 }; },
+  };
+  const withLane = createTools({ ...base, claudeLaneLaunch: async (o) => { toLane.push(o); return { ok: true, id: 'a1b2' }; } }).tools.find((t) => t.name === 'run_agent_policy');
+  const out = JSON.parse(await withLane.execute({ id: 'claude', cwd: PROJECT, prompt: 'Fix the build.' }));
+  assert.deepEqual(spawned, [], 'no process is started for a Claude Code policy');
+  assert.equal(toLane.length, 1);
+  assert.deepEqual([toLane[0].policy.id, toLane[0].prompt, path.resolve(toLane[0].cwd)], ['claude', 'Fix the build.', path.resolve(PROJECT)], 'the lane gets the prompt and the folder the launch was authorized for');
+  assert.deepEqual([out.launched, out.lane, out.agent], [true, 'claude-code', 'a1b2'], 'and the tool says where it went');
+  // A detached launch is the same thing: the lane, never the background runner.
+  await withLane.execute({ id: 'claude', cwd: PROJECT, prompt: 'And the tests.', detached: true });
+  assert.equal(toLane.length, 2);
+  assert.deepEqual(spawned, []);
+  // A dry run still only says what would run.
+  assert.equal(JSON.parse(await withLane.execute({ id: 'claude', cwd: PROJECT, prompt: 'x', dry_run: true })).dryRun, true);
+  assert.equal(toLane.length, 2);
+  // The lane says no: the launch failed, in words. Nothing is spawned in its place.
+  const refusing = createTools({ ...base, claudeLaneLaunch: async () => ({ ok: false, error: 'Claude Code is signed out.' }) }).tools.find((t) => t.name === 'run_agent_policy');
+  await assert.rejects(refusing.execute({ id: 'claude', cwd: PROJECT, prompt: 'Fix it.' }), /Claude Code lane: Claude Code is signed out\./);
+  assert.deepEqual(spawned, [], 'never a process as a way round the lane');
+  // With no lane to hand it to (the lane is switched off), the policy launches as before.
+  const without = createTools(base).tools.find((t) => t.name === 'run_agent_policy');
+  assert.equal(await without.execute({ id: 'claude', cwd: PROJECT, prompt: 'Fix the build.' }), 'spawned');
+  assert.deepEqual(spawned, ['claude']);
+}
+
 console.log('agentpolicy tests: passed');

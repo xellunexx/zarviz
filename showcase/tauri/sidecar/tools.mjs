@@ -266,7 +266,11 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+// A policy that runs Claude Code: by its route, or (one saved with no route) by its id or what it runs.
+const isClaudePolicy = (p) => p?.route === 'claude-cli' || p?.route === 'claude-lane'
+  || (!p?.route && (/^claude/i.test(String(p?.id ?? '')) || /(^|[\\/])claude(\.exe|\.cmd)?$/i.test(String(p?.executable ?? ''))));
+
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, claudeLaneLaunch = null, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1530,6 +1534,19 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             permissionProfile: auth.policy.permissionProfile,
             policyDigest: auth.policy.approval.policyDigest,
           }, null, 2);
+        }
+        // A policy for Claude Code never starts a process of its own (claudecode-lane.mjs): its prompt is a job on the one
+        // Claude Code session Jarvis keeps, in the folder this launch was just authorized for. Detached or not is the same
+        // there: it works in the background and reports back as agent news. With no lane to hand it to (claudeLaneLaunch
+        // is not given: the lane is switched off) it launches as every other policy does.
+        if (claudeLaneLaunch && isClaudePolicy(auth.policy)) {
+          const t0 = Date.now();
+          let r;
+          try { r = await claudeLaneLaunch({ policy: auth.policy, cwd: auth.resolvedCwd, prompt, launchId: auth.launchId, signal: ctx?.signal }); } catch (e) { r = { ok: false, error: String(e?.message ?? e) }; }
+          const why = r?.ok ? null : String(r?.error ?? 'the lane did not take it');
+          agentPolicies.recordLaunchResult({ launchId: auth.launchId, id: auth.policy.id, actor: policyActor, ok: !!r?.ok, exitCode: r?.ok ? 0 : 1, durationMs: Date.now() - t0, error: why });
+          if (!r?.ok) throw new Error(`Policy "${auth.policy.id}" launch ${auth.launchId} was not started on the Claude Code lane: ${why}`);
+          return JSON.stringify({ launched: true, lane: 'claude-code', launchId: auth.launchId, agent: r.id ?? null, note: 'It is a job on the one Claude Code session Jarvis keeps. Its result comes back as agent news.' }, null, 2);
         }
         // Detached background CLI lane through embedded AgentOps (mints run.json atomically under Windows job object).
         if (detached && agentOps?.availability?.().ok) {

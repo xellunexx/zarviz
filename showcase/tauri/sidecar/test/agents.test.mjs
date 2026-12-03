@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { AGENT_TYPES, SCREEN_TOOLS, agentNews, agentSystem, canNudge, checkFinish, createAgents, folderName, holdAfterLaunch, liveAgentsText, newsDesk, newsText, toolsFor, wantsAgent } from '../agents.mjs';
+import { z } from 'zod';
+import { AGENT_TYPES, LANE_ROUTES, SCREEN_TOOLS, agentNews, agentSystem, canNudge, checkFinish, claudeLanePolicy, cliRoute, createAgents, folderName, holdAfterLaunch, laneSystem, liveAgentsText, newsDesk, newsText, steersAfterTurn, toolsFor, wantsAgent } from '../agents.mjs';
 import { checkLink, checkOpen, checkRead, checkWrite } from '../safety.mjs';
 
 const day = new Date(2026, 10, 13, 14, 5);
@@ -532,6 +533,271 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   const op = await mgr.start({ subagent: 'operator', title: 'Set to Public', brief: 'In YouTube Studio, set the video to Public and save.' });
   assert.equal(op.type, 'operator', 'an operator started');
   assert.equal(op.sub, undefined, 'not a crew specialist');
+}
+
+// ---------- the Claude Code lane (claudecode-lane.mjs): every job bound for Claude Code is a turn of the one session ----------
+// The router: Claude Code is a route beside Codex and Devin, and it leads to the lane, never to a process per job.
+{
+  const off = { codexState: { ok: false, reason: 'no codex' }, devinState: { ok: false, reason: 'no devin' } };
+  assert.deepEqual(cliRoute({ provider: 'claude-code', model: 'opus' }, { ...off, claudeState: { ok: true } }), { provider: 'claude-code', model: 'opus', route: 'claude-lane', budget: 400_000 });
+  assert.equal(cliRoute({ provider: 'claude', model: '' }, { ...off, claudeState: { ok: true } }).route, 'claude-lane', '"claude" is the same route');
+  assert.throws(() => cliRoute({ provider: 'claude-code', model: 'opus' }, { ...off, claudeState: { ok: false, reason: 'Claude Code is signed out.' }, where: 'picked on the Subagents page' }), /signed out\. \(picked on the Subagents page\)/);
+  assert.throws(() => cliRoute({ provider: 'claude-code', model: 'opus' }, off), /lane/, 'with no word on the lane it says so: it never falls through to another route');
+  assert.equal(cliRoute({ provider: 'anthropic', model: 'm' }, { ...off, claudeState: { ok: true } }), null, 'an ordinary model is still nobody\'s CLI');
+  assert.ok(steersAfterTurn('claude-lane'), 'a message for a lane job waits for its turn to end');
+  assert.deepEqual([...LANE_ROUTES].sort(), ['claude-code', 'claude-lane', 'claude-own'], 'every route that ends at Claude Code goes to the lane');
+  // What an approved policy for the lane says: who, on what, how hard. Nothing in it starts a process.
+  const pol = claudeLanePolicy({ model: 'opus', effort: 'high' });
+  assert.deepEqual([pol.route, pol.provider, pol.model, pol.effort], ['claude-lane', 'anthropic', 'opus', 'high']);
+  assert.ok(!('fixedArgs' in pol) && !('executable' in pol), 'it carries no command line: it is never spawned');
+}
+{
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentlane-')));
+  const root = path.join(home, 'Jarvis'), proj = path.join(home, 'code', 'app');
+  fs.mkdirSync(proj, { recursive: true });
+  let T = new Date(2026, 10, 13, 14, 5).getTime();
+  const forks = [], events = [], built = [];
+  const fork = () => { const c = new EventEmitter(); Object.assign(c, { sent: [], connected: true, send(m) { c.sent.push(m); }, kill() {} }); forks.push(c); return c; };
+  // A stand-in for the lane: it keeps what it is given, and the test plays Claude Code.
+  const L = { items: [], interrupts: [], retired: null, resets: [], made: 0 };
+  L.enqueue = (o) => { let settle; const done = new Promise((r) => { settle = r; }); const id = 'q' + (L.items.length + 1); L.items.push({ ...o, id, settle }); return { id, done }; };
+  L.interrupt = (id) => { L.interrupts.push(id); const it = L.items.find((x) => x.id === id); it?.settle({ ok: false, aborted: true, error: 'Stopped.', usage: {} }); return !!it; };
+  L.view = () => ({ key: 'claude-code', state: 'busy', sessionId: 'abcd1234-0000-4000-8000-000000000000', incarnation: 1, pid: 4321, uptimeMs: 125_000, current: { id: 'q1', requestedBy: 'agent:x' }, queue: [{ id: 'q2' }, { id: 'q3' }],
+    usage: { turns: 4, inputTokens: 15_234, outputTokens: 2100, cacheRead: 0, cacheWrite: 0, costUsd: 0.31 }, rateLimit: L.rateLimit ?? null, lastError: null });
+  L.owned = () => ({ sessionId: 'abcd1234-0000-4000-8000-000000000000', incarnation: 1, pid: 4321, startedAt: 9, openedAt: 1, cwd: root, alive: true, state: 'busy' });
+  L.retire = (why) => { L.retired = why; return Promise.resolve(); };
+  L.reset = async (o) => { L.resets.push(o); };
+  L.subscribe = () => () => {};
+  let route = 'claude-code', words = 'do it', allow = true;
+  const config = {
+    model: async () => (route === 'api' ? { provider: 'openai', model: 'gpt', route: 'api' } : { provider: 'anthropic', model: 'claude-sonnet-5-5', route, cc: { executable: '/x/claude', env: {} } }),
+    allowActions: () => allow, userWords: () => words, userYes: () => true, claudeCode: async () => ({ executable: '/x/claude', loggedIn: true, version: '2.1.333' }), readOnly: () => [],
+  };
+  const tool = (name, execute) => ({ name, description: name, parameters: z.object({ path: z.string().optional() }), execute });
+  const mgr = createAgents({ fork, ui: (m) => events.push(m.e), config, root, userName: 'Ken', runner: '/x/agentrun.mjs', safety: { checkRead, checkWrite, checkOpen, checkLink }, home, now: () => T,
+    claudeLane: { get: () => { L.made++; return L; }, peek: () => (L.made ? L : null) },
+    laneWorkTools: async ({ a, io }) => { built.push({ id: a.id, type: a.type, access: a.access ?? null, project: a.project ?? null }); return [tool('write_file', async () => 'ok'), tool('run_command', async () => ((await io.ask('Run the build?')) ? 'ran' : 'refused'))]; } });
+  const until = async (ok, ms = 5000) => { for (const t0 = Date.now(); !ok() && Date.now() - t0 < ms;) await new Promise((r) => setTimeout(r, 20)); assert.ok(ok(), 'it happened in time'); };
+  const rowOf = (id) => events.filter((e) => e.agent?.id === id).at(-1)?.agent;
+  const usage = (i, o) => ({ turns: 1, inputTokens: i, outputTokens: o, cacheRead: 0, cacheWrite: 0, costUsd: 0.02 });
+
+  assert.equal(mgr.claudeLane(), null, 'no lane until there is work for it');
+  mgr.stopAll.length; // (closing with no lane is covered at the end)
+
+  // A job on a Claude model: no process of its own. It is a turn of the lane's session, with its own tools.
+  const a = await mgr.start({ type: 'maker', title: 'Poem', brief: 'Write a poem about rain.' });
+  await until(() => L.items.length === 1);
+  assert.equal(forks.length, 0, 'nothing was forked');
+  const ia = L.items[0];
+  assert.equal(ia.requestedBy, 'agent:' + a.id);
+  assert.equal(ia.persist, false, 'the manager has its own way back after a restart (interrupted, resume)');
+  assert.equal(ia.model, 'claude-sonnet-5-5', 'the model picked for it is set on the session');
+  assert.match(ia.text, /Write a poem about rain\./);
+  assert.ok(ia.text.includes(a.dir), 'what the job is and where it works ride in its turn: the session has many jobs');
+  assert.match(ia.text, /new job/i);
+  // Which tools a job has is said in its own turn, because it differs from job to job in the one session. (Measured
+  // live, 4 Dec 2026: told once, for the whole session, that its own tools were off, Claude Code did not use them
+  // in a run that had been given them.)
+  assert.match(ia.text, /For this job, use only the "gg" tools/);
+  assert.doesNotMatch(laneSystem('Ken'), /switched off/, 'the session is never told its own tools are off: that is true for some jobs only');
+  assert.match(laneSystem('Ken'), /each job says which tools it has/i);
+  assert.deepEqual(ia.tools.map((t) => t.name).sort(), ['finish', 'plan', 'run_command', 'write_file']);
+  assert.equal(mgr.get(a.id).model.route, 'claude-code');
+  // Waiting in the queue is not work: no clock runs, and it is not "stuck".
+  assert.match(rowOf(a.id).step, /waiting/i, 'its row says it is waiting for Claude Code');
+  T += 20 * 60_000; mgr.check();
+  assert.equal(mgr.get(a.id).state, 'working');
+  assert.equal(rowOf(a.id).workMs, 0, 'the wait is not counted as work');
+  assert.equal(mgr.get(a.id).lastEventAt, T, 'and the monitor is not left to call it stale: waiting its turn is not silence');
+  // Its turn comes.
+  ia.onStart();
+  await until(() => rowOf(a.id).step === '');
+  ia.onEvent({ type: 'tool_call_start', name: 'write_file' });
+  await ia.tools.find((t) => t.name === 'plan').execute({ now: 'Writing the poem' });
+  await until(() => rowOf(a.id).step === 'Writing the poem');
+  assert.equal(rowOf(a.id).tool, 'pen');
+  // A tool that needs a yes asks on the job's own row.
+  const asked = ia.tools.find((t) => t.name === 'run_command').execute({});
+  await until(() => mgr.get(a.id).state === 'waiting');
+  assert.equal(mgr.get(a.id).ask.question, 'Run the build?');
+  mgr.answer(a.id, true);
+  assert.equal(await asked, 'ran');
+  assert.equal(mgr.get(a.id).state, 'working');
+  fs.writeFileSync(path.join(a.dir, 'files', 'poem.md'), 'rain rain');
+  await ia.tools.find((t) => t.name === 'finish').execute({ outcome: 'Wrote the poem.', files: [{ path: 'files/poem.md', what: 'the poem' }] });
+  ia.onEvent({ type: 'turn_end', usage: { inputTokens: 100, outputTokens: 20 } });
+  assert.equal(await ia.followUp({ text: 'Done.' }), null, 'it finished: no more turns for it');
+  ia.settle({ ok: true, text: 'Done.', usage: usage(100, 20) });
+  await until(() => mgr.get(a.id).state === 'done');
+  assert.equal(mgr.get(a.id).result.outcome, 'Wrote the poem.');
+  assert.deepEqual(mgr.get(a.id).tokens, { in: 100, out: 20 });
+  assert.equal(forks.length, 0);
+
+  // No finish: it is reminded once, in a turn of its own before anyone else's; then its last words are the result.
+  const b = await mgr.start({ type: 'researcher', title: 'Capital', brief: 'What is the capital of France?' });
+  await until(() => L.items.length === 2);
+  const ib = L.items[1];
+  ib.onStart();
+  assert.match(await ib.followUp({ text: 'Paris.' }), /finish/);
+  assert.equal(await ib.followUp({ text: 'It is Paris.' }), null, 'reminded once');
+  ib.settle({ ok: true, text: 'It is Paris.', usage: usage(10, 5) });
+  await until(() => mgr.get(b.id).state === 'done');
+  assert.equal(mgr.get(b.id).result.outcome, 'It is Paris.');
+
+  // A message while it works is its next turn; Stop interrupts its turn and leaves the lane alone.
+  const c = await mgr.start({ type: 'maker', title: 'Song', brief: 'Write a song.' });
+  await until(() => L.items.length === 3);
+  const ic = L.items[2];
+  ic.onStart();
+  assert.match(await mgr.steer(c.id, 'make it rhyme'), /after its current turn/);
+  assert.match(await ic.followUp({ text: 'la la' }), /make it rhyme/);
+  assert.ok(mgr.stop(c.id));
+  assert.deepEqual(L.interrupts, [ic.id], 'the turn is interrupted');
+  await until(() => mgr.get(c.id).state === 'stopped');
+  assert.equal(mgr.get(c.id).stoppedBy, 'operator');
+  assert.equal(L.retired, null, 'stopping a job never closes the lane');
+
+  // The lane says no (a limit, a sign-in): the job fails with those words, and nothing is started in its place.
+  const d = await mgr.start({ type: 'maker', title: 'Essay', brief: 'Write an essay.' });
+  await until(() => L.items.length === 4);
+  L.items[3].settle({ ok: false, error: "You've hit your usage limit", usage: {} });
+  await until(() => mgr.get(d.id).state === 'failed');
+  assert.match(mgr.get(d.id).reason, /usage limit/);
+  assert.equal(forks.length, 0, 'never a process as a way round the lane');
+
+  // A Claude Code run (use_claude_code): after its Start, the same lane, with Claude Code's own tools at its access
+  // level and Jarvis's guard on every call (the operator's rule, 4 Dec 2026).
+  const cc = await mgr.start({ type: 'claude_code', title: 'Fix login', brief: 'Fix the login bug.', folder: proj, access: 'edit' });
+  assert.equal(L.items.length, 4, 'nothing reaches the lane before the yes');
+  assert.equal((await mgr.answer(cc.id, true)).started, true);
+  await until(() => L.items.length === 5);
+  assert.equal(forks.length, 0, 'no session of its own');
+  const where = mgr.get(cc.id).project;
+  assert.equal(path.basename(where), 'app', 'the folder they named');
+  assert.ok(!built.some((b) => b.id === cc.id), "none of Jarvis's file tools are built for it: it works with Claude Code's own");
+  assert.deepEqual(L.items[4].tools.map((t) => t.name).sort(), ['finish', 'plan'], "of Jarvis's tools it gets plan and finish");
+  assert.equal(L.items[4].own.access, 'edit', "Claude Code's own tools, at the access the user said yes to");
+  const guard = L.items[4].own.guard;
+  assert.match(guard('Bash', { command: 'npm test' }), /Commands are off/, 'Edit files: its guard refuses commands');
+  assert.equal(guard('Edit', { file_path: path.join(where, 'src', 'a.js'), old_string: 'a', new_string: 'b' }), null, 'an edit in the project folder goes through');
+  assert.ok(guard('Write', { file_path: path.join(home, 'elsewhere.txt'), content: 'x' }), 'Edit files: no write outside the project folder');
+  assert.ok(guard('Read', { file_path: path.join(home, '.ssh', 'id_rsa') }), "Jarvis's hard blocks hold at every access level");
+  assert.ok(L.items[4].text.includes(where));
+  assert.match(L.items[4].text, /For this job you have your own tools/, 'a Claude Code run is told it has its own tools');
+  assert.doesNotMatch(L.items[4].text, /use only the "gg" tools/);
+  assert.match(L.items[4].text, /Commands are off/);
+  L.items[4].settle({ ok: false, aborted: true, error: 'Stopped.', usage: {} });
+  await until(() => mgr.get(cc.id).state !== 'working');
+
+  // Any other model still gets its own worker, as before.
+  route = 'api';
+  await mgr.start({ type: 'maker', title: 'Other', brief: 'Something else.' });
+  assert.equal(forks.length, 1, 'only Claude Code routes go to the lane');
+  assert.equal(L.items.length, 5);
+
+  // The operator's view of the lane, and their reset.
+  const v = mgr.claudeLane();
+  assert.deepEqual([v.state, v.pid, v.queue.length, v.usage.inputTokens], ['busy', 4321, 2, 15_234]);
+  const said = mgr.liveText();
+  assert.match(said, /Claude Code lane: busy/);
+  assert.match(said, /2 waiting/);
+  assert.match(said, /session abcd1234/);
+  assert.match(said, /15,234 tokens in/);
+  assert.match(said, /limits: not measured/, 'a limit nobody reported is said to be not measured');
+  L.rateLimit = { status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.8, resetsAt: 1_900_000_000 };
+  assert.match(mgr.liveText(), /5-hour limit: 80% used/);
+  const status = mgr.tools.find((t) => t.name === 'claude_lane');
+  assert.match(await status.execute({}), /busy/);
+  words = '';
+  await assert.rejects(status.execute({ reset: true }), /only Ken/i, 'a reset is the operator\'s own: never in a turn that is not theirs');
+  assert.equal(L.resets.length, 0);
+  words = 'reset the claude lane';
+  assert.match(await status.execute({ reset: true }), /new session/i);
+  assert.deepEqual(L.resets, [{ by: 'operator' }]);
+  assert.equal(mgr.claudeLaneOwned().pid, 4321, 'what the observer needs to know the lane as Jarvis\'s own');
+
+  // What the chat is told about a Claude Code run stays true on the lane: its own tools and the user's own setup.
+  assert.ok(mgr.tools.find((t) => t.name === 'use_claude_code').description.includes('with its own tools and their setup (skills, plugins, MCP servers, CLAUDE.md)'));
+  // A full-access run: its guard lets commands through, and still refuses what Jarvis never allows.
+  const cf = await mgr.start({ type: 'claude_code', title: 'Run tests', brief: 'Run the tests.', folder: proj, access: 'full' });
+  await mgr.answer(cf.id, true);
+  await until(() => L.items.some((i) => i.requestedBy === 'agent:' + cf.id));
+  const full = L.items.find((i) => i.requestedBy === 'agent:' + cf.id);
+  assert.equal(full.own.access, 'full');
+  assert.equal(full.own.guard('Bash', { command: 'npm test' }), null, 'Full access: commands go through');
+  assert.ok(full.own.guard('Read', { file_path: path.join(home, '.ssh', 'id_rsa') }), 'and the hard blocks still hold');
+  full.settle({ ok: false, aborted: true, error: 'Stopped.', usage: {} });
+  await until(() => mgr.get(cf.id).state !== 'working');
+
+  // An approved policy for Claude Code (run_agent_policy) is the operator's standing yes: its launch is a Claude Code
+  // run on the lane with no Start question, in the folder that launch was authorized for.
+  const before = forks.length;
+  const pr = await mgr.startApprovedClaudeRun({ title: 'Policy run', brief: 'Do the thing.', folder: proj, access: 'full', model: 'opus', by: 'policy:claude' });
+  assert.equal(pr.state, 'working', 'no Start question: the approved policy is the yes');
+  assert.equal(pr.approvedBy, 'policy:claude', 'what approved it is on its record');
+  assert.ok(!events.some((e) => e.type === 'ask' && e.agent?.id === pr.id), 'and no question flashed on its row');
+  await until(() => L.items.some((i) => i.requestedBy === 'agent:' + pr.id));
+  const pi = L.items.find((i) => i.requestedBy === 'agent:' + pr.id);
+  assert.deepEqual([pi.own.access, pi.model], ['full', 'opus']);
+  assert.equal(forks.length, before, 'no process of its own');
+  await assert.rejects(mgr.startApprovedClaudeRun({ title: 'Home', brief: 'x', folder: home, access: 'full', by: 'policy:claude' }), /./, 'a folder no coding tool may work in is refused, approved policy or not');
+  await assert.rejects(mgr.startApprovedClaudeRun({ title: 'Nobody', brief: 'x', folder: proj, access: 'full' }), /approved/, 'and it must say what approved it');
+  pi.settle({ ok: false, aborted: true, error: 'Stopped.', usage: {} });
+  await until(() => mgr.get(pr.id).state !== 'working');
+
+  // A nudge or a new brief with no job around it (what run_agent_policy hands over): one more turn, nothing spawned.
+  const n = mgr.enqueueClaudeLane({ text: 'Summarise what you did today.', requestedBy: 'policy:claude-lane' });
+  assert.equal(L.items.at(-1).text, 'Summarise what you did today.');
+  assert.equal(L.items.at(-1).requestedBy, 'policy:claude-lane');
+  assert.ok(n.id && n.done);
+
+  // Jarvis closing: the lane is retired with it.
+  mgr.stopAll();
+  assert.equal(L.retired, 'jarvis-closed');
+}
+{
+  // Closing a Jarvis that never used Claude Code makes no lane just to close it.
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentlane-')));
+  let made = 0;
+  const mgr = createAgents({ fork: () => new EventEmitter(), ui: () => {}, config: { allowActions: () => true }, root: path.join(home, 'Jarvis'), userName: 'Ken', runner: '/x', safety: { checkRead, checkWrite, checkOpen, checkLink }, home,
+    claudeLane: { get: () => { made++; return {}; }, peek: () => null } });
+  assert.doesNotMatch(mgr.liveText(), /Claude Code lane/);
+  mgr.stopAll();
+  assert.equal(made, 0);
+}
+
+{
+  // The lane is switched on by whoever makes the manager (claudeLane). A manager made without it works as it always
+  // did: a Claude Code run and a job on a Claude model each get their own worker, no lane is made, and nothing here
+  // can reach the real Claude Code (a test that only stubs fork stays a test).
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentlane-')));
+  const proj = path.join(home, 'code', 'app');
+  fs.mkdirSync(proj, { recursive: true });
+  const forks = [];
+  const fork = () => { const c = new EventEmitter(); Object.assign(c, { sent: [], connected: true, send(m) { c.sent.push(m); }, kill() {} }); forks.push(c); return c; };
+  let route = 'claude-code';
+  const config = { model: async () => ({ provider: route === 'claude-lane' ? 'claude-code' : 'anthropic', model: 'm1', route }), allowActions: () => true, userYes: () => true, claudeCode: async () => ({ executable: '/x/claude', loggedIn: true }), readOnly: () => [] };
+  const mgr = createAgents({ fork, ui: () => {}, config, root: path.join(home, 'Jarvis'), userName: 'Ken', runner: '/x/agentrun.mjs', safety: { checkRead, checkWrite, checkOpen, checkLink }, home });
+  await mgr.start({ type: 'maker', title: 'Poem', brief: 'Write a poem.' });
+  assert.equal(forks.length, 1, 'off: a job on a Claude model gets its own worker, as before');
+  assert.equal(forks[0].sent[0].model.route, 'claude-code');
+  const cc = await mgr.start({ type: 'claude_code', title: 'Fix', brief: 'Fix it.', folder: proj });
+  assert.deepEqual(await mgr.answer(cc.id, true), { started: true });
+  assert.equal(forks.length, 2, 'off: a Claude Code run gets its own worker, as before');
+  assert.equal(forks[1].sent[0].model.route, 'claude-own');
+  assert.equal(mgr.claudeLane(), null, 'and no lane is made');
+  assert.equal(mgr.claudeLaneOwned(), null);
+  assert.ok(!mgr.tools.some((t) => t.name === 'claude_lane'), 'nor offered to the chat');
+  assert.ok(mgr.tools.find((t) => t.name === 'use_claude_code').description.includes('with its own tools and their setup (skills, plugins, MCP servers, CLAUDE.md)'), 'off, a Claude Code run is what it was, and is described as that');
+  assert.doesNotMatch(mgr.liveText(), /Claude Code lane/);
+  // The lane's own route with the lane off: refused in words, never a worker on a route it does not know.
+  route = 'claude-lane';
+  await assert.rejects(mgr.start({ type: 'maker', title: 'Song', brief: 'Write a song.' }), /lane is switched off/);
+  assert.equal(forks.length, 2);
+  assert.throws(() => mgr.enqueueClaudeLane({ text: 'hello' }), /lane is switched off/);
+  await assert.rejects(mgr.startApprovedClaudeRun({ title: 'P', brief: 'x', folder: proj, access: 'full', by: 'policy:claude' }), /lane is switched off/);
+  assert.equal(forks[0].sent[0].agent.claudeLaneOn, false, 'a worker is told whether the lane is on');
+  mgr.stopAll();
 }
 
 console.log('agents tests: passed');

@@ -900,6 +900,10 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, selfEditGate,
   agentPolicies, agentMonitor, agentOps, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  // An approved Claude Code policy is launched as a Claude Code run on the lane, not as a process of its own. The
+  // approved policy is the operator's standing yes, so there is no Start question; full access when the policy was
+  // approved with it, else Edit files.
+  claudeLaneLaunch: (o) => claudePolicyToLane(o),
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -926,7 +930,13 @@ const skillsUsed = new Set(); // skills followed during the request being answer
 // The lane registry (lanes.mjs) is made further down, once the ledger is: until then, and with the ledger off, the
 // agents manager's hooks reach nothing.
 let lanes = null;
+// The Claude Code lane (claudecode-lane.mjs): one Claude Code session from Jarvis starting to Jarvis closing, where
+// every job for Claude Code is a turn (a job on a Claude model signed in with Claude, a Claude Code run, an approved
+// Claude Code policy). On unless the settings say "claudeLane": false, which puts each of those back on a process
+// of its own. Never under a fake agent (tests): nothing there may reach the real Claude Code.
+const CLAUDE_LANE_ON = config.claudeLane !== false && !process.env.JARVIS_FAKE_AGENT;
 const agents = createAgents({
+  claudeLane: CLAUDE_LANE_ON,
   hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => lanes?.laneFinished(a) },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
@@ -945,6 +955,13 @@ const agents = createAgents({
   },
 });
 internalAgentsList = () => agents.list();
+// run_agent_policy for a Claude Code policy (tools.mjs claudeLaneLaunch). null result: the lane is off, and the tool
+// launches the policy as it always did.
+async function claudePolicyToLane({ policy, cwd, prompt }) {
+  const full = /full/i.test(String(policy?.permissionProfile ?? '')) || (policy?.fixedArgs ?? []).includes('--dangerously-skip-permissions');
+  const a = await agents.startApprovedClaudeRun({ title: String(policy?.displayName || policy?.id || 'Claude Code').slice(0, 60), brief: prompt, folder: cwd, access: full ? 'full' : 'edit', model: policy?.model || undefined, by: `policy:${policy?.id}` });
+  return { ok: true, id: a.id };
+}
 agents.loaded.then(() => agentMonitor.poll({ forceEmit: false })).catch(() => {});
 tools.push(...agents.tools);
 // Claude Code's and Antigravity's management commands, and an agent chat opened in Antigravity (codetools.mjs): each
@@ -1289,8 +1306,15 @@ async function agentModel(override, meta = null) {
   const want = named ? pickOf(named.provider, named.model, null) : turnNamed ?? (gp ? pickOf(gp.provider, gp.model, given.slot) : null) ?? (h ? pickOf(h.provider, h.model, 'agents') : null);
   // Codex and Devin run on their own CLIs with their own sign-in (codex.mjs, devin.mjs), never as an API: an agent picked
   // onto one goes there with nothing to look up and no backups, and so does one that falls back to a default on one.
-  const agentCli = { codexState, devinState, resolveCodex, resolveDevin, devinModel: (m, slot) => devinVariant(devinModels(devinState), m, devinLevelFor(slot, m)) };
-  const direct = cliRoute(want, { ...agentCli, where: `${want?.provider === 'codex' ? 'Codex' : 'Devin'} is picked for this subagent on the Subagents page in ${PANEL}${meta?.continue ? ' (resumed lane)' : ''}` });
+  // Claude Code as a subagent's own pick ("claude-code:<model>"): its route is the lane, when the CLI is there and signed in.
+  const wantsClaude = /^claude(-code)?$/.test(String(want?.provider ?? ''));
+  const localClaude = wantsClaude ? await findClaudeCode().catch(() => null) : null;
+  const claudeState = !wantsClaude ? null
+    : !CLAUDE_LANE_ON ? { ok: false, reason: 'The Claude Code lane is switched off ("claudeLane": false in the settings).' }
+    : localClaude?.loggedIn ? { ok: true }
+    : { ok: false, reason: localClaude ? 'Claude Code is signed out. Run claude auth login in a terminal.' : 'Claude Code CLI not found. Install Claude Code (it puts claude on your PATH).' };
+  const agentCli = { codexState, devinState, claudeState, resolveCodex, resolveDevin, devinModel: (m, slot) => devinVariant(devinModels(devinState), m, devinLevelFor(slot, m)) };
+  const direct = cliRoute(want, { ...agentCli, where: `${want?.provider === 'codex' ? 'Codex' : wantsClaude ? 'Claude Code' : 'Devin'} is picked for this subagent on the Subagents page in ${PANEL}${meta?.continue ? ' (resumed lane)' : ''}` });
   if (direct) return direct;
   // If the user's saved main model is Devin (currently on a temporary stand-in because Devin couldn't run), never
   // silently route an agent onto another provider (especially metered Anthropic API) — fail clearly instead.

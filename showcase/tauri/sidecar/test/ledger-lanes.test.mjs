@@ -32,7 +32,7 @@ const good = (e, what) => assert.deepEqual(validateEvent(e), { ok: true, event: 
 
 // ---- the constants the spec fixes ----
 assert.deepEqual(TYPES, ['project.declared', 'project.updated', 'project.archived', 'project.observed', 'project.probe_failed',
-  'item.opened', 'item.status', 'item.owner', 'item.closed', 'lane.registered', 'lane.observed', 'lane.ended', 'lane.adopted', 'notify.queued', 'notify.delivered']);
+  'item.opened', 'item.status', 'item.owner', 'item.closed', 'lane.registered', 'lane.observed', 'lane.ended', 'lane.adopted', 'lane.usage', 'notify.queued', 'notify.delivered']);
 assert.deepEqual(LANE_KINDS, ['jarvis-agent', 'agentops', 'claude-code', 'manual']);
 assert.deepEqual(LANE_STATES, ['planned', 'running', 'idle', 'waiting-input', 'blocked', 'stale-process', 'orphaned', 'unknown']);
 assert.deepEqual(LANE_ENDS, ['finished', 'failed', 'quota-limited', 'stopped']);

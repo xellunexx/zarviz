@@ -50,7 +50,13 @@ const isNews = (v) => ALWAYS_NEWS.includes(v.end.state) || (v.end.state === 'sto
 const STOPPED_SAYS = {
   'process-gone': 'its process is gone', 'pid-reused': 'its process is gone (another process has its number now)', 'record-gone': 'its record is gone',
   'jarvis-closed': 'it was cut off when Jarvis closed', 'edits-switched-off': 'it was stopped when file edits and commands were switched off', 'assistant-stop': 'the assistant stopped it',
+  // Jarvis's own Claude Code lane (claudecode-lane.mjs), by why it was retired.
+  'operator-reset': 'the operator reset it', 'sidecar-restarted': "Jarvis's helper process was started again under it", 'jarvis-ended-unclean': 'the Jarvis it belonged to ended without closing it',
+  'metered-sign-in': 'Claude Code is signed in with an API key, which the lane does not run on',
 };
+// Ends of Jarvis's own Claude Code lane that are not news: the operator did them, or they are Jarvis's own coming and
+// going (the jobs that were cut off by it are told as jobs). A process that died under the lane is told.
+const LANE_QUIET_ENDS = ['jarvis-closed', 'operator-reset', 'sidecar-restarted', 'jarvis-ended-unclean'];
 const OFF = 'The project ledger is switched off ("ledger": false in the settings), so no lane is tracked or looked at.';
 const NOT_MEASURED = 'Not measured: Codex and Devin app sessions (no adapter yet); a process whose start time the system would not give (shown as "unverified": it may be another process with the same number); what a session that simply ended achieved.';
 // A recorded process, as it is now (procident.mjs): the number and the start time together, never the number alone.
@@ -171,6 +177,23 @@ export function sessionView(j, { isPidAlive = defaultIsPidAlive, platform = proc
   if (!alive) return { ...base, end: { state: 'stopped', evidence: 'process-gone', cls: 'measured' }, endedAt: updatedAt };
   if (identity === 'mismatch') return { ...base, end: { state: 'stopped', evidence: 'pid-reused', cls: 'measured' }, endedAt: updatedAt };
   return { ...base, state: j.status === 'busy' ? 'running' : j.status === 'idle' ? 'idle' : 'unknown', detail: { alive: true, identity } };
+}
+
+// Jarvis's own Claude Code lane (claudecode-lane.mjs): the one session Jarvis keeps for its whole run. Each process of
+// it is its own lane on record (an end is final). The first has the session's id, the id Claude Code's own session
+// file gives it, so what the observer sees and what Jarvis started are one lane; a later one adds its number and
+// names the one before.
+const ownLaneId = (o, n) => laneId('claude-code', n > 1 ? `${o.sessionId}.r${n}` : o.sessionId);
+/** What the lane says it owns ({ sessionId, incarnation, pid, startedAt, cwd, state }), as a lane. null: nothing to show. */
+export function ownedLaneView(o) {
+  if (!o || typeof o.sessionId !== 'string' || !o.sessionId || !Number.isInteger(o.pid) || o.pid <= 0) return null;
+  const n = Number.isInteger(o.incarnation) && o.incarnation > 0 ? o.incarnation : 1;
+  return {
+    id: ownLaneId(o, n), kind: 'claude-code', title: 'Jarvis Claude Code lane', launchedBy: 'jarvis', dir: o.cwd || '', process: { pid: o.pid, startedAt: Number.isFinite(o.startedAt) ? o.startedAt : null },
+    engine: 'claude-code', model: null, parent: n > 1 ? ownLaneId(o, n - 1) : null, source: 'claude-sessions', cls: 'measured',
+    // First-hand: the lane holds the process itself, so which process it is is not in question.
+    state: o.state === 'busy' ? 'running' : o.state === 'idle' ? 'idle' : 'unknown', detail: { alive: true, identity: 'verified' },
+  };
 }
 
 /**
@@ -307,9 +330,16 @@ export function createLanes({
     }
     // Files are there and not one of them is a session as this version knows it: the format changed.
     if (names.length && !found.length && unread) return { ok: false, error: 'not measured (the session file format changed)' };
-    await learn(found.map((j) => j.pid));
+    // One of these sessions may be Jarvis's own lane (claudecode-lane.mjs). Its file is left out, and what the lane says
+    // about itself stands in its place: first-hand, and on record since it started. So it is one lane, never a second
+    // one of unknown origin beside it.
+    const mine = ownLane();
+    const others = mine ? found.filter((j) => j.sessionId !== mine.sessionId && j.pid !== mine.pid) : found;
+    await learn(others.map((j) => j.pid));
     const recorded = (j) => { const p = st.lanes[laneId('claude-code', j.sessionId)]?.process; return p && p.pid === j.pid ? p.startedAt : null; };
-    return { ok: true, views: found.map((j) => sessionView(j, { isPidAlive, platform, osStart: starts.get(j.pid) ?? null, recorded: recorded(j) })) };
+    const views = others.map((j) => sessionView(j, { isPidAlive, platform, osStart: starts.get(j.pid) ?? null, recorded: recorded(j) }));
+    const own = mine?.alive ? ownedLaneView(mine) : null;
+    return { ok: true, views: own ? [own, ...views] : views };
   }
   const SOURCES = [['jarvis-agent', probes.agents ?? agentsProbe], ['agentops', probes.agentops ?? agentopsProbe], ['claude-code', probes.sessions ?? sessionsProbe]];
   const SOURCE_OF = { 'jarvis-agent': 'jarvis-agents', agentops: 'agentops', 'claude-code': 'claude-sessions' };
@@ -335,7 +365,7 @@ export function createLanes({
     const evidence = label(v.end.evidence);
     if (!put({ actor: actorOf(v.source), type: 'lane.ended', project: l.where.project, ev: { class: v.end.cls, source: v.source, at: Number.isFinite(v.endedAt) ? Math.min(v.endedAt, t) : t }, data: { lane: v.id, state: v.end.state, evidence } })) return;
     c.ended++;
-    if (notify && isNews({ ...v, end: { ...v.end, evidence } })) {
+    if (notify && !v.quiet && isNews({ ...v, end: { ...v.end, evidence } })) {
       const fp = fingerprint(v.end.state, evidence);
       if (put({ actor: actorOf(v.source), type: 'notify.queued', project: l.where.project, lane: v.id, ev: { class: v.end.cls, source: v.source, at: t }, data: { key: notifyKey(v.id, v.end.state, fp), kind: v.end.state, lane: v.id, subject: l.title, fingerprint: fp } })) c.queued++;
     }
@@ -441,6 +471,35 @@ export function createLanes({
     if (!on() || !a?.id) return;
     try { see(agentView(a, outcome), { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0 }, { live: true }); } catch (e) { failed('hook', e); }
   };
+  // ---------- Jarvis's own Claude Code lane: on record as it happens ----------
+  // Which session is the lane's now (asked at every look), and its life as the lane itself reports it: registered when
+  // a process of it starts, ended when that process is retired, which the lane does before it starts another. So the
+  // record never holds two live lanes for it.
+  function ownLane() { try { return agentsManager?.claudeLaneOwned?.() ?? null; } catch { return null; } }
+  const none = () => ({ lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0 });
+  try {
+    agentsManager?.onClaudeLane?.((e) => {
+      if (!on()) return;
+      try {
+        if (e?.type === 'registered') { const v = ownedLaneView({ ...e.lane, state: 'idle' }); if (v) see(v, none(), { live: true }); }
+        else if (e?.type === 'retired') {
+          const v = ownedLaneView(e.lane);
+          if (!v) return;
+          const { state: _state, detail: _detail, ...base } = v, why = label(e.why, 40);
+          see({ ...base, end: { state: 'stopped', evidence: why, cls: 'measured' }, endedAt: now(), quiet: LANE_QUIET_ENDS.includes(why) }, none(), { live: true });
+        } else if (e?.type === 'usage') {
+          // One cost record per turn, on the lane the turn ran on: counts, and a coded label for who it was for.
+          const v = ownedLaneView(e.lane), l = v ? read()?.lanes[v.id] : null;
+          if (!l) return;
+          const u = e.usage ?? {}, n = (x) => (Number.isFinite(x) && x > 0 ? Math.round(x) : 0);
+          put({ actor: { kind: 'jarvis', id: 'claude-lane' }, type: 'lane.usage', project: l.where.project, ev: { class: 'measured', source: 'claude-lane', at: now() },
+            data: { lane: v.id, turns: n(u.turns), inputTokens: n(u.inputTokens), outputTokens: n(u.outputTokens), cacheRead: n(u.cacheRead), cacheWrite: n(u.cacheWrite),
+              costMicroUsd: e.measuredCost ? n((u.costUsd ?? 0) * 1e6) : null, for: e.requestedBy ? label(e.requestedBy, 80) : null } });
+        }
+      } catch (err) { failed('claude lane', err); }
+    });
+  } catch (e) { failed('claude lane', e); }
+
   /** An agent started (or was prepared and waits for its Start). */
   const laneStarted = (agent) => hook(agent);
   /** An agent ended: done, failed or stopped. outcome: its final state, when the agent's own record does not say yet. */
@@ -612,6 +671,8 @@ export function createLanes({
       `Where: ${l.where.dir}${l.where.project && st.projects[l.where.project] ? ` (project ${st.projects[l.where.project].name})` : ' (no tracked project)'}`, line(st, l, t).slice(2)];
     if (l.process) L.push(`Process: pid ${l.process.pid}${l.ended || !proc ? '' : `, ${PROCESS_SAYS[proc]}`}`);
     if (l.parent) L.push(`Continues: ${l.parent}`);
+    // What it used, as its own tool reported it. A cost on a subscription is the tool's own figure, not a bill.
+    if (l.usage) L.push(`Used: ${l.usage.turns} turn${l.usage.turns === 1 ? '' : 's'}, ${l.usage.inputTokens.toLocaleString('en-US')} tokens in, ${l.usage.outputTokens.toLocaleString('en-US')} out, ${(l.usage.cacheRead + l.usage.cacheWrite).toLocaleString('en-US')} cached${l.usage.costMicroUsd ? `; cost as the tool reports it: $${(l.usage.costMicroUsd / 1e6).toFixed(2)}` : '; cost: not measured'} (${l.usage.records} record${l.usage.records === 1 ? '' : 's'})`);
     L.push(NOT_MEASURED);
     return L.join('\n');
   }

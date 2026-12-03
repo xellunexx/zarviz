@@ -70,7 +70,7 @@ export function toSdkUserContent(content) {
     return { type: 'text', text: `[${p.type} attachment omitted: not supported here]` };
   });
 }
-const toSdkUserMessage = (content) => ({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+export const toSdkUserMessage = (content) => ({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
 
 // A tool call copied into a reply as text by an earlier session: not part of what was said.
 const ECHOED = /^[ \t]*(?:\[called [\w.-]+(?: [^\n]*)?\]|Tool (?:use|result): [^\n]*)[ \t]*$/gm;
@@ -108,7 +108,7 @@ export function renderTranscript(messages, maxChars) {
 }
 
 // Stateful, one per run. `result` messages are left to the loop.
-class SdkMessageMapper {
+export class SdkMessageMapper {
   turn = 0; totalUsage = { inputTokens: 0, outputTokens: 0 }; lastAssistant; syntheticError;
   #current; #startedAt; #stopReason = 'end_turn'; #usage = { inputTokens: 0, outputTokens: 0 };
   constructor(o) { this.o = o; }
@@ -310,7 +310,7 @@ export function createToolBridge({ tools, signal, maxToolResultChars, onEvent })
 }
 
 // ---------- loop ----------
-class Channel {
+export class Channel {
   #items = []; #waiter; #closed = false;
   push(x) { if (this.#closed) return; this.#items.push(x); this.#waiter?.(); }
   end() { this.#closed = true; this.#waiter?.(); }
@@ -410,6 +410,79 @@ function ownOptions(o, resume, link) {
   const bridge = createToolBridge({ tools: o.tools ?? [], signal: () => link.signal, onEvent: (event) => link.onEvent?.(event) });
   const abortController = new AbortController();
   return { bridge, abortController, options: ownSdkOptions({ ...o.own, cwd: o.cwd, model: o.model, append: o.system ?? '', bridge, executable: o.executable, abortController, stderr: (d) => link.stderr?.(d), resume }) };
+}
+
+// ---------- the Claude Code lane (claudecode-lane.mjs): one session, with Claude Code's own tools ----------
+// The lane's session is Claude Code as the user has it: its own tools, its own prompt and the user's own setup (their
+// skills, plugins, MCP servers and CLAUDE.md), so a Claude Code run can do real work and orchestrate. Jarvis's tools
+// are there beside them, through the bridge. What a turn may use is decided per turn (laneGate):
+// - a turn that was given Claude Code's own tools (a Claude Code run, after the user's yes): Edit files lets edits
+//   through and refuses commands; Full access lets commands through too. Its guard (ccguard.mjs: Jarvis's hard
+//   blocks) is asked about every call, and its no is final;
+// - every other turn (a job of Jarvis's own kinds), and any moment with no turn in progress: Jarvis's tools only.
+// The hook decides, because a hook runs in every permission mode and before any allow rule in the user's settings.
+// The tools that set work going after the turn are off for everyone. The CLI's own sign-in is used: no key or token
+// of Jarvis's is passed on (NOT_PASSED).
+export const laneDenied = (name) => `${name} is not available to this job in Jarvis's Claude Code lane. Use the "${MCP_SERVER}" tools; if none of them fits, say so.`;
+const EDIT_ONLY = 'Commands are off for this run (Edit files only). Say so in finish if the task needs them.';
+const hookDeny = (reason) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
+/** The permission mode a turn runs in: nothing given for a job of Jarvis's own kinds, edits for Edit files,
+ *  everything for Full access. own: { access } or null. */
+export const laneMode = (own) => (!own ? 'default' : own.access === 'full' ? 'bypassPermissions' : 'acceptEdits');
+/**
+ * The lane's two gates. ownNow() → what the turn in progress was given: { access: 'edit' | 'full', guard(name, input,
+ * hookInput) → a reason to refuse, or null }, or null for a turn with Jarvis's tools only (and with no turn at all).
+ */
+export function laneGate(ownNow) {
+  const ours = (name) => String(name ?? '').startsWith(TOOL_PREFIX);
+  return {
+    canUse: async (name, toolInput) => {
+      const own = ownNow();
+      if (ours(name)) return { behavior: 'allow', updatedInput: toolInput };
+      if (!own) return { behavior: 'deny', message: laneDenied(name) };
+      if (own.access !== 'full' && SHELL_TOOLS.has(name)) return { behavior: 'deny', message: EDIT_ONLY };
+      return { behavior: 'allow', updatedInput: toolInput };
+    },
+    hook: async (input) => {
+      const own = ownNow(), name = String(input?.tool_name ?? '');
+      if (ours(name)) return {};
+      if (!own) return hookDeny(laneDenied(name || 'That tool'));
+      if (own.access !== 'full' && SHELL_TOOLS.has(name)) return hookDeny(EDIT_ONLY);
+      let reason = null;
+      // A guard that throws blocks the call: what could not be checked is not run.
+      try { reason = own.guard ? own.guard(name, input?.tool_input, input) : null; } catch { reason = 'Jarvis could not check that call, so it was not run.'; }
+      return reason ? hookDeny(String(reason)) : {};
+    },
+  };
+}
+/** Everything the lane's one query is started with. sessionId: a new session's id (ours, so it is on disk before the
+ *  process exists); resume: the session to carry on. spawn: starts the process, so the lane knows its pid. gate:
+ *  laneGate's. It starts with no permission given; a run's own mode is set for its turn only (laneMode), which is
+ *  why the session must be allowed to switch to the mode Full access needs. */
+export function laneSdkOptions({ cwd, model, system = '', bridge, executable, env = process.env, abortController, stderr, sessionId, resume, spawn, gate }) {
+  const clean = { ...env };
+  for (const k of NOT_PASSED) delete clean[k];
+  return {
+    cwd,
+    ...(model ? { model } : {}),
+    tools: { type: 'preset', preset: 'claude_code' },
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: system },
+    settingSources: ['user'],
+    mcpServers: { [MCP_SERVER]: bridge.config },
+    // No allowedTools: a tool named there is approved before the callback is asked. Here every call is asked about.
+    permissionMode: 'default',
+    allowDangerouslySkipPermissions: true,
+    disallowedTools: [...LATER_TOOLS],
+    canUseTool: gate.canUse,
+    hooks: { PreToolUse: [{ onFailure: 'block', hooks: [gate.hook] }] },
+    includePartialMessages: true,
+    pathToClaudeCodeExecutable: executable,
+    env: clean,
+    ...(abortController ? { abortController } : {}),
+    ...(stderr ? { stderr } : {}),
+    ...(resume ? { resume } : sessionId ? { sessionId } : {}),
+    ...(spawn ? { spawnClaudeCodeProcess: spawn } : {}),
+  };
 }
 
 /** Starts a spare for a next request with these options, unless one is already waiting for exactly that. */

@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+### Claude Code: one session for the whole Jarvis run (after e8d83a6)
+Measured by the sidecar's tests (`claudecode-lane.test.mjs`, new, and the cases added to `agents.test.mjs`,
+`agentpolicy.test.mjs` and `ledger-lanes.test.mjs`), and live against the local `claude` 2.1.333 on 4 Dec 2026: one
+session id over five turns and across a `kill -9` in the middle of one, which the same session carried on from in a
+new process. Not measured live: a Claude Code run actually using its own tools on the lane (the live run that showed
+the wording fault below was not repeated after the fix, because the 5-hour limit stood at 99%). Not seen in the real
+app.
+
+#### Added
+- **Every job for Claude Code is a turn of one Claude Code session**, kept from Jarvis starting to Jarvis closing
+  (`claudecode-lane.mjs`). Before, each job started a session of its own: a job on a Claude model signed in with
+  Claude, a Claude Code run (`use_claude_code`), and an approved Claude Code policy (`run_agent_policy`, which
+  started `claude --print` per launch). Now each waits its turn in the one conversation; a job that waits shows
+  "Waiting for Claude Code", and its time limit starts when its turn does. One Claude job works at a time.
+- **If its process dies, the same session carries on in a new one**, and the job it was on is run once more with a
+  note; a second death on the same job fails that job. A new process starts only once the old one is seen to be gone
+  (by its number and its start time), and the old one is off the record first. The sidecar started again by the same
+  Jarvis resumes the session; a clean close, or another Jarvis, ends it.
+- **A Claude Code run keeps Claude Code's own tools and your own setup** (skills, plugins, MCP servers, CLAUDE.md),
+  at the access level you said yes to, with Jarvis's guard asked about every call. A job of Jarvis's own kinds in the
+  same session gets Jarvis's tools only: which it is, is decided for each turn, and one run's access is gone with
+  its turn (measured live: the session reported `default`, `acceptEdits`, `bypassPermissions`, then `default` again).
+- **Jarvis's own Claude Code session is one lane on record**, marked as Jarvis's, instead of a second session of
+  unknown origin beside the job. A process that died under it is told; Jarvis closing and a reset are not.
+- **What the lane used is on record**: one `lane.usage` record per turn in the ledger (counts, and who the turn was
+  for), shown when the lane is asked about. The cost is Claude Code's own figure; on a subscription it is not a bill.
+- **`claude_lane`** says how the lane is (idle, busy or dead, what it is on, how many wait, its session, its tokens,
+  and the 5-hour limit when Claude Code reports it; "not measured" when it does not) and resets it when you ask in
+  your own words.
+
+#### Changed
+- **An approved Claude Code policy no longer starts a process.** Its launch becomes a Claude Code run on the lane,
+  with no Start question (the approved policy is the standing yes), detached or not. A worker agent can no longer
+  launch it at all: it is told to leave Claude Code to Jarvis.
+- **The lane runs on the `claude` CLI installed on this computer, signed in on a subscription.** A background agent
+  on a Claude model used Jarvis's bundled Claude Code and its sign-in before; with the lane on, it fails with the
+  reason when the CLI is missing or signed out. The lane refuses an API-key sign-in (billed per use).
+- `"claudeLane": false` in the settings puts all of this back as it was (a process per job).
+- A subagent set to Claude Code that cannot start now says "Claude Code is picked for this subagent", not "Devin
+  is picked" (`sidekick.mjs`; `cp13-providers.test.mjs` pins that line's wording and follows it).
+
+#### Fixed while building it
+- **Told once, for the whole session, that its own tools were off, Claude Code did not use them in a run that had
+  been given them** (live, 4 Dec: an Edit-files run and a Full-access run each answered that their tools were
+  switched off, and no tool call was made). The session's note said so because an earlier build of the lane did
+  switch them off. Which tools a job has is now said in the job's own turn.
+- **Claude Code's cost figure was counted twice over.** It reports a running total per process, not per turn
+  (live: 0.078 counted against 0.035 for the same four turns). A turn's cost is now what the total grew by.
+
+#### Not done
+- A card for the lane in the overlay (it shows in the live state and through `claude_lane`).
+- "Claude Code" as a choice for a subagent on the Subagents page (the route exists: `claude-code:<model>`).
+- The chat on "Sign in with Claude", side calls and `web_search` still start Claude Code processes of their own.
+- With your own setup loaded the session is heavy: 10 s to start, and about 73,000 tokens of prompt in every turn
+  (259 tools, 17 MCP servers, 29 plugins on this computer).
+
 ### Embedded AgentOps: the runner hardening put under test, and run records no reader can miss
 Folder `showcase/tauri/sidecar/agentops/` only; no sidecar module, overlay file or safety rule changed. Detail,
 with every measurement, is in that folder's own `CHANGELOG.md` (new in this commit).

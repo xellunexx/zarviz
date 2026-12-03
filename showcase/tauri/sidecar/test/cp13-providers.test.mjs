@@ -143,7 +143,7 @@ const crewCfg = { builder: 'codex:gpt-5.5', scout: 'codex:gpt-bogus' };
   assert.deepEqual(st, { ok: false, reason: 'Codex is signed out. Run codex login in a terminal.' });
   assert.deepEqual(activeCrew(crewCfg, crewRunnable(st)), []);
   // A signed-out Codex says why, and where it was picked (agents.mjs cliRoute).
-  assert.match(side, /where: `\$\{want\?\.provider === 'codex' \? 'Codex' : 'Devin'\} is picked for this subagent on the Subagents page/);
+  assert.match(side, /where: `\$\{want\?\.provider === 'codex' \? 'Codex' : wantsClaude \? 'Claude Code' : 'Devin'\} is picked for this subagent on the Subagents page/);
   const { cliRoute } = await import('../agents.mjs');
   assert.throws(() => cliRoute({ provider: 'codex', model: 'gpt-6-codex' }, { codexState: st, where: 'Codex is picked for this subagent' }), /Codex is signed out\. Run codex login in a terminal\. \(Codex is picked for this subagent\)/);
 }
