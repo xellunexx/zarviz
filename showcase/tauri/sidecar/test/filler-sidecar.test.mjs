@@ -54,7 +54,15 @@ async function run({ settings = {}, delayMs = 4000 } = {}, check) {
   const sounds = (from) => out.filter((o) => o.at >= from && o.m.type === 'ui' && o.m.msg?.kind === 'speech' && o.m.msg.pcm);
   try {
     await until(() => events('start').length === 1, 'the start');
-    await check({ events, until, sounds, ask: async (text) => { const t0 = Date.now(); child.stdin.write(`${JSON.stringify({ type: 'voice', text, area: null, ms: null, via: null })}\n`); return t0; } });
+    // typed: the ask bar opened and answered, as the app's shell does for a typed request.
+    const typed = async (text) => {
+      const n = out.filter((o) => o.m.msg?.kind === 'ask' && o.m.msg.bar).length;
+      child.stdin.write(`${JSON.stringify({ type: 'write_tap' })}\n`);
+      await until(() => out.filter((o) => o.m.msg?.kind === 'ask' && o.m.msg.bar).length > n, 'the ask bar');
+      const bar = out.filter((o) => o.m.msg?.kind === 'ask' && o.m.msg.bar).at(-1).m.msg;
+      const t0 = Date.now(); child.stdin.write(`${JSON.stringify({ type: 'answer', id: bar.id, text })}\n`); return t0;
+    };
+    await check({ events, until, sounds, typed, ask: async (text) => { const t0 = Date.now(); child.stdin.write(`${JSON.stringify({ type: 'voice', text, area: null, ms: null, via: null })}\n`); return t0; } });
   } finally {
     child.stdin.end(); child.kill();
     await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
@@ -102,6 +110,20 @@ try {
     assert.equal(events('filler').length, 0, 'the answer came first');
     assert.equal(events('speech_beat').length, 0);
     assert.ok(sounds(t0).length >= 1, 'the answer was said');
+  });
+  // 4. Only for a request they spoke (review, 3 Dec): not for a typed one, and not for a turn nobody asked for (a due
+  //    reminder, a nudge, agent news: system lines), even with spoken replies and a slow model. Before, every turn
+  //    with a voice got one, so a reminder began with "Got it." when nobody had said anything.
+  await run({}, async ({ events, until, sounds, ask, typed }) => {
+    await until(() => LINES.every((l) => said.filter((s) => s.text === l).length >= 3), 'the lines (made again: a new home has none kept)', 40000);
+    let t0 = await typed('what time is it');
+    await until(() => events('request_done').length === 1, 'the typed request');
+    await until(() => sounds(t0).length >= 1, 'its answer said');
+    t0 = await ask('(System, not the user: a reminder is due now: call the bank.)');
+    await until(() => events('request_done').length === 2, 'the system turn');
+    await until(() => sounds(t0).length >= 1, 'its words said');
+    assert.equal(events('filler').length, 0, 'no filler on either');
+    assert.equal(events('speech_beat').length, 0);
   });
   console.log('filler sidecar tests passed');
 } finally {

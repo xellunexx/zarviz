@@ -41,4 +41,25 @@ assert.ok(long.length < SCREEN_AHEAD_CHARS + 400, `cut to about ${SCREEN_AHEAD_C
 assert.match(long, /more characters: read_window gives all of it\)$/);
 assert.equal(frontReadLine(''), '', 'nothing read: no line');
 assert.equal(frontReadLine('   '), '');
+// Credentials on screen are hidden as they are in a read_window result (the tool bridge redacts every result; this
+// reading skipped it, review 3 Dec): a bearer token, a JWT, a private key, and a value of one of Jarvis's own secrets.
+{
+  const own = 'zq-own-secret-4c1e9b7a2d';
+  const screen = [
+    'Terminal — curl',
+    'curl -H "Authorization: Bearer abcdef0123456789abcdef" https://api.example.com',
+    'token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----',
+    `pasted: ${own}`,
+    '1 button "Send"',
+  ].join('\n');
+  const hidden = frontReadLine(screen, SCREEN_AHEAD_CHARS, { secrets: [own] });
+  for (const s of ['abcdef0123456789abcdef', 'eyJhbGciOiJIUzI1NiJ9', 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC', own]) assert.ok(!hidden.includes(s), `hidden: ${s}`);
+  assert.match(hidden, /\[REDACTED\]/);
+  assert.ok(hidden.includes('1 button "Send"') && hidden.includes('Terminal — curl'), 'the rest of the reading is as read');
+  // By default the secrets are this process's own, as the tool bridge's are (environmentSecrets(process.env)).
+  process.env.SCREENAHEAD_TEST_API_KEY = own;
+  assert.ok(!frontReadLine(`pasted: ${own}`).includes(own), 'a value from the environment is hidden without being passed');
+  delete process.env.SCREENAHEAD_TEST_API_KEY;
+}
 console.log('screen ahead tests passed');

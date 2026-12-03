@@ -1158,6 +1158,8 @@ Holographic 3D Stage (holo_spawn, holo_update, holo_inspect): you have a full We
 let lastFactIds = [];
 let frontNow = ''; // set just before each request (whereNow)
 let frontRead = ''; // the front window's text, read as the request arrived, when it is about the screen (screenahead.mjs)
+// It belongs to that request: cleared when the request ends, and never put in a Live call's instructions, which said
+// "read for this request just now" about a reading minutes old and sent it to Gemini unasked (review, 3 Dec).
 const crewLine = () => { const t = crewText(crewNow(), (sp) => modelName(sp.model), config.delegate); return t ? `${t}\n` : ''; };
 // live: for a Live call, with its own Voice line, and the facts the last Classic request used are left alone.
 // Other apps in a call: one-shot actions stay here; a long task goes to an operator agent on Classic's model (agents.mjs).
@@ -1171,7 +1173,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const selfEditLine = `- Jarvis self-access: read-only inspection & diagnostics (source, logs, crash dumps, PDBs, git status/diff/show) are ALLOWED. In-house edits: ${se.enabled ? (se.session ? `ENABLED (ask-first; active session grant under ${se.session.scopeRoot}, ${Math.max(1, Math.ceil(se.session.remainingMs / 60000))}m left; safety policy always asks once)` : 'ENABLED (ask-first via trusted operator prompt; never bypassed by Skip Allow)') : `OFF (read-only only; operator can enable "Allow Jarvis in-house edits" on the General page in ${PANEL})`}.`;
   const policyLine = approvedPolicies ? `\n- Approved local agent CLI policies (run_agent_policy runs routine local launches without re-asking; agent_policy manages via trusted approval):\n${approvedPolicies}` : '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${frontRead ? `${frontRead}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
+${frontNow ? `${frontNow}\n` : ''}${frontRead && !live ? `${frontRead}\n` : ''}${windowsLine()}${projectsLine()}${lanesLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}${linkedTools ? `\n${linkedTools}` : ''}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow file edits and commands" on the General page in ${PANEL} if they want it). Seeing the screen is not affected: take_screenshot and read_window only look, so use them whenever you're asked what's on screen`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
@@ -1447,12 +1449,14 @@ function watchWindows() {
 }
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
+let askedSinceQuiet = false; // the queue held a request of theirs since it last emptied (keepWarmSoon)
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
+  if (!news && !String(text).startsWith('(')) askedSinceQuiet = true; // a request of theirs, not a system line (keep-warm)
   const askedAt = Date.now(); // for the log: how long the request waited (behind others, getting ready) before it started
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter, askedAt)).catch((e) => console.error('prompt', e))
-    .finally(() => { if (--queued === 0) { maybeCompact(); primeSoon(); keepWarmSoon(); if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
+    .finally(() => { if (--queued === 0) { maybeCompact(); primeSoon(); keepWarmSoon(askedSinceQuiet); askedSinceQuiet = false; if (inflight.pending().some((i) => i.why === 'interrupted')) offerResume('interrupted').catch((e) => console.error('resume', e)); } });
   return running;
 }
 // The welcome tour: job tickets for what it can do and a medal for their goal, spoken when replies are.
@@ -1826,7 +1830,8 @@ function warmUp() {
 const PRIME_QUIET_MS = 3000;
 let primeTimer = null;
 // Nothing going on, on the Devin route: no request running or queued, not talking, not folding, not in setup.
-const devinQuiet = () => !busy && !queued && !voiceBusy && !compacting && !intro && !onboarding && config.provider === DEVIN_PROVIDER;
+// Not while they are typing a request either (the bar is open): a warm-up or a note would only make it wait (review, 3 Dec).
+const devinQuiet = () => !busy && !queued && !voiceBusy && !barAsk && !compacting && !intro && !onboarding && config.provider === DEVIN_PROVIDER;
 function primeSoon() {
   clearTimeout(primeTimer);
   if (config.primeAhead === false) return;
@@ -1850,9 +1855,14 @@ function primeSoon() {
 // so the notes come every minute (devin.mjs). Only an open session that has had a turn; a request that comes
 // meanwhile cancels the note (DevinChatAgent.keepWarm).
 let keepWarmTimer = null, keepWarmFrom = 0;
-function keepWarmSoon() {
-  keepWarmFrom = Date.now();
-  if (keepWarmTimer === null) armKeepWarm();
+// When the queue empties. The next note is a full interval from now, not on a fixed clock: Devin's session was just
+// used, so its cache is fresh, and a note seconds after a reply only gets in the way of a follow-up. byUser: the queue
+// held a request of theirs; only those start the window again, as a due reminder or agent news kept a note going
+// every minute all night when every turn did (review, 3 Dec).
+function keepWarmSoon(byUser) {
+  if (byUser) keepWarmFrom = Date.now();
+  clearTimeout(keepWarmTimer); keepWarmTimer = null;
+  if (Date.now() - keepWarmFrom < keepWarmMs(config.keepWarmFor, KEEP_WARM_FOR_MIN)) armKeepWarm();
 }
 function armKeepWarm() {
   const every = keepWarmMs(config.keepWarmEvery, KEEP_WARM_EVERY_MIN);
@@ -1981,9 +1991,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  // Nothing said 1.5 s in: one ready-made line (filler.mjs). Its timer starts with the reply's voice, as the request does.
+  // Nothing said 1.5 s into a request they spoke: one ready-made line (filler.mjs). Its timer starts with the reply's
+  // voice, as the request does. Not for a typed request, a retry of the same one, or a turn nobody asked for (a due
+  // reminder, a nudge, agent news): a reminder used to begin with "Got it." when nobody had said anything.
   const fillTurn = { n: null };
-  const filler = createFiller({ voice: config.filler === false ? null : voice, push: (t) => spoken?.push(t), onPlayed: (ms) => logLine('filler', { turn: fillTurn.n, ms }) });
+  const fillsIn = config.filler !== false && byVoice && ownRequest && !retrying;
+  const filler = createFiller({ voice: fillsIn ? voice : null, push: (t) => spoken?.push(t), onPlayed: (ms) => logLine('filler', { turn: fillTurn.n, ms }) });
   let stalled = false, watch = null, learnAfter = false;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
@@ -2192,6 +2205,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     }
   } finally {
     watch?.stop();
+    frontRead = '';
     busy = false; turnVoice = null; turnImage = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at

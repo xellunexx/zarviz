@@ -119,6 +119,49 @@ try {
   assert.equal(t.text, 'Echo: LAST LINE', 'the message is answered');
   assert.ok(Date.now() - t0 < 5000, `after the wait, not the whole warm-up (${Date.now() - t0} ms)`);
   assert.ok(log().filter((l) => l.prompt).at(-1).blocks[0].text.startsWith(DEVIN_TOOL_NOTE), 'with the opening block, on a session that never had the warm-up');
+
+  // 6. Stopped while it waits for the warm-up (Stop, or a typed request that interrupts it): it stops at once and its
+  //    message never goes to Devin. Before, the wait ignored the stop until the warm-up ended (up to 20 s) and then
+  //    sent the message anyway: Devin ran it in full, its tool calls included, with nobody listening (review, 3 Dec).
+  reset();
+  process.env.FAKE_DEVIN_DELAY_MS = '1500';
+  const stop6 = new AbortController();
+  a = make({ sessionKey: 's6', signal: stop6.signal });
+  warming = a.prime();
+  await settle(300);
+  const s6 = Date.now();
+  const stopped6 = turn(a, 'Delete the old builds');
+  await settle(200);
+  stop6.abort();
+  t = await stopped6;
+  const took6 = Date.now() - s6;
+  assert.ok(took6 < 900, `it stopped when told, not when the warm-up ended (${took6} ms)`);
+  assert.equal(t.text, '', 'nothing was answered');
+  assert.equal((await warming).primed, true, 'the warm-up itself goes on and finishes');
+  await settle(300);
+  assert.equal(log().filter((l) => l.prompt?.includes('Delete the old builds')).length, 0, 'the stopped message never reached Devin');
+  delete process.env.FAKE_DEVIN_DELAY_MS;
+  // The next message is answered. The stopped one stays in the history, as any stopped request does; Devin never
+  // had it, so it gets the conversation again, with it.
+  a.setSignal(new AbortController().signal);
+  t = await turn(a, 'What time is it');
+  assert.equal(t.text, 'Echo: LAST LINE', 'the next message is answered');
+  const next6 = log().filter((l) => l.prompt).at(-1);
+  assert.ok(next6.blocks[0].text.startsWith(DEVIN_TOOL_NOTE) && next6.blocks[0].text.includes('Delete the old builds'), 'with the conversation, the stopped message in it');
+
+  // 7. A stop that comes after the waits but before the message goes out (here while the live block is being made)
+  //    still keeps the message from Devin: the cancel alone only reaches a turn that is already running.
+  reset();
+  const stop7 = new AbortController();
+  a = make({ sessionKey: 's7', signal: stop7.signal });
+  t = await turn(a, 'Warm this session up');
+  assert.equal(t.text, 'Echo: LAST LINE');
+  const sent7 = log().filter((l) => l.prompt).length;
+  a.options = { ...a.options, transformContext: async (msgs) => { stop7.abort(); return transformContext(msgs); } };
+  t = await turn(a, 'Format the disk');
+  await settle(300);
+  assert.equal(t.text, '', 'nothing was answered');
+  assert.equal(log().filter((l) => l.prompt).length, sent7, 'nothing more went to Devin');
   console.log('devin prime tests passed');
 } finally {
   closeDevinChat();

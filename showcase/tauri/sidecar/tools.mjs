@@ -276,6 +276,16 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
   let lastRead = null; // { win, controls } from the latest read_window, to catch ids that went stale
+  // A read keeps the request and the order it started in. One that ends after a newer read began, or after its request
+  // ended, never replaces the newer page: screen-ahead (sidekick.mjs) stops waiting for its read after 400 ms but the
+  // read goes on, and it was filed under whatever request was current when it ended, so act_in_app's "front" was pinned
+  // to the old window and matched ids against a list that request never saw (review, 3 Dec).
+  let readSeq = 0, keptSeq = 0;
+  const keepRead = (seq, asOf, res) => {
+    if (seq < keptSeq || asOf !== turn) return;
+    keptSeq = seq;
+    lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn: asOf };
+  };
   // Bumped for every new request: what was seen before it may be another page, tab or app by now.
   let turn = 0;
   // Risky clicks the user allowed this request, as "app|kind": one Allow covers that kind in that app until the next request.
@@ -340,14 +350,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const t = String(target || 'front');
     // A window id from the registry (windows.mjs) reads that very window where it is, covered or not, without
     // bringing it forward. It used to be wrapped as an app name ("app:window:12") and never matched anything.
-    const spec = handsSpec(t), byId = spec.startsWith('window:');
+    const spec = handsSpec(t), byId = spec.startsWith('window:'), seq = ++readSeq, asOf = turn;
     const read = () => Promise.all([hands('ui', spec), hands('windows').catch(() => null)]);
     const [res, all] = await read().catch(async (err) => {
       // An app that isn't open is started; a window id that is gone is just gone (never "an app named window:12").
       if (t === 'front' || byId || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
       return read();
     });
-    lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+    keepRead(seq, asOf, res);
     onWindowRead(res.window.id, { controls: res.controls.length, summary: [res.window.title, ...(res.texts ?? []).slice(0, 3)].filter(Boolean).join(' · ') });
     const others = (all?.windows ?? []).filter((w) => w.app === res.window.app && w.id !== res.window.id).length;
     const head = `${res.window.app}${res.window.title ? ` — ${res.window.title}` : ''}${others ? ` (front window; ${res.window.app} has ${others} more, which draw with text also searches)` : ''}`;
@@ -992,7 +1002,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
         }),
         executionMode: 'sequential',
         execute: async ({ target = 'front', steps: given }, ctx) => {
-          const asked = String(target || 'front');
+          const asked = String(target || 'front'), actTurn = turn;
           const steps = given.filter((s) => !['read_window', 'take_screenshot', 'screenshot'].includes(s.do));
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
@@ -1072,7 +1082,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
             const note = (res.done ?? []).some((d) => /couldn't confirm the field took it/.test(d))
               ? '\nNot confirmed: the typed text couldn\'t be read back, so it may not be there. take_screenshot and check the text is in the field (or posted, with the box cleared) before telling the user it was done, sent or replied; if it isn\'t, say so.' : '';
             if (!res.controls) return `In ${res.window.app}: ${res.done.join(', ')}.${note}`;
-            lastRead = { win: res.window.id, app: res.window.app, controls: res.controls, turn };
+            keepRead(++readSeq, actTurn, res); // the page after the steps: the newest read, for the request that acted
             return `In ${res.window.app}: ${res.done.join(', ')}.${note}\nNow showing: ${res.window.title || res.window.app}\n${controlList(res.controls, res.texts)}`;
           }
         },

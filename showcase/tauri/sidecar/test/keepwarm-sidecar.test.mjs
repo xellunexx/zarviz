@@ -33,7 +33,9 @@ async function run(extra, check) {
   const ask = (text) => child.stdin.write(`${JSON.stringify({ type: 'voice', text, area: null, ms: null, via: null })}\n`);
   try {
     await until(() => events('start').length === 1, 'the start');
-    await check({ events, devin, until, ask });
+    const send = (m) => child.stdin.write(`${JSON.stringify(m)}
+`);
+    await check({ events, devin, until, ask, send });
   } finally {
     child.stdin.end(); child.kill();
     await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
@@ -70,5 +72,44 @@ await run({ keepWarmEvery: 0 }, async ({ events, devin, until, ask }) => {
   await settle(4000);
   assert.equal(events('keep_warm').length, 0);
   assert.equal(devin().filter((l) => l.prompt).length, 1, 'only the request went to Devin');
+});
+// 3. The next note comes a full interval after the last turn, not on a fixed clock (review, 3 Dec): a request that
+//    ended just before a tick got a note a moment later, while its cache was warm and a follow-up was likely.
+await run({ keepWarmEvery: 0.04, keepWarmFor: 0.2 }, async ({ events, until, ask }) => {
+  ask('what time is it');
+  await until(() => events('request_done').length === 1, 'the first request');
+  await until(() => events('keep_warm').length >= 1, 'the first note');
+  await settle(1000); // the old clock's next tick is about 1.4 s away
+  ask('and tomorrow');
+  await until(() => events('request_done').length === 2, 'the second request');
+  const end2 = events('request_done')[1].at;
+  await until(() => events('keep_warm').length >= 2, 'the next note');
+  const gap = events('keep_warm')[1].at - end2;
+  assert.ok(gap >= 2000, `the next note a full interval after the second request (${gap} ms)`);
+});
+// 4. Only their own requests keep the notes going (review, 3 Dec): a turn nobody asked for (a due reminder, agent
+//    news) restarted the window, so a reminder that repeats kept a note going every minute all night.
+await run({ keepWarmEvery: 0.04, keepWarmFor: 0.1 }, async ({ events, until, ask }) => {
+  ask('what time is it');
+  await until(() => events('request_done').length === 1, 'the request');
+  const end = events('request_done')[0].at;
+  await settle(Math.max(0, end + 4000 - Date.now()));
+  ask('(System, not the user: a reminder is due now: call the bank.)');
+  await until(() => events('request_done').length === 2, 'the system turn');
+  await settle(Math.max(0, end + 11000 - Date.now()));
+  const at = events('keep_warm').map((k) => k.at - end);
+  assert.equal(at.filter((ms) => ms > 6500).length, 0, `no note once 6 s have passed since their request (notes at ${at.join(', ')} ms)`);
+});
+// 5. Nothing goes out while the typing bar is open (review, 3 Dec): they are writing a request, which would then have
+//    had to cancel the note.
+await run({ keepWarmEvery: 0.04, keepWarmFor: 0.2 }, async ({ events, until, ask, send }) => {
+  ask('what time is it');
+  await until(() => events('request_done').length === 1, 'the request');
+  send({ type: 'write_tap' });
+  await until(() => events('write_tap').length === 1, 'the bar opening');
+  const opened = Date.now();
+  await settle(6000);
+  assert.equal(events('keep_warm').filter((k) => k.at > opened).length, 0, 'no note while the bar is open');
+  send({ type: 'write_tap' }); // and closed
 });
 console.log('keep-warm sidecar tests passed');

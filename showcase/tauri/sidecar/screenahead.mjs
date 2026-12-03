@@ -11,6 +11,7 @@
 // words for computer use, or a screen job under way (the request before used a screen tool a moment ago). Replayed
 // against those logs, the words catch 2 of 77 such requests and the job under way about a third of 105 (it fires on
 // 154 turns, 35 of which began with a look). 'always' reads for every request of theirs; 'off' never.
+import { environmentSecrets, redactValue } from '@kenkaiiii/gg-ai';
 import { isChitchat, jobKinds } from './route.mjs';
 
 export const SCREEN_AHEAD_MODES = ['screen', 'always', 'off'];
@@ -34,9 +35,13 @@ export function frontReadWhy({ mode, text, jobUnderWay = false, canRead = true }
   return jobUnderWay ? 'job' : null;
 }
 
-/** The reading as a line of the live state ('' when nothing was read). Long pages are cut, and say so. */
-export function frontReadLine(reading, max = SCREEN_AHEAD_CHARS) {
-  const r = String(reading ?? '').trim();
+/**
+ * The reading as a line of the live state ('' when nothing was read). Long pages are cut, and say so. Credentials on
+ * screen are hidden as in a read_window result, which the tool bridge redacts (claudecode.mjs): this reading reaches
+ * the model without passing it. secrets: values to hide wherever they appear (default: this process's own).
+ */
+export function frontReadLine(reading, max = SCREEN_AHEAD_CHARS, { secrets = environmentSecrets(process.env) } = {}) {
+  const r = redactValue(String(reading ?? ''), { secrets }).trim();
   if (!r) return '';
   const cut = r.length > max ? `${r.slice(0, max)}\n…(${r.length - max} more characters: read_window gives all of it)` : r;
   return `- The front window, read for this request just now (what read_window gives, and its ids work in act_in_app): start from this, and call read_window only for another window or once something has changed.\n${cut}`;

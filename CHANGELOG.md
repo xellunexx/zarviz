@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Speed work, fixed after a review before installing (3 Dec 2026)
+A blind, read-only review of the whole speed diff (three reviewers by area, each finding then attacked by a fourth
+that tried to refute it) found five defects that held up and six smaller ones it did not check. Each fix below has a
+test that was seen failing on the code before it.
+- **Stop was ignored during the warm-up wait, and the stopped message still ran** (`devin.mjs`). A request that came
+  while a new session was being warmed up waited for it (up to 20 s) without looking at Stop or at a typed request
+  that interrupted it, then sent the message anyway; a cancel only reaches a turn already running, so Devin ran it
+  in full, tool calls included, with nobody listening. Now the wait ends the moment the request is stopped (the
+  warm-up itself goes on), and `DevinLink.prompt` never sends a turn whose stop came before it went out. The stopped
+  message stays in the history with an empty reply, as any stopped request does; Devin never had it, so the next
+  message gives a new session the whole conversation. `test/devinprime.test.mjs` cases 6 and 7: stopped after 200 ms,
+  the request ended at once (it took 1,298 ms, the rest of the warm-up, before) and nothing reached the fake Devin;
+  case 7 fails with the send guard taken out.
+- **A late screen read was filed under the next request** (`tools.mjs`, outside the files this lane listed: the fault
+  is there). `read_window` stamped its reading with the request current when it ended. Screen-ahead stops waiting for
+  its read after 400 ms but the read goes on, so a slow one could end inside the next request and replace that
+  request's own reading: act_in_app's "front" was then pinned to the old window and matched ids against a list the
+  model never saw. A reading now keeps the request and the order it started in, and never replaces a newer one or
+  another request's. `test/hands.test.mjs`: pinned to window 21 (the late read) before, 11 after.
+- **The filler played on turns nobody asked for** (`sidekick.mjs`). It was switched on by the reply's voice, so a due
+  reminder, a focus nudge or agent news began with "Got it." when nobody had said anything, and typed requests got one
+  too. Now only a request they spoke gets it (not a retry of the same one). `test/filler-sidecar.test.mjs` case 4: a
+  typed request and a system line, 2 fillers before, 0 after.
+- **The screen read ahead skipped credential redaction** (`screenahead.mjs`). The tool bridge redacts every tool
+  result (bearer tokens, JWTs, private keys, values of Jarvis's own secrets); this reading reached the model without
+  passing it. `frontReadLine` now redacts it the same way. `test/screenahead.test.mjs`.
+- **The reading outlived its request** (`sidekick.mjs`). It stayed in module state and went into a Gemini Live call's
+  instructions, labelled "read for this request just now", minutes later. It is now cleared when the request ends and
+  never put in a Live call's instructions. Not covered by a test: no sidecar test runs a Live call (the change is two
+  lines; the reviewer's path was checked by reading the code).
+- Smaller ones from the same review (two of the six were the filler and the stale reading above): the keep-warm notes ran on a fixed clock, so one could go out seconds after a
+  reply (1,335 ms in the new test), now a full interval after the last turn; every turn restarted the 30-minute window,
+  so a repeating reminder kept a note going every minute all night, now only their own requests do; notes and warm-ups
+  could start while the typing bar was open, now they wait. `test/keepwarm-sidecar.test.mjs` cases 3 to 5.
+- **Left open:** on the Claude Code route, Anthropic's server-side web search does not tell the filler, so the line
+  the model writes before it can be said after the filler (a doubled acknowledgement). No test drives that event
+  through the sidecar, and the operator's chat runs on Devin; not changed.
+
 ### Speed work, keep-warm every minute (the operator's call, 3 Dec 2026)
 - `keepWarmEvery` now defaults to 1 minute instead of 4, because Devin kept an idle session's cache about 60 s (the
   measurements under "keep-warm" below: notes every 4 minutes found the cache cold in 4 of 5 sessions, notes every

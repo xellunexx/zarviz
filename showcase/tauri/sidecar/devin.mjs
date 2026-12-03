@@ -242,13 +242,17 @@ export function acpBlocks(content) {
  * One Devin process with one ACP session, and our tools on a socket as its MCP server. Options: model, tools, signal
  * (a function: the signal our tools run under now), cwd, devin ({ bin, args }). Its events go to `sink` (set per turn).
  */
+// What prompt() gives for a turn stopped before it went out.
+const NOT_SENT = Object.freeze({ stopReason: 'cancelled', usage: { inputTokens: 0, outputTokens: 0 } });
 export class DevinLink {
   sink = null;
   #o; #proc = null; #sock = null; #sessionId = null; #seq = 0; #waiters = new Map(); #tags = new Set();
-  #stderr = ''; #dead = null; #starting = null; #last = Promise.resolve();
+  #stderr = ''; #dead = null; #starting = null; #last = Promise.resolve(); #sent = 0;
   // The model as Devin names it: a chat model's "devin/<id>" or a subagent's bare id.
   constructor(options) { this.#o = { ...options, model: options.model ? devinModelOf(options.model) : options.model }; }
   get alive() { return !!this.#sessionId && !this.#dead; }
+  /** How many turns have gone out to Devin on this link (one that was stopped before it went out doesn't count). */
+  get sent() { return this.#sent; }
   get started() { return !!this.#starting; }
   /** Failed or closed: it can't take another turn. (Started and still connecting is not dead.) */
   get dead() { return !!this.#dead; }
@@ -334,15 +338,21 @@ export class DevinLink {
   #lastError() { return this.#stderr.split(/\r?\n/).filter((l) => /\b(ERROR|error:)/.test(l)).at(-1) ?? ''; }
 
   /** One turn: blocks in, events to sink while it runs. → { stopReason, usage } in gg-agent's terms. Throws in words.
-   *  Turns go one after another: a cancelled one ends (its last chunks with it) before the next one listens. */
-  async prompt(blocks, sink) {
+   *  Turns go one after another: a cancelled one ends (its last chunks with it) before the next one listens.
+   *  signal: a turn stopped before it goes out (while an earlier one ends, or Devin starts) never goes. */
+  async prompt(blocks, sink, signal) {
     const prev = this.#last;
     let done;
     this.#last = new Promise((r) => { done = r; });
     try {
       await prev;
+      // A cancel only reaches a turn that is running, so a stop that came earlier has to keep it from going at all:
+      // without this, a stopped message still went out and Devin ran it in full, tool calls included (review, 3 Dec).
+      if (signal?.aborted) return NOT_SENT;
       await this.start();
+      if (signal?.aborted) return NOT_SENT;
       this.sink = sink;
+      this.#sent++;
       const r = await this.#request('session/prompt', { sessionId: this.#sessionId, prompt: blocks });
       if (r.error) throw new Error(devinError(r.error.message, this.#o.model));
       const u = r.result?.usage ?? {}, cached = u.cachedReadTokens ?? 0;
@@ -379,7 +389,7 @@ async function* turnOn(link, blocks, signal, onAbort) {
   let failure = null, end = null;
   const abort = () => { onAbort(); q.close(); };
   if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
-  const turn = link.prompt(blocks, (e) => { if (!signal?.aborted) q.push(e); }).then((r) => { end = r; }, (e) => { failure = e.message; }).finally(() => q.close());
+  const turn = link.prompt(blocks, (e) => { if (!signal?.aborted) q.push(e); }, signal).then((r) => { end = r; }, (e) => { failure = e.message; }).finally(() => q.close());
   try {
     for await (const e of q.drain()) yield e;
     if (!signal?.aborted) await turn;
@@ -463,6 +473,19 @@ export const keepWarmMs = (v, d) => (typeof v === 'number' && Number.isFinite(v)
 export const DEVIN_PRIME_NOTE = '(From Jarvis, the app running you: this session is being made ready before the user\'s next message, and nobody is waiting on it. There is nothing to do for them yet, so don\'t call any tool. Reply with the single word: ready)';
 // How long a message that arrives during the warm-up waits for it (from the message's arrival) before cancelling it.
 const PRIME_WAIT_MS = 20_000;
+// A signal's abort as a promise to race a wait against (→ STOPPED); off() drops the listener once the wait is over.
+const STOPPED = Symbol('stopped');
+function whenAborted(signal) {
+  let off = () => {};
+  const promise = new Promise((r) => {
+    if (!signal) return;
+    if (signal.aborted) { r(STOPPED); return; }
+    const f = () => r(STOPPED);
+    signal.addEventListener('abort', f, { once: true });
+    off = () => signal.removeEventListener('abort', f);
+  });
+  return { promise, off: () => off() };
+}
 // Devin holds exactly this history (the messages before the next one): the warm-up carried it.
 const primedFor = (held, before) => !!held.primed && before.length === held.primed.count && (before.length === 0 || fingerprint(before.at(-1)) === held.primed.anchor);
 
@@ -577,17 +600,28 @@ export class DevinChatAgent {
     // Devin (measured live: 4 of 5 such first requests took 12.3 to 36.7 s, against 7.6 to 14.5 s with no warm-up).
     // Only a warm-up still going after primeWaitMs is cancelled; since what a cancelled turn left in the session can't
     // be known, that session is dropped and this message starts a new one.
+    // A stop while it waits ends the wait at once; the warm-up itself goes on (it still readies the session).
     if (held.priming) {
       const waitMs = o.primeWaitMs ?? PRIME_WAIT_MS;
       let timer;
       const late = new Promise((r) => { timer = setTimeout(() => r(null), waitMs); });
-      let r = await Promise.race([held.priming, late]);
-      clearTimeout(timer);
-      if (!r) { held.primeStop?.abort(); r = await held.priming; }
-      if (!r.primed) { closeDevinChat(); held = this.#link(); }
+      const stopped = whenAborted(o.signal);
+      let r = await Promise.race([held.priming, late, stopped.promise]);
+      clearTimeout(timer); stopped.off();
+      if (r !== STOPPED) {
+        if (!r) { held.primeStop?.abort(); r = await held.priming; }
+        if (!r.primed) { closeDevinChat(); held = this.#link(); }
+      }
     }
     // A keep-warm note still out: cancelled too, but the session stays (nothing in it is needed or missing).
-    if (held.warming) { held.warmStop?.abort(); await held.warming; }
+    if (held.warming && !o.signal?.aborted) { held.warmStop?.abort(); await held.warming; }
+    // Stopped before anything went out: nothing goes. The message stays in our history with an empty reply, as any
+    // stopped one does; Devin never had it, so what it has seen is left as it was.
+    if (o.signal?.aborted) {
+      this.messages.push({ role: 'assistant', content: [{ type: 'text', text: '' }] });
+      yield { type: 'agent_done', totalTurns: 1 };
+      return { message: this.messages.at(-1) };
+    }
     // What Devin already has: everything before this message, if this link saw exactly that history (in a turn, or
     // in the warm-up).
     const history = this.messages.filter((m) => m.role !== 'system');
@@ -605,7 +639,7 @@ export class DevinChatAgent {
       blocks.unshift({ type: 'text', text: intro });
     }
     let text = '';
-    const link = held.link;
+    const link = held.link, sentBefore = link.sent;
     try {
       for await (const e of turnStream(link, blocks, o.signal)) {
         if (e.type === 'text_delta') text += e.text;
@@ -613,10 +647,14 @@ export class DevinChatAgent {
       }
     } finally {
       this.messages.push({ role: 'assistant', content: [{ type: 'text', text }] });
-      held.turns = (held.turns ?? 0) + 1;
-      held.primed = null; // from here on what it has seen is tracked turn by turn
-      if (link.alive) held.seen = { count: this.messages.filter((m) => m.role !== 'system').length, anchor: fingerprint(this.messages.at(-1)) };
-      else held.seen = null;
+      // Stopped before it went out (link.prompt): Devin's session doesn't have it, so what it has seen is unchanged
+      // and the next message, finding our history longer than that, gives a new session the whole conversation.
+      if (link.sent > sentBefore) {
+        held.turns = (held.turns ?? 0) + 1;
+        held.primed = null; // from here on what it has seen is tracked turn by turn
+        if (link.alive) held.seen = { count: this.messages.filter((m) => m.role !== 'system').length, anchor: fingerprint(this.messages.at(-1)) };
+        else held.seen = null;
+      }
     }
     yield { type: 'agent_done', totalTurns: 1 };
     return { message: this.messages.at(-1) };

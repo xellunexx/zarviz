@@ -22,7 +22,7 @@ if (a[0] === 'act' && JSON.parse(a[1]).app === 'HopTest') {
   console.error('not progress');
 }
 if (a[0] === 'find-text') o = { ok: true, matches: [{ text: a[2], match: 'exact', role: 'button', bounds: [100, 100, 80, 24], window: win }] };
-if (a[0] === 'ui') o = { ok: true, window: win, controls: [], texts: [], note: 'Nothing to list.' };
+if (a[0] === 'ui') { if (win.slowUi) { const t = Date.now(); while (Date.now() - t < win.slowUi); } o = { ok: true, window: win, controls: [], texts: [], note: 'Nothing to list.' }; }
 if (a[0] === 'front') { if (win.slowFront) { const t = Date.now(); while (Date.now() - t < 2000); } o = { ok: true, app: win.app, title: win.title, ...(win.url ? { url: win.url } : {}) }; }
 if (a[0] === 'capture') { fs.writeFileSync(a[1], 'x'); o = { ok: true, file: a[1], window: win, pixels: [800, 600] }; }
 console.log(JSON.stringify(o));
@@ -367,6 +367,28 @@ assert.match(opened, /no app called "NoSuchAppJarvisTest"/, 'treated as a link o
     await typeFront();
     assert.equal(lastPlan().window, undefined, 'after an open: no pin to the window read before it');
   }
+}
+// Regression (review, 3 Dec): a read that ends after a newer request began must not replace that request's own read.
+// Screen-ahead stops waiting for its read after 400 ms, but the read goes on; it was filed under the request that was
+// current when it ended, so act_in_app's "front" was pinned to the old window and matched ids against a list the model
+// of the new request never saw.
+{
+  const front = path.join(dir, 'front.json');
+  const made = createTools({ allowActions: () => true, ui: () => {}, ask: async () => 'Allow', openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' });
+  const T = (n) => made.tools.find((t) => t.name === n);
+  const lastPlan = () => JSON.parse(calls().filter((c) => c[0] === 'act').at(-1)[1]);
+  made.nextTurn(); fs.writeFileSync(log, '');
+  fs.writeFileSync(front, JSON.stringify({ id: 21, app: 'Mail', title: 'old', bounds: [0, 0, 800, 600], slowUi: 1500 }));
+  const late = T('read_window').execute({ target: 'front' }, ctx);
+  for (let i = 0; i < 150 && !fs.readFileSync(log, 'utf8').includes('["ui"'); i++) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 200)); // the slow helper has read which window it is
+  made.nextTurn();
+  fs.writeFileSync(front, JSON.stringify({ id: 11, app: 'Notes', title: 'new', bounds: [0, 0, 800, 600] }));
+  await T('read_window').execute({ target: 'front' }, ctx);
+  await late;
+  await T('act_in_app').execute({ target: 'front', steps: [{ do: 'type', text: 'hi' }] }, ctx);
+  assert.equal(lastPlan().window, 11, 'pinned to the window read in this request, not to the late read of the one before');
+  fs.rmSync(front);
 }
 // One Allow covers that kind of risky click in that app for the rest of the request; rememberAllow: false (the
 // operator agent, whose whole job is one request) asks every time.
