@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { AGENT_TYPES, SCREEN_TOOLS, agentNews, agentSystem, canNudge, checkFinish, createAgents, folderName, holdAfterLaunch, liveAgentsText, newsDesk, newsText, toolsFor, wantsAgent } from '../agents.mjs';
+import { recordLaunchCommit } from '../launchcommits.mjs';
 import { checkLink, checkOpen, checkRead, checkWrite } from '../safety.mjs';
 
 const day = new Date(2026, 10, 13, 14, 5);
@@ -432,11 +433,20 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
 // are refused, typed (ToolRefused, gate post-launch). Watching and steering the lanes, read-only connection tools and
 // further launches stay allowed (3 Dec: lane_status, agent_report and fleet_status were refused right after send_agent).
 // The next request has everything back. The rollback switch restores the old blanket refusal.
+// The fake launching tools commit their launch the way the real ones do (launchcommits.mjs), unless a dry run or a
+// failure: the gate arms on that commit, never on a tool's name.
+const LAUNCHERS = new Set(['send_agent', 'run_agent_policy', 'use_claude_code', 'use_antigravity']);
+const fakeTool = (ran) => (name) => ({ name, execute: async (args = {}, ctx) => {
+  ran.push(name);
+  if (args.fail) throw new Error('the launch failed');
+  if (LAUNCHERS.has(name) && !args.dry_run && args.detached !== false) recordLaunchCommit(ctx, { tool: name, runId: `${name}-run` });
+  return 'ok';
+} });
 {
   let req = 1; const ran = [];
   const names = ['send_agent', 'take_screenshot', 'lane_status', 'agent_report', 'use_connection', 'run_agent_policy', 'run_command', 'tell_agent', 'brand_new_tool'];
   const readOnly = (server, tool) => server === 'apex-fleet' && tool === 'fleet_status';
-  const tools = holdAfterLaunch(names.map((name) => ({ name, execute: async () => { ran.push(name); return 'ok'; } })), () => req, { mcpReadOnly: readOnly });
+  const tools = holdAfterLaunch(names.map(fakeTool(ran)), () => req, { mcpReadOnly: readOnly });
   const t = Object.fromEntries(tools.map((x) => [x.name, x]));
   assert.equal(await t.take_screenshot.execute({}), 'ok', 'tools work before any launch');
   await t.send_agent.execute({});
@@ -458,6 +468,32 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   const old = holdAfterLaunch(['send_agent', 'lane_status'].map((name) => ({ name, execute: async () => 'ok' })), () => 4, { gate: () => false });
   await old[0].execute({});
   assert.match(await old[1].execute({}), /^Not done: an agent just launched/);
+}
+// Every launching tool arms the gate when its launch is committed (independent review, 3 Dec: the gate armed only for
+// send_agent by name, so after run_agent_policy launched a lane, run_command still ran). A dry run, a failed launch and
+// a run that finished within its call (not detached) leave nothing working, so they hold nothing back.
+{
+  let req = 10; const ran = [];
+  const names = ['run_agent_policy', 'use_claude_code', 'use_antigravity', 'run_command', 'take_screenshot', 'draw'];
+  const t = Object.fromEntries(holdAfterLaunch(names.map(fakeTool(ran)), () => req).map((x) => [x.name, x]));
+  await t.run_agent_policy.execute({ id: 'devin', dry_run: true });
+  assert.equal(await t.run_command.execute({ command: 'dir' }), 'ok', 'a dry run launched nothing: nothing is held');
+  await assert.rejects(t.run_agent_policy.execute({ id: 'devin', fail: true }), /the launch failed/);
+  assert.equal(await t.run_command.execute({ command: 'dir' }), 'ok', 'a failed launch holds nothing');
+  await t.run_agent_policy.execute({ id: 'devin', detached: false });
+  assert.equal(await t.run_command.execute({ command: 'dir' }), 'ok', 'a run that finished within its call left nothing working');
+  await t.run_agent_policy.execute({ id: 'devin', detached: true });
+  await assert.rejects(t.run_command.execute({ command: 'dir' }), (e) => e.name === 'ToolRefused' && e.gate === 'post-launch', 'after run_agent_policy launched a lane, run_command is refused');
+  for (const [launcher, after] of [['use_claude_code', 'take_screenshot'], ['use_antigravity', 'draw']]) {
+    req++;
+    assert.equal(await t[after].execute({}), 'ok', `a new request: ${after} works`);
+    await t[launcher].execute({});
+    await assert.rejects(t[after].execute({}), (e) => e.gate === 'post-launch', `after ${launcher}, ${after} is refused`);
+  }
+  // A commit made by another call (a launch from a cancelled request landing meanwhile) does not arm this request.
+  req++;
+  recordLaunchCommit({ toolCallId: 'elsewhere' }, { tool: 'run_agent_policy', runId: 'late' });
+  assert.equal(await t.run_command.execute({ command: 'dir' }, { toolCallId: 'mine' }), 'ok');
 }
 
 // Usage is published, not only counted (3 Dec: aorj's card said 0 while it had used 109,327 tokens), and a turn that

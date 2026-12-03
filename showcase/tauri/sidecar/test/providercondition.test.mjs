@@ -104,4 +104,56 @@ assert.equal(classifyCondition('Usage limit reached', { channel: 'reason', obser
 }
 assert.equal(proseClass('Reached free model rate limit'), 'burst_rate_limit');
 
+// 7. Each log line has its own observation (independent review, 3 Dec). The file's time is when its LAST line was
+// written, so it is the time of a condition only when nothing came after the condition's own report.
+{
+  const fileAt = Date.parse('2026-12-03T07:40:00Z');
+  const QUOTA = 'Error: You have exceeded your current quota, please check your plan and billing details (insufficient_quota)';
+  const c = classifyCondition([QUOTA, 'newer normal work output after the error', 'still working and writing output'], { channel: 'log', observedAt: fileAt });
+  assert.equal(c.class, 'hard_quota');
+  assert.equal(c.laterWork, 2, 'two lines of work were written after it');
+  assert.equal(c.observedAt, null, 'when the error itself was written is not known: the file\'s time belongs to its last line');
+  assert.equal(conditionStatus(c, { now: fileAt }), 'superseded', 'newer work in the same file clears it (append order)');
+  // The error's own details (the vendor's JSON) are part of it, not newer work: v9rpb stays current.
+  const v = classifyCondition(V9RPB_STDERR, { channel: 'log', observedAt: V9RPB_AT });
+  assert.deepEqual([v.laterWork, v.observedAt, conditionStatus(v, { now: V9RPB_AT + 5 * S })], [0, V9RPB_AT, 'current']);
+  // Stack frames are details too; a retry notice is the vendor waiting, not work, and its time is read.
+  const st = classifyCondition(['Error: 503 Service Unavailable', 'at fetchModel (client.js:10:5)', 'at async run (agent.js:4:2)'], { channel: 'log', observedAt: fileAt });
+  assert.deepEqual([st.class, st.laterWork, st.observedAt], ['capacity_overload', 0, fileAt]);
+  const w = classifyCondition(['Error: 429 Too Many Requests', 'Retrying in 20 seconds...'], { channel: 'log', observedAt: fileAt });
+  assert.deepEqual([w.class, w.laterWork, w.observedAt, w.resetAt], ['burst_rate_limit', 0, fileAt, fileAt + 20 * S]);
+  assert.equal(conditionStatus(w, { now: fileAt + 5 * S }), 'current');
+  // A newer condition after older work is the one read, and nothing came after it.
+  const n = classifyCondition([QUOTA, 'working again', 'Error: 429 Too Many Requests'], { channel: 'log', observedAt: fileAt });
+  assert.deepEqual([n.class, n.laterWork, n.observedAt], ['burst_rate_limit', 0, fileAt]);
+  // A failure reason is one report, written as a whole: no line in it is "later work".
+  const r = classifyCondition(['Usage limit reached', 'please try later'], { channel: 'reason', observedAt: fileAt });
+  assert.deepEqual([r.laterWork, r.observedAt], [0, fileAt]);
+}
+
+// 8. A line's own time stamp is when it was written, never the provider's reset time (independent review, 3 Dec: the
+// first ISO time in the block was taken as the reset, so a real quota read "reset-passed").
+{
+  const t0 = Date.parse('2026-12-03T07:00:00Z'), t20 = Date.parse('2026-12-03T07:20:00Z');
+  const QUOTA = 'Error: You have exceeded your current quota, please check your plan and billing details (insufficient_quota)';
+  const c = classifyCondition([`2026-12-03T07:00:00Z ${QUOTA}`, '2026-12-03T07:20:00Z newer normal work output after the error'], { channel: 'log', observedAt: t20 });
+  assert.deepEqual([c.class, c.resetAt, c.resetBasis, c.observedAt, c.laterWorkAt], ['hard_quota', null, null, t0, t20], 'no reset said; its own stamp is when it was observed');
+  assert.equal(conditionStatus(c, { now: t20 + MIN }), 'superseded');
+  // Reset-like words elsewhere in the line ("try again after") made the old parser take the line's own stamp.
+  const alone = classifyCondition(['2026-12-03T07:00:00Z Error: You have exceeded your current quota (insufficient_quota). Please try again after checking your plan.'], { channel: 'log', observedAt: t0 });
+  assert.deepEqual([alone.class, alone.resetAt], ['hard_quota', null]);
+  assert.equal(conditionStatus(alone, { now: t20 + 60 * MIN }), 'current-reset-unmeasured', 'a quota alone is never reset-passed by its own stamp');
+  // A reset time that is stated, after a stamp: read, and a relative one is measured from the line's own stamp.
+  const abs = classifyCondition(['2026-12-03T07:00:00Z Error: 429 Too Many Requests, retry after 2026-12-03T07:05:00Z'], { channel: 'log', observedAt: t20 });
+  assert.deepEqual([abs.resetAt, abs.resetBasis, abs.observedAt], [Date.parse('2026-12-03T07:05:00Z'), 'absolute-iso', t0]);
+  const rel = classifyCondition(['[2026-12-03 09:00:00] ERROR rate limit exceeded, try again in 30 seconds'], { channel: 'log', observedAt: t20 });
+  const local9 = new Date(2026, 11, 3, 9, 0, 0).getTime();
+  assert.deepEqual([rel.class, rel.observedAt, rel.resetAt], ['burst_rate_limit', local9, local9 + 30 * S], 'a stamp without a zone is local time');
+  // parseResetAt alone: a time only counts when reset or retry wording is attached to it.
+  assert.equal(parseResetAt('2026-12-03T07:00:00Z Error: quota exceeded, it resets after the billing cycle', { observedAt: t0 }).at, null);
+  assert.equal(parseResetAt('Error at 2026-12-03T07:00:00Z: rate limited; retry after a while', { observedAt: t0 }).at, null);
+  assert.equal(parseResetAt('quota exceeded. Resets at 2026-12-04T00:00:00Z', { observedAt: t0 }).at, Date.parse('2026-12-04T00:00:00Z'));
+  assert.equal(parseResetAt('{"error":"rate_limited","reset_at":"2026-12-03T08:00:00Z"}', { observedAt: t0 }).at, Date.parse('2026-12-03T08:00:00Z'), "a vendor's reset field");
+}
+
 console.log('providercondition tests: passed');

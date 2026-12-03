@@ -12,7 +12,7 @@ import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mj
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 import { ACTIONS_WHERE } from './toggles.mjs';
-import { recordLaunchCommit } from './launchcommits.mjs';
+import { launchCommittedIn, recordLaunchCommit } from './launchcommits.mjs';
 import { usageOf } from './usage.mjs';
 import { ALLOWED_AFTER_LAUNCH, ToolRefused, capabilityOf } from './toolcapability.mjs';
 
@@ -245,14 +245,21 @@ const REPORT_MAX = 1200;
 // outcome log records as refused, never ok and never aborted. gate() false (settings "orchestrationRepair":
 // { "postLaunchGate": false }): the old rule, every other tool answered with a refusal text, for rollback.
 // mcpReadOnly(server, tool): whether a connection marks a tool read-only (mcp.mjs), so a read-only one is watching.
+// It arms when the call it wrapped committed a launch (launchcommits.mjs), whichever launching tool that was:
+// send_agent, run_agent_policy (detached), use_claude_code (an agent waiting for its Start), use_antigravity (a chat
+// opened there). Independent review, 3 Dec: it armed only for send_agent by name, so after run_agent_policy launched a
+// lane, run_command still ran. A dry run, a failed launch, or a run that finished within its call (run_agent_policy
+// not detached: nothing is left working) commits nothing, so it holds nothing back. With the gate off, the old rule.
 export function holdAfterLaunch(tools, requestOf, { gate = () => true, mcpReadOnly = null } = {}) {
   let launchedIn = null;
+  const gateOn = () => { try { return gate() !== false; } catch { return true; } };
   for (const t of tools) {
     const run = t.execute;
-    t.execute = async (args, ctx) => {
+    t.execute = async (args, given) => {
+      // The call's own context, so a commit made by this call is found again after it (one is made when none came).
+      const ctx = given && typeof given === 'object' ? given : {};
       if (t.name !== 'send_agent' && launchedIn != null && launchedIn === requestOf()) {
-        let capable = true;
-        try { capable = gate() !== false; } catch {}
+        const capable = gateOn();
         if (!capable) return 'Not done: an agent just launched, and the launch is your whole reply to this request. Stop now and write nothing more.';
         const cap = capabilityOf(t.name, args, { mcpReadOnly });
         if (!ALLOWED_AFTER_LAUNCH.has(cap)) {
@@ -260,7 +267,7 @@ export function holdAfterLaunch(tools, requestOf, { gate = () => true, mcpReadOn
         }
       }
       const out = await run(args, ctx);
-      if (t.name === 'send_agent') launchedIn = requestOf();
+      if (gateOn() ? !!launchCommittedIn(ctx) : t.name === 'send_agent') launchedIn = requestOf();
       return out;
     };
   }
@@ -848,8 +855,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), folder: z.string().max(400).optional(),
         access: z.enum(['edit', 'full']).optional(), model: z.string().max(60).optional(), continue: z.string().max(12).optional(),
       }),
-      execute: async ({ title, brief, folder, access, model, continue: cont }) => {
+      execute: async ({ title, brief, folder, access, model, continue: cont }, ctx) => {
         const a = await start({ type: 'claude_code', title, brief, folder, access, model, continue: cont });
+        // Handed off: the agent exists (waiting for the Start), so this request does not do its work itself.
+        if (a?.id) recordLaunchCommit(ctx, { tool: 'use_claude_code', runId: a.id, lane: `jarvis-agent:${a.runs > 1 ? `${a.id}.${a.runs}` : a.id}` });
         return `${a.id} is waiting for ${userName}'s yes on its row: ${a.ask.question} Tell them in one short line; it starts when they press Start or say yes to you.`;
       },
     },

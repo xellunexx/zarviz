@@ -11,6 +11,7 @@ process.env.HOME = TMP; process.env.USERPROFILE = TMP; delete process.env.JARVIS
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
 const { resolveToolSchema } = await import('@kenkaiiii/gg-ai');
 const { createAgents } = await import('../agents.mjs');
+const { takeLaunchCommit } = await import('../launchcommits.mjs');
 const { checkLink, checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const J = await import('../jobs.mjs');
 
@@ -187,8 +188,13 @@ cc = CC;
 
 // The chat's ways in: use_claude_code asks (its answer says so); send_agent and scheduled jobs can't make one.
 {
-  const said = await tool('use_claude_code').execute({ title: 'Fix CSS', brief: 'Fix the CSS.', folder: project });
+  const said = await tool('use_claude_code').execute({ title: 'Fix CSS', brief: 'Fix the CSS.', folder: project }, { toolCallId: 'cc-1' });
   assert.match(said, /waiting for Ken's yes on its row/);
+  // Handed off: its launch is committed, so the post-launch gate arms on it (independent review, 3 Dec).
+  const handed = takeLaunchCommit('cc-1');
+  assert.equal(handed?.tool, 'use_claude_code');
+  assert.match(handed?.lane ?? '', /^jarvis-agent:/);
+  assert.ok(said.startsWith(handed.runId), 'the commit names the agent that is waiting');
   assert.ok(!resolveToolSchema(tool('send_agent')).properties.type.enum.includes('claude_code'), 'not through send_agent');
   assert.deepEqual(resolveToolSchema(tool('use_claude_code')).properties.access.enum, ['edit', 'full']);
   await assert.rejects(J.addJob({ title: 'Nightly fix', brief: 'Fix things.', type: 'claude_code', due: 'in 1h' }), /can't be scheduled/);

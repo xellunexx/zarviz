@@ -356,10 +356,11 @@ export function inspectExternalRun(runDir, meta, {
       const q = classifyQuotaEvidenceLegacy(texts);
       return { quota: q ? { evidence: q.line, subtype: q.subtype } : null, throttle: null };
     }
+    // A log condition that newer work followed in its own file did not end the run (independent review, 3 Dec).
     const fromErr = classifyCondition(stderr.lines, { channel: 'log', observedAt: stderr.mtimeMs || null });
     const fromOut = classifyCondition(stdout.lines, { channel: 'log', observedAt: stdout.mtimeMs || null });
     const fromReason = classifyCondition([meta.error, meta.reason].filter(Boolean), { channel: 'reason', observedAt: completedAt ?? (runJsonMtime || null) });
-    const cond = [fromErr, fromReason, fromOut].filter(Boolean).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
+    const cond = [fromErr, fromReason, fromOut].filter((c) => c && !(c.laterWork > 0)).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
     if (!cond) return { quota: null, throttle: null };
     condition = { ...cond, status: conditionStatus(cond, { now }) };
     const words = `${describeCondition(cond, { now, status: condition.status })} · ${cond.line}`;
@@ -544,15 +545,21 @@ export function inspectExternalRun(runDir, meta, {
       const recentCombined = [...stderr.lines.slice(-6), ...stdout.lines.slice(-6)];
       let quotaHit = null, throttleHit = null;
       if (conditions) {
-        // A condition in the tail holds only while it is current: its reset has not passed and no newer work was seen
-        // on any other channel (the vendor's log, the other pipe). An old tail line never outranks newer evidence.
+        // A condition in the tail holds only while it is current: its reset has not passed, no newer work was written
+        // after it in its own file (append order: the file's time is its last line's, never every line's), and no
+        // newer work was seen on any other channel (the vendor's log, the other pipe). An old line never outranks
+        // newer evidence. The file's time is passed as when it was LAST written; each line's own time is worked out
+        // in classifyCondition.
         const fromErr = classifyCondition(stderr.lines.slice(-6), { channel: 'log', observedAt: stderr.mtimeMs || null });
         const fromOut = classifyCondition(stdout.lines.slice(-6), { channel: 'log', observedAt: stdout.mtimeMs || null });
-        const cond = [fromErr, fromOut].filter(Boolean).sort((a, b) => (b.observedAt ?? 0) - (a.observedAt ?? 0))[0] ?? null;
-        if (cond) {
-          const others = [cond === fromErr ? (stdout.bytes ? stdout.mtimeMs : null) : (stderr.bytes ? stderr.mtimeMs : null), ...channels.filter((c) => c.channel !== 'stdout' && c.channel !== 'stderr').map((c) => c.at)];
+        const judged = [fromErr, fromOut].filter(Boolean).map((c) => {
+          const others = [c === fromErr ? (stdout.bytes ? stdout.mtimeMs : null) : (stderr.bytes ? stderr.mtimeMs : null), ...channels.filter((x) => x.channel !== 'stdout' && x.channel !== 'stderr').map((x) => x.at)];
           const otherAt = others.filter(Number.isFinite).reduce((m, x) => Math.max(m, x), -Infinity);
-          const status = conditionStatus(cond, { now, progressAt: Number.isFinite(otherAt) ? otherAt : null });
+          return { c, status: conditionStatus(c, { now, progressAt: Number.isFinite(otherAt) ? otherAt : null }) };
+        }).sort((a, b) => (isCurrent(b.status) - isCurrent(a.status)) || ((b.c.observedAt ?? 0) - (a.c.observedAt ?? 0)));
+        const cond = judged[0]?.c ?? null;
+        if (cond) {
+          const status = judged[0].status;
           condition = { ...cond, status };
           if (isCurrent(status)) {
             if (cond.class === 'hard_quota') quotaHit = { evidence: `${describeCondition(cond, { now, status })} · ${cond.line}`, subtype: legacySubtype(cond) };

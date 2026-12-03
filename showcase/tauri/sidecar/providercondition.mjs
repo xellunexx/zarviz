@@ -91,6 +91,30 @@ export function proseClass(line) {
   return null;
 }
 
+// ---------- a log line's own time stamp ----------
+// "2026-12-03T07:00:00Z …", "[2026-12-03 09:14:41.123] …", with a zone or without one (then local time): when that
+// line was written. It is observation metadata, never a reset time (independent review, 3 Dec: the first ISO time in
+// an error's block, often the line's own stamp, was read as the provider's reset, so a real quota read reset-passed).
+const LINE_STAMP_RE = /^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)\]?(?=\s|$)\s*/i;
+/** A log line's own stamp, taken off its text. → { at: epoch ms or null, text }. */
+export function lineStamp(line) {
+  const s = String(line ?? '');
+  const m = LINE_STAMP_RE.exec(s);
+  if (!m) return { at: null, text: s };
+  const at = Date.parse(m[1].replace(' ', 'T').replace(',', '.').replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+  return Number.isFinite(at) ? { at, text: s.slice(m[0].length) } : { at: null, text: s };
+}
+
+// ---------- what belongs to an error's report, and what is newer work ----------
+// After an error line come its own details (a vendor's JSON, a stack, a retry notice) and then, perhaps, newer work.
+// Details: lines inside brackets the error opened, closing brackets, "key": value lines, stack frames, "Caused by".
+const DETAIL_RE = /^(?:at\s+(?:async\s+)?[\w$.<>[\]]+\s*\(|at\s+\S+:\d+:\d+|[}\])]+[,;]?$|["'][^"'\n]{1,80}["']\s*:|\.{3}\s*\d+\s+more\b|caused\s+by\b)/i;
+// The vendor waiting it out, not work: "Retrying in 20 seconds", "backing off", "will retry".
+const WAIT_RE = /\b(?:retrying|retry(?:ing)?\s+(?:in|after)|waiting\s+(?:for|until)|backing\s+off|will\s+retry|try(?:ing)?\s+again\s+(?:in|after))\b/i;
+const nesting = (s) => (String(s).match(/[{[]/g) ?? []).length - (String(s).match(/[}\]]/g) ?? []).length;
+/** Is a log line newer work (not an error report, not a detail of one, not a retry notice)? */
+export const isWorkLine = (line) => { const t = lineStamp(line).text; return !!t && !looksLikeError(t) && !DETAIL_RE.test(t) && !WAIT_RE.test(t); };
+
 // ---------- reset times ----------
 const UNITS = 'milliseconds?|millis|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h';
 const UNIT_MS = (u) => (/^h/i.test(u) ? HOUR : /^(?:ms|milli)/i.test(u) ? 1 : /^m/i.test(u) ? MIN : 1000);
@@ -99,8 +123,11 @@ const REL_RE = new RegExp(`\\b(?:resets?|retry(?:ing)?|try\\s+again|available\\s
 // "Retry-After: 45" (seconds, as the HTTP header says it); never the first digits of a date or a clock time.
 const RETRY_AFTER_RE = new RegExp(`\\bretry[- ]after\\s*[:=]?\\s*(\\d+(?:\\.\\d+)?)\\b(?![-:.\\d])(?!\\s*(?:${UNITS})\\b)`, 'i');
 const UTC_CLOCK_RE = /\b(?:at|until|by|after|resets?)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)\b/i;
-const ISO_RE = /\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))(?![\w:])/i;
-const ISO_LEAD_RE = /\b(?:resets?|retry|until|available|after|try\s+again)\b/i;
+// An ISO time counts as the reset only when it is attached to reset or retry wording ("resets at <t>", "retry after
+// <t>", "available again at <t>", "until <t>") or is the value of a reset or retry field ("reset_at": "<t>"). Reset
+// wording somewhere else in the text says nothing about a time standing elsewhere in it.
+const ISO_TIME = '\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:Z|[+-]\\d{2}:?\\d{2})';
+const ISO_RESET_RE = new RegExp(`(?:\\b(?:resets?|retry(?:ing)?(?:\\s+after)?|try\\s+again(?:\\s+after)?|available(?:\\s+again)?|until)\\s+(?:at\\s+|on\\s+|after\\s+)?|["']?\\b[\\w-]*(?:reset|retry)[\\w-]*["']?\\s*[:=]\\s*["']?)(${ISO_TIME})(?![\\w:])`, 'i');
 const LOCAL_CLOCK_RE = /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i;
 
 function sumDurations(seq) {
@@ -129,7 +156,8 @@ function headerRetryAfter(headers) {
  * 'unanchored' (a relative time with no observedAt to measure it from) | null.
  */
 export function parseResetAt(text, { observedAt = null, headers = null, retryAfter = null } = {}) {
-  const t = String(text ?? '');
+  // Each line's own stamp is when it was written: taken off before any reset time is looked for.
+  const t = String(text ?? '').split('\n').map((l) => lineStamp(l.trim()).text).join('\n');
   const base = Number.isFinite(observedAt) ? observedAt : null;
   const ra = headerRetryAfter(headers) ?? (retryAfter != null ? String(retryAfter) : null);
   if (ra != null) {
@@ -143,7 +171,7 @@ export function parseResetAt(text, { observedAt = null, headers = null, retryAft
   const utc = base != null ? UTC_CLOCK_RE.exec(t) : null;
   if (utc && Number(utc[1]) < 24 && Number(utc[2]) < 60) { stated = nearestUtc(base, Number(utc[1]), Number(utc[2]), Number(utc[3] ?? 0)); statedBasis = 'absolute-utc'; }
   if (stated == null) {
-    const iso = ISO_LEAD_RE.test(t) ? ISO_RE.exec(t) : null;
+    const iso = ISO_RESET_RE.exec(t);
     const d = iso ? Date.parse(iso[1].replace(' ', 'T')) : NaN;
     if (Number.isFinite(d)) { stated = d; statedBasis = 'absolute-iso'; }
   }
@@ -175,27 +203,52 @@ export function parseResetAt(text, { observedAt = null, headers = null, retryAft
 
 /**
  * Classifies a provider condition from an error, a failure reason or log lines.
- * channel: 'reason' (what a runner or a provider call said ended it: every line is an error) or 'log' (stdout or
- * stderr: only lines with an error's own marks count). observedAt: when it was written (epoch ms).
- * → { class, retryable, retryableSource, resetAt, resetAtStated, resetBasis, observedAt, source, vendorKind, line,
- *     channel } or null when nothing in it is a provider condition.
+ * channel: 'reason' (what a runner or a provider call said ended it: one report, every line of it the error) or
+ * 'log' (stdout or stderr, in the order written: only lines with an error's own marks count).
+ * observedAt: for 'reason', when it was written; for 'log', when the file was LAST written (its mtime). Each log line
+ * has its own observation (independent review, 3 Dec: the file's time was taken as the time of every old line, so an
+ * error followed by newer work read as current): its own stamp when it has one; else the file's time only when the
+ * condition's report is the last thing in the file; else not known (null). Newer work written after the report, in
+ * the same file, is counted (laterWork, and laterWorkAt from its stamps): by append order it is newer, whatever any
+ * clock says, so conditionStatus calls the condition superseded.
+ * → { class, retryable, retryableSource, resetAt, resetAtStated, resetBasis, observedAt, observedBasis, laterWork,
+ *     laterWorkAt, source, vendorKind, line, channel } or null when nothing in it is a provider condition.
  */
 export function classifyCondition(input, { channel = 'reason', observedAt = null, headers = null } = {}) {
-  const lines = linesOf(input);
-  if (!lines.length) return null;
-  const isErrorLine = (l) => !TEST_PASS_RE.test(l) && (channel === 'reason' || looksLikeError(l));
-  // The error's block: its line and what follows it, up to the next line with a class of its own (a vendor's
-  // structured details are printed after the sentence they belong to).
-  const blockAt = (i) => {
+  const raw = linesOf(input);
+  if (!raw.length) return null;
+  const log = channel !== 'reason';
+  const stamped = raw.map((l) => (log ? lineStamp(l) : { at: null, text: l }));
+  const lines = stamped.map((s) => s.text);
+  const isErrorLine = (l) => !TEST_PASS_RE.test(l) && (!log || looksLikeError(l));
+  // Where the error's report ends. A reason: its line and what follows, up to the next line with a class of its own.
+  // A log: its line, its details (inside the brackets it opened, stack frames, "key": value lines) and any retry
+  // notices or other error lines right after it, up to the first line of newer work.
+  const blockEnd = (i) => {
     let j = i + 1;
-    while (j < lines.length && j - i <= 12 && !(isErrorLine(lines[j]) && proseClass(lines[j]))) j++;
-    return lines.slice(i, j).join('\n');
+    if (!log) { while (j < lines.length && j - i <= 12 && !(isErrorLine(lines[j]) && proseClass(lines[j]))) j++; return j; }
+    let depth = Math.max(0, nesting(lines[i]));
+    while (j < lines.length && j - i <= 40) {
+      const l = lines[j];
+      if (depth <= 0 && isErrorLine(l) && proseClass(l)) break; // a condition of its own
+      if (depth <= 0 && isWorkLine(l)) break;
+      depth = Math.max(0, depth + nesting(l));
+      j++;
+    }
+    return j;
   };
   const build = (i, cls) => {
-    const block = blockAt(i);
+    const end = blockEnd(i);
+    const block = lines.slice(i, end).join('\n');
     const kindM = KIND_RE.exec(block) ?? TYPE_RE.exec(block);
     const rf = RETRYABLE_RE.exec(block);
-    return finish({ cls, block, line: lines[i], vendorKind: kindM ? kindM[1] : null, retryFlag: rf ? rf[1] === 'true' : null, observedAt, headers, channel, structured: !!(rf || kindM) });
+    const after = log ? stamped.slice(end) : [];
+    const work = after.filter((s) => isWorkLine(s.text));
+    const own = stamped[i].at;
+    const at = own ?? (!log ? observedAt : after.length === 0 ? observedAt : null);
+    const basis = own != null ? 'line-stamp' : !Number.isFinite(at) ? null : log ? 'last-write' : 'given';
+    const laterWorkAt = work.reduce((m, s) => (Number.isFinite(s.at) && (m == null || s.at > m) ? s.at : m), null);
+    return finish({ cls, block, line: lines[i], vendorKind: kindM ? kindM[1] : null, retryFlag: rf ? rf[1] === 'true' : null, observedAt: at, observedBasis: basis, laterWork: work.length, laterWorkAt, headers, channel, structured: !!(rf || kindM) });
   };
   // 1. The newest error line whose own wording says a class.
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -206,20 +259,20 @@ export function classifyCondition(input, { channel = 'reason', observedAt = null
   // 2. The newest error line whose structured details name a kind we know.
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!isErrorLine(lines[i])) continue;
-    const block = blockAt(i), kindM = KIND_RE.exec(block) ?? TYPE_RE.exec(block);
+    const block = lines.slice(i, blockEnd(i)).join('\n'), kindM = KIND_RE.exec(block) ?? TYPE_RE.exec(block);
     const cls = classOfKind(kindM?.[1]);
     if (cls) return build(i, cls);
   }
   // 3. A failure reason that carries only a vendor's retryable flag: a provider condition of a kind not known, said so.
   if (channel === 'reason') {
     for (let i = 0; i < lines.length; i++) {
-      if (RETRYABLE_RE.test(blockAt(i))) return build(i, 'vendor_unknown');
+      if (RETRYABLE_RE.test(lines.slice(i, blockEnd(i)).join('\n'))) return build(i, 'vendor_unknown');
     }
   }
   return null;
 }
 
-function finish({ cls, block, line, vendorKind, retryFlag, observedAt, headers, channel, structured }) {
+function finish({ cls, block, line, vendorKind, retryFlag, observedAt, observedBasis = null, laterWork = 0, laterWorkAt = null, headers, channel, structured }) {
   const reset = parseResetAt(block, { observedAt, headers });
   let retryable = null, retryableSource = null;
   if (retryFlag != null) { retryable = retryFlag; retryableSource = 'vendor'; }
@@ -229,8 +282,8 @@ function finish({ cls, block, line, vendorKind, retryFlag, observedAt, headers, 
   return {
     class: cls, retryable, retryableSource,
     resetAt: reset.at, resetAtStated: reset.stated && reset.stated !== reset.at ? reset.stated : null, resetBasis: reset.basis,
-    observedAt: Number.isFinite(observedAt) ? observedAt : null, source: structured ? 'vendor-json' : 'prose', vendorKind,
-    line: oneLine(line, 180), channel,
+    observedAt: Number.isFinite(observedAt) ? observedAt : null, observedBasis, laterWork, laterWorkAt,
+    source: structured ? 'vendor-json' : 'prose', vendorKind, line: oneLine(line, 180), channel,
   };
 }
 
@@ -242,6 +295,8 @@ function oneLine(s, n) { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); 
  */
 export function conditionStatus(cond, { now = Date.now(), progressAt = null } = {}) {
   if (!cond) return null;
+  // Newer work was written after it in the same file: newer by append order, whatever any clock says.
+  if (cond.laterWork > 0) return 'superseded';
   if (Number.isFinite(progressAt) && Number.isFinite(cond.observedAt) && progressAt > cond.observedAt + SUPERSEDE_SLACK_MS) return 'superseded';
   if (Number.isFinite(cond.resetAt) && now >= cond.resetAt) return 'reset-passed';
   return Number.isFinite(cond.resetAt) ? 'current' : 'current-reset-unmeasured';

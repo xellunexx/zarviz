@@ -136,7 +136,8 @@ for (const { skipAllow, answer, runs, asks } of [
   const { t, brain } = setup({ tools });
   await brain.start();
   const s = t.calls[0];
-  callTool(s, 'rm1', 'run_command', { command: 'rm -f x.txt' });
+  // The platform's own delete: run_command runs in cmd.exe on Windows, which has no `rm` (independent review, 3 Dec).
+  callTool(s, 'rm1', 'run_command', { command: process.platform === 'win32' ? 'del /f /q x.txt' : 'rm -f x.txt' });
   await until(() => responses(s).length);
   const [r] = responses(s);
   assert.equal(r.id, 'rm1');

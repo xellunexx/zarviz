@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### Orchestration repair, fixes from the independent review of 6ce6851 (3 Dec 2026)
+An independent review of the P0 commit (`6ce6851`) found two provider-condition defects that told the wrong truth in
+opposite directions, a post-launch gate that armed for one tool only, and a test gate that was not clean on this
+machine. Each is fixed as a class, with a regression test that fails on `6ce6851` and passes now (run on Jarvis's own
+Node, `jarvis-node.exe` v24.22.2). Probes: the reviewer's inputs, through `6ce6851` and this tree.
+- **Each log line has its own observation** (`providercondition.mjs` `classifyCondition`, `conditionStatus`;
+  `agentmonitor.mjs`). The file's mtime was taken as the time of every line in it, and newer work was looked for only
+  on other channels, so an error followed by newer work in the same file stayed current. Now a line's own stamp is
+  its time; without one, the file's time is used only when the condition's report is the last thing in the file;
+  otherwise its time is not known (null). An error's report is its line, its details (inside the brackets it opened,
+  `"key": value` lines, stack frames) and any retry notices; newer work written after that report counts by append
+  order (`laterWork`) and makes the condition `superseded`, whatever the clocks say. A run that ended is not blamed on
+  a condition newer work followed in its own file. Probe, error then two newer work lines in one stdout: before
+  `quota`, current-reset-unmeasured; after `running`, superseded.
+- **A line's own time stamp is never the provider's reset time** (`providercondition.mjs` `parseResetAt`, `lineStamp`).
+  The first ISO time anywhere in an error's block was read as the reset whenever reset-like words (`after`, `try
+  again`) stood anywhere in it, which was often the log line's own stamp. Now each line's stamp is taken off before a
+  reset is looked for, and an ISO time counts only when it is attached to reset or retry wording ("resets at <t>",
+  "retry after <t>", "until <t>") or is a reset/retry field's value (`"reset_at": "<t>"`). Probes: the reviewer's
+  direct call, before reset 07:00 (the line's own stamp, `absolute-iso`), after none (observed 07:00); a real quota
+  alone whose text says "try again after checking your plan", stamped 20 minutes earlier: before `running`,
+  reset-passed; after `quota`.
+- **Every launch arms the post-launch gate** (`agents.mjs` `holdAfterLaunch`, `launchcommits.mjs`
+  `launchCommittedIn`, `use_claude_code`, `codetools.mjs` `use_antigravity`). It armed only when the tool's name was
+  `send_agent`. Now it arms on the launch the wrapped call committed (`recordLaunchCommit`), whichever tool:
+  `send_agent`, `run_agent_policy` detached, `use_claude_code` (its agent waiting for the Start) and `use_antigravity`
+  (the chat it opened; both now record their commit). A dry run, a failed launch, a run that finished within its own
+  call (`run_agent_policy` not detached: nothing is left working) and a commit made by another call arm nothing. With
+  `postLaunchGate` off, the old name rule. Probe, as sidekick wires it (`holdAfterLaunch` inside `guardTools`): after
+  `run_agent_policy` launched, `run_command` before ok, after refused (typed); after `use_claude_code`, a screenshot
+  before ok, after refused; after a dry run or a failed launch, `run_command` runs in both.
+- **Tests that ran Unix `rm` through `cmd.exe`** (`test/livebrain.test.mjs`, `test/skipallow.test.mjs`) now use the
+  platform's own delete (`del /f /q` on Windows): they passed only where Git Bash had put an `rm` on the PATH, so the
+  result depended on the shell that started the suite. The P0 entry's suite count below was measured from Git Bash on
+  nvm's Node v26.8.1, not on Jarvis's own runtime.
+- Tests: `test/providercondition.test.mjs` (sections 7 and 8), `test/agentmonitor.test.mjs` (h2: the reviewer's
+  probes), `test/agents.test.mjs` (every launcher arms; dry run, failure, inline run and another call's commit do
+  not), `test/claudecodeagent.test.mjs` and `test/codetools.test.mjs` (the real tools commit), `test/livecall.test.mjs`
+  (its fake launcher commits as the real one does).
+- **Suite results** (every `test/*.test.mjs` in its own process with its own temp HOME/USERPROFILE, launched from
+  PowerShell, where neither PowerShell nor `cmd` finds an `rm`): on Jarvis's own Node (`jarvis-node.exe` v24.22.2) this
+  tree 167 pass, 1 fail of 168; `6ce6851` 163 pass, 5 fail (`brainsetup-sidecar`, `livebrain`, `skipallow`, and
+  `arabic` and `settingsexamples`, which only failed because that copy held `showcase/` without the repo-root files
+  they read). On nvm's Node v22.23.3 (the reviewer's) this tree 167 pass, 1 fail. The one failure left is
+  `brainsetup-sidecar` in every run: this machine's registry Desktop is an absolute OneDrive path, not the temp home's
+  Desktop the test expects. `cp13-providers` passed in all three runs (the reviewer saw it fail once, then pass).
+
 ### Orchestration repair, P0 (3 Dec 2026): partial evidence no longer becomes final truth
 On the night of 3 Dec the cards and lanes said things the evidence did not: Devin CLI lanes that worked for 20 minutes
 were "stale", a 21-second burst limit was "quota" and ended the lanes for good, refused tools were logged ok, a launch

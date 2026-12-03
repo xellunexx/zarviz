@@ -2,6 +2,7 @@
 // type, agents.mjs) and Antigravity (an agent chat opened in its window), plus a fixed list of their management
 // commands. Nothing here runs through a shell: programs get an argument list.
 import { actionsOffLine } from './toggles.mjs';
+import { recordLaunchCommit } from './launchcommits.mjs';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -76,6 +77,7 @@ export function spawnDetached(file, args, { cwd, env } = {}) {
   const child = spawn(file, args, { cwd, env: { ...process.env, ...env }, detached: true, stdio: 'ignore', windowsHide: false });
   child.on('error', () => {});
   child.unref();
+  return child.pid ?? null;
 }
 
 // ---------- managing them: a fixed list ----------
@@ -167,7 +169,9 @@ export function createCodeTools({ ask, isYes, userName = 'the user', findClaude 
       const v = checkFolder(folder);
       if (v.level === 'block') throw new Error(v.reason);
       if (!isYes(await ask({ placeholder: `Open an agent chat in Antigravity on ${v.path}, in ${mode} mode, with: "${one(prompt, 200)}"?`, choices: ['Open it', "Don't"] }, ctx?.signal))) throw new Error(`${userName} said no, so nothing was opened.`);
-      start(ag.exe, [ag.cli, 'chat', '-m', mode, '-n', prompt], { cwd: v.path, env: ag.env });
+      const pid = start(ag.exe, [ag.cli, 'chat', '-m', mode, '-n', prompt], { cwd: v.path, env: ag.env });
+      // Handed off to Antigravity: this request does not do that work itself (agents.mjs holdAfterLaunch).
+      recordLaunchCommit(ctx, { tool: 'use_antigravity', runId: Number.isInteger(pid) ? `antigravity-chat:${pid}` : 'antigravity-chat' });
       return `Opened an agent chat in Antigravity on ${v.path}. The work happens in its window; nothing comes back here.`;
     },
   });

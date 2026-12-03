@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { createLiveBrain } from '../livebrain.mjs';
 import { cancelHighlightOpen, createLiveCall, liveErrorText, lookAtArea, openForHighlight } from '../livecall.mjs';
 import { holdAfterLaunch } from '../agents.mjs';
+import { recordLaunchCommit } from '../launchcommits.mjs';
 
 const fakeTransport = () => {
   const calls = [];
@@ -140,7 +141,8 @@ const setup = ({ tools = [], key = 'k', answer = null, newTurn, now } = {}) => {
   let requestNo = 0;
   const ran = [];
   const tools = holdAfterLaunch([
-    { name: 'send_agent', description: 'Agent.', parameters: z.object({}), execute: async () => { ran.push('send_agent'); return 'launched'; } },
+    // Commits its launch as the real one does: the gate arms on the commit (launchcommits.mjs), not on the name.
+    { name: 'send_agent', description: 'Agent.', parameters: z.object({}), execute: async (_a, ctx) => { ran.push('send_agent'); recordLaunchCommit(ctx, { tool: 'send_agent', runId: 'alive' }); return 'launched'; } },
     { name: 'list_commitments', description: 'List.', parameters: z.object({}), execute: async () => { ran.push('list'); return 'none'; } },
     { name: 'take_screenshot', description: 'Look.', parameters: z.object({}), execute: async () => { ran.push('shot'); return 'a picture'; } },
   ], () => requestNo);

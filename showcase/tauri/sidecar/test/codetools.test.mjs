@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findAntigravity, findClaudeCode, parseAuthStatus } from '../codetools.mjs';
+import { takeLaunchCommit } from '../launchcommits.mjs';
 
 // claude auth status prints JSON; only whether it's signed in is kept.
 assert.deepEqual(parseAuthStatus('{\n  "loggedIn": true,\n  "authMethod": "api_key",\n  "email": "a@b.c"\n}'), { loggedIn: true });
@@ -107,10 +108,12 @@ console.log('codetools (finding) ok');
   // Antigravity hand-off: asked, then its agent chat opens on the folder with the prompt as one argument (no shell).
   const prompt = 'Fix the header & then run "npm test" | tee %PATH% out.txt';
   answer = null;
-  await assert.rejects(t('use_antigravity').execute({ folder: project, prompt }), /Ken said no, so nothing was opened/);
+  await assert.rejects(t('use_antigravity').execute({ folder: project, prompt }, { toolCallId: 'ag-no' }), /Ken said no, so nothing was opened/);
   assert.equal(spawned.length, 0);
+  assert.equal(takeLaunchCommit('ag-no'), null, 'nothing opened: no launch committed');
   answer = 'yes';
-  const said = await t('use_antigravity').execute({ folder: project, prompt });
+  const said = await t('use_antigravity').execute({ folder: project, prompt }, { toolCallId: 'ag-yes' });
+  assert.equal(takeLaunchCommit('ag-yes')?.tool, 'use_antigravity', 'opened: its launch is committed, so the post-launch gate arms on it');
   assert.match(said, /Antigravity/);
   assert.match(asked.at(-1).placeholder, /Open an agent chat in Antigravity/);
   assert.ok(asked.at(-1).placeholder.includes(project));

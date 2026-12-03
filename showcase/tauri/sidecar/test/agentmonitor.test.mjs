@@ -269,6 +269,26 @@ try {
     assert.equal(rHard.state, 'quota');
     assert.equal(rHard.condition.class, 'hard_quota');
 
+    // (h2) Independent review, 3 Dec: every log line has its own observation. The reviewer's probes, as they ran:
+    // an error followed by newer work in the same file read "quota" while the lane kept working (the file's time was
+    // taken as the error's), and a line's own time stamp was read as the provider's reset time, so a real quota
+    // alone read "reset-passed" and the card said running.
+    alivePids.add(5011);
+    const iso = (t) => new Date(t).toISOString();
+    const sameFile = (id, stdout) => {
+      const d = writeFixtureRun(runsDir, id, { meta: { agent: 'devin-test', status: 'running', processId: 5011, runnerPid: 5011, startedAt: iso(now - 3_600_000) }, stdout, mtimeMs: now - 1_000 });
+      return inspectExternalRun(d, JSON.parse(fs.readFileSync(path.join(d, 'run.json'), 'utf8')), { now, isPidAlive });
+    };
+    const QUOTA_LINE = 'Error: You have exceeded your current quota, please check your plan and billing details (insufficient_quota)';
+    const p1 = sameFile('rev-probe1', `${QUOTA_LINE}\nnewer normal work output after the error\nstill working and writing output\n`);
+    assert.deepEqual([p1.state, p1.attentionKind, p1.condition?.status], ['running', null, 'superseded'], 'newer work in the same file clears it');
+    const p2 = sameFile('rev-probe2', `${iso(now - 21 * 60_000)} ${QUOTA_LINE}\n${iso(now - 60_000)} newer normal work output after the error\n`);
+    assert.deepEqual([p2.state, p2.condition?.status, p2.condition?.resetAt, p2.condition?.observedAt], ['running', 'superseded', null, now - 21 * 60_000], 'running because newer work came, not because a made-up reset passed');
+    const p3 = sameFile('rev-probe3', `${iso(now - 21 * 60_000)} Error: You have exceeded your current quota (insufficient_quota). Please try again after checking your plan.\n`);
+    assert.deepEqual([p3.state, p3.attentionKind, p3.condition?.status, p3.condition?.resetAt], ['quota', 'quota', 'current-reset-unmeasured', null], 'a quota alone stays quota: its own stamp is not its reset');
+    const p4 = sameFile('rev-probe4', `${QUOTA_LINE}\n`);
+    assert.deepEqual([p4.state, p4.condition?.observedAt], ['quota', now - 1_000], 'the last thing written: the file\'s time is its time');
+
     const timeoutDir = writeFixtureRun(runsDir, 'claude-timeout', {
       meta: { agent: 'claude', displayName: 'Claude Code', status: 'failed', processId: 9009, runnerPid: 9009, exitCode: 124, startedAt: new Date(now - 300_000).toISOString(), completedAt: new Date(now - 10_000).toISOString() },
       stderr: 'Command timed out after 180s (ETIMEDOUT)\n',
