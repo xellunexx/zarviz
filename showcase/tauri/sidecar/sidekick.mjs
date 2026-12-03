@@ -10,7 +10,7 @@ import { applyEnvKeys, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
-import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
+import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, KEEP_WARM_EVERY_MIN, KEEP_WARM_FOR_MIN, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, keepWarmMs, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { createSelfEditGate, scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
@@ -164,8 +164,8 @@ const DEFAULTS = {
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   filler: true, // a spoken reply that has said nothing 1.5 s after the request plays one short ready-made line ("One sec."); false: off (filler.mjs)
-  keepWarmEvery: 4, // minutes between keep-warm notes to the chat's Devin session while nothing is going on (0: off)
-  keepWarmFor: 30, // minutes after the last request that the keep-warm notes go on
+  keepWarmEvery: KEEP_WARM_EVERY_MIN, // minutes between keep-warm notes to the chat's Devin session while nothing is going on (0: off; devin.mjs)
+  keepWarmFor: KEEP_WARM_FOR_MIN, // minutes after the last request that the keep-warm notes go on
   primeAhead: true, // a new Devin session is given its instructions while nothing is going on, not with the first message (false: with the first message, as before)
   screenAhead: SCREEN_AHEAD_DEFAULT, // the front window's text read as a request arrives: 'screen' (requests about the screen, as the router sees them), 'always' or 'off' (screenahead.mjs)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
@@ -1845,25 +1845,24 @@ function primeSoon() {
   primeTimer.unref?.();
 }
 // The chat's Devin session kept warm while nothing is going on: a one-line note on it every keepWarmEvery minutes
-// (default 4; 0: off), until keepWarmFor minutes (default 30) have passed since the last request ended. Measured
-// 2 Dec 2026: the model's prompt cache missed far more often after 5 idle minutes (19 of 45 turns after 5 to 15
-// idle minutes), and a miss re-reads about 90,000 tokens. Only an open session that has had a turn; a request that
-// comes meanwhile cancels the note (DevinChatAgent.keepWarm).
+// (default KEEP_WARM_EVERY_MIN, 1; 0: off), until keepWarmFor minutes (default 30) have passed since the last request
+// ended. Measured 2 Dec 2026: a miss re-reads about 90,000 tokens, and Devin kept an idle session's cache about 60 s,
+// so the notes come every minute (devin.mjs). Only an open session that has had a turn; a request that comes
+// meanwhile cancels the note (DevinChatAgent.keepWarm).
 let keepWarmTimer = null, keepWarmFrom = 0;
-const keepWarmMinutes = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d) * 60_000;
 function keepWarmSoon() {
   keepWarmFrom = Date.now();
   if (keepWarmTimer === null) armKeepWarm();
 }
 function armKeepWarm() {
-  const every = keepWarmMinutes(config.keepWarmEvery, 4);
+  const every = keepWarmMs(config.keepWarmEvery, KEEP_WARM_EVERY_MIN);
   if (!every) return;
   keepWarmTimer = setTimeout(keepWarmTick, every);
   keepWarmTimer.unref?.();
 }
 function keepWarmTick() {
   keepWarmTimer = null;
-  if (Date.now() - keepWarmFrom >= keepWarmMinutes(config.keepWarmFor, 30)) return; // quiet long enough: let it go
+  if (Date.now() - keepWarmFrom >= keepWarmMs(config.keepWarmFor, KEEP_WARM_FOR_MIN)) return; // quiet long enough: let it go
   if (devinQuiet() && agent?.keepWarm) {
     const idleMin = Math.round((Date.now() - keepWarmFrom) / 6000) / 10;
     agent.keepWarm().then((r) => {

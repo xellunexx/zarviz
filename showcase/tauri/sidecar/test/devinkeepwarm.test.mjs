@@ -13,7 +13,20 @@ const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis
 process.env.FAKE_DEVIN_LOG = path.join(tmp, 'devin.log');
 process.env.FAKE_DEVIN_HOLD = 'HOLD-THIS-ONE';
 const fake = fileURLToPath(new URL('./fakedevin.mjs', import.meta.url));
-const { DEVIN_KEEP_WARM_NOTE, DEVIN_PREFIX, DEVIN_TOOL_NOTE, DevinChatAgent, closeDevinChat } = await import('../devin.mjs');
+const { DEVIN_KEEP_WARM_NOTE, DEVIN_PREFIX, DEVIN_TOOL_NOTE, DevinChatAgent, KEEP_WARM_EVERY_MIN, KEEP_WARM_FOR_MIN, closeDevinChat, keepWarmMs } = await import('../devin.mjs');
+
+// The schedule sidekick.mjs keeps (keepWarmEvery, keepWarmFor in settings): a note every minute, for 30 minutes after
+// the last request. Every minute because Devin kept an idle session's cache about 60 s (2 Dec 2026: all but 140 of
+// 96,396 tokens cached after 60 s idle, at most 10,240 after 120 to 300 s), so notes every 4 minutes never found it
+// warm, while notes every minute found it warm 12 times in 12.
+assert.equal(KEEP_WARM_EVERY_MIN, 1, 'a note every minute');
+assert.equal(KEEP_WARM_FOR_MIN, 30, 'for 30 minutes after the last request');
+assert.equal(keepWarmMs(undefined, KEEP_WARM_EVERY_MIN), 60_000, 'not set: the default');
+assert.equal(keepWarmMs(0, KEEP_WARM_EVERY_MIN), 0, '0: off');
+assert.equal(keepWarmMs(0.5, KEEP_WARM_EVERY_MIN), 30_000, 'fractions of a minute');
+assert.equal(keepWarmMs(-1, KEEP_WARM_EVERY_MIN), 60_000, 'a negative number: the default');
+assert.equal(keepWarmMs('4', KEEP_WARM_EVERY_MIN), 60_000, 'not a number: the default');
+assert.equal(keepWarmMs(Infinity, KEEP_WARM_FOR_MIN), 1_800_000, 'not finite: the default');
 const devin = { bin: process.execPath, args: [fake] };
 const log = () => (fs.existsSync(process.env.FAKE_DEVIN_LOG) ? fs.readFileSync(process.env.FAKE_DEVIN_LOG, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
 const reset = () => { closeDevinChat(); fs.rmSync(process.env.FAKE_DEVIN_LOG, { force: true }); };

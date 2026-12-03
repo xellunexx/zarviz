@@ -449,6 +449,14 @@ export function closeDevinChat() { chatLink?.primeStop?.abort(); chatLink?.warmS
 
 /** The whole message that keeps a quiet session's prompt cache warm (DevinChatAgent.keepWarm). */
 export const DEVIN_KEEP_WARM_NOTE = '(From Jarvis, the app running you: a keep-alive while the user is away. This is not from the user and nobody is waiting; there is nothing to do. Reply with the single word: ok)';
+/** The keep-warm schedule's defaults (settings keepWarmEvery, keepWarmFor in sidekick.mjs), in minutes. */
+// Every minute: measured 2 Dec 2026, Devin kept an idle session's cache about 60 s (all but 140 of 96,396 tokens
+// cached after 60 s idle, at most 10,240 after 120 to 300 s). Notes every 4 minutes found it cold in 4 of 5 sessions;
+// notes every minute found it warm 12 times in 12.
+export const KEEP_WARM_EVERY_MIN = 1;
+export const KEEP_WARM_FOR_MIN = 30;
+/** A keep-warm setting in minutes → ms; anything but a finite number ≥ 0 gets the default (in minutes). */
+export const keepWarmMs = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d) * 60_000;
 /** What ends the opening block when it is sent ahead of the first message (DevinChatAgent.prime). */
 // It asks for no tool call: measured 2 Dec 2026, the warm-ups where the model listed its tools took 20 to 24 s (and
 // pulled the 136,000-character tool list into the session), the others 8 to 14 s.

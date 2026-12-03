@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Speed work, keep-warm every minute (the operator's call, 3 Dec 2026)
+- `keepWarmEvery` now defaults to 1 minute instead of 4, because Devin kept an idle session's cache about 60 s (the
+  measurements under "keep-warm" below: notes every 4 minutes found the cache cold in 4 of 5 sessions, notes every
+  minute found it warm 12 times in 12). `"keepWarmEvery": 4` in settings brings back the old pace; 0 turns it off.
+- The schedule's defaults were written twice in `sidekick.mjs` (the settings default and the fallback for a setting
+  that isn't a number); both now come from `KEEP_WARM_EVERY_MIN` and `KEEP_WARM_FOR_MIN` in `devin.mjs`, beside the
+  note itself, with `keepWarmMs` turning a setting into milliseconds.
+- Test: `test/devinkeepwarm.test.mjs` checks the defaults and the conversion (not set, 0, a fraction, negative, not a
+  number, not finite); it failed before the change (`undefined !== 1`) and passes after, as does
+  `test/keepwarm-sidecar.test.mjs`.
+
 ### Speed work, experiment E: low against medium thinking on Devin (measured; nothing built)
 - **Through Jarvis** (a separate headless copy, the real Devin CLI on SWE-2.1, 20 identical typed questions on one
   session per level, run one after the other with nothing else going on): low middle 2,572 ms, 9 in 10 under
