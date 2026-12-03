@@ -10,7 +10,12 @@ knew after a job in between both what it had been told two messages earlier and 
 the session started, ran a command with Claude Code's own tools (the guard was asked), used a Jarvis tool, and a
 message said while a job had the turn said "Claude Code is busy with a job; your message is next", then ran before
 the next job. First words came 1.2 to 5.8 s after a message (measured while the test suite was running on the same
-computer), about 75,000 tokens of prompt per model call, the lane up in 9 s. Not measured: inside the running app.
+computer), about 75,000 tokens of prompt per model call, the lane up in 9 s. In the running app (built from
+`7f2f3eb`, 4 Dec 01:44): the first chat message on `claude-fable-5-2` started the lane (one `claude` process under
+the sidecar) and was answered in 14.3 s, the second in 7.4 s, one session, the lane's record open with four turns on
+it. There a model call carries about 114,000 tokens of prompt (the chat's own tools are told to the session too).
+A minute earlier the build before it, on the chat's own Claude Code process, was refused with the weekly limit; why
+the lane's turns were let through is not known.
 
 #### Why
 Live, 4 Dec: with a Claude model picked for the chat, Jarvis answered "This account is out of credit". It held an
