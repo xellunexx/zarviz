@@ -156,4 +156,52 @@ assert.equal(proseClass('Reached free model rate limit'), 'burst_rate_limit');
   assert.equal(parseResetAt('{"error":"rate_limited","reset_at":"2026-12-03T08:00:00Z"}', { observedAt: t0 }).at, Date.parse('2026-12-03T08:00:00Z'), "a vendor's reset field");
 }
 
+// 9. An error's report is one event (re-review, 3 Dec): its header fields ("Retry-After: 45"), its JSON punctuation (a
+// brace on its own line) and the provider's own prose about the condition belong to it and are never "newer work".
+// Only a line that is none of those, after the whole report, supersedes it.
+{
+  const fileAt = Date.parse('2026-12-03T07:40:00Z');
+  const cases = {
+    header: ['Error: 429 Too Many Requests', 'Retry-After: 45'],
+    brace: ['Error: 429 Too Many Requests', '{', '"errorKind": "rate_limit",', '"retryable": true', '}'],
+    prose: ['Error: You have exceeded your current quota.', 'Please check your plan and billing details.'],
+    link: ['Error: 429 Too Many Requests', 'For more information, see https://docs.example.com/errors/rate-limits'],
+  };
+  for (const [name, lines] of Object.entries(cases)) {
+    const c = classifyCondition(lines, { channel: 'log', observedAt: fileAt });
+    assert.equal(c.laterWork, 0, `${name}: the report's own lines are not newer work`);
+    assert.equal(c.observedAt, fileAt, `${name}: the report is the last thing written`);
+    assert.ok(isCurrent(conditionStatus(c, { now: fileAt + 1000 })), `${name}: still current`);
+    const after = classifyCondition([...lines, 'newer normal work output'], { channel: 'log', observedAt: fileAt });
+    assert.deepEqual([after.laterWork, conditionStatus(after, { now: fileAt + 1000 })], [1, 'superseded'], `${name}: real output after the whole report supersedes it`);
+  }
+  const h = classifyCondition(cases.header, { channel: 'log', observedAt: fileAt });
+  assert.deepEqual([h.class, h.resetAt, h.resetBasis], ['burst_rate_limit', fileAt + 45 * S, 'relative'], 'the header field is read as part of the error');
+  const b = classifyCondition(cases.brace, { channel: 'log', observedAt: fileAt });
+  assert.deepEqual([b.retryable, b.retryableSource], [true, 'vendor'], 'the JSON that follows on its own lines is the error\'s');
+  assert.equal(classifyCondition(cases.prose, { channel: 'log', observedAt: fileAt }).class, 'hard_quota');
+}
+
+// 10. A clock time is a reset only when reset or retry intent governs it in its clause (re-review, 3 Dec: "The failure
+// happened at 13:42 UTC; contact support" became a reset, and a real quota read reset-passed).
+{
+  const t0 = Date.parse('2026-12-03T07:00:00Z');
+  for (const text of [
+    'Provider error at 07:37 UTC: quota exceeded; contact support',
+    'The failure happened at 07:37 UTC and the quota is exhausted',
+    'The error occurred at 07:37 UTC, please retry later',
+    'The limit reset failed at 07:37 UTC',
+    'Quota exceeded. Logged at 07:37 UTC by the gateway.',
+  ]) assert.deepEqual(parseResetAt(text, { observedAt: t0 }), { at: null, stated: null, basis: null }, `not a reset: ${text}`);
+  assert.equal(parseResetAt('retry after 13:42 UTC', { observedAt: t0 }).at, Date.parse('2026-12-03T13:42:00Z'));
+  assert.equal(parseResetAt('Rate limited until 07:50 UTC.', { observedAt: t0 }).at, Date.parse('2026-12-03T07:50:00Z'));
+  assert.equal(parseResetAt('Your quota is exhausted; it resets at 08:00 UTC', { observedAt: t0 }).at, Date.parse('2026-12-03T08:00:00Z'));
+  assert.equal(parseResetAt('Error: rate limited; retry after 2026-12-03T07:05:00Z', { observedAt: t0 }).at, Date.parse('2026-12-03T07:05:00Z'));
+  assert.equal(parseResetAt('Error: rate limit. retry after 30 minutes', { observedAt: t0 }).at, t0 + 30 * MIN);
+  assert.equal(parseResetAt('Error: usage limit reached; resets at 3pm', { observedAt: t0 }).basis, 'absolute-local');
+  // End to end, the re-review's probe: a real quota whose text says when it happened stays a quota with no reset.
+  const c = classifyCondition([`2026-12-03T07:00:00Z Error: You have exceeded your current quota (insufficient_quota). The failure happened at 06:00 UTC; contact support.`], { channel: 'log', observedAt: t0 });
+  assert.deepEqual([c.class, c.resetAt, c.resetBasis, conditionStatus(c, { now: t0 + 5 * MIN })], ['hard_quota', null, null, 'current-reset-unmeasured']);
+}
+
 console.log('providercondition tests: passed');

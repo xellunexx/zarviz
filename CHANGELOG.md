@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Orchestration repair, round 2: fixes from the re-review of 3c94e7c (3 Dec 2026)
+The re-review (`rereview-verdict.md`) found the round-1 fixes overcorrected one way and narrowed the other, each
+proven by its probes (`probe-rereview.mjs`) against `3c94e7c`. Both are fixed as classes in `providercondition.mjs`,
+with tests in both directions; every probe was rerun on Jarvis's own Node (`jarvis-node.exe` v24.22.2).
+- **An error's report is one event, not later work.** The report ended at the first line that was not an error mark, a
+  JSON key, a stack frame or a retry notice, so a `Retry-After: 45` line, a brace on its own line and the provider's
+  own "Please check your plan and billing details." each counted as the lane working again: a real quota or burst
+  limit read running. Now everything an error's report says belongs to it: details (stack frames, JSON fields,
+  brackets on their own and all inside them), header and error fields (`Retry-After: 45`, `X-RateLimit-Reset: …`,
+  `status: 429`), the provider's own words about the condition (a condition's wording, retry notices, advice: please,
+  upgrade, contact support, documentation, a link, your plan / account / billing / quota) and further error lines.
+  Only a line that is none of these, after the whole report, supersedes it. Probes, before → after: `Retry-After`
+  detail running/superseded → throttled/current (its 45 s read as the reset); brace on the next line running →
+  throttled; billing prose running → quota; direct calls `laterWork` 1 → 0. Real output after the report still
+  supersedes (all eight of the re-review's recovery controls unchanged).
+- **A clock time is a reset only when reset or retry intent governs it.** Any `at <time> UTC` was read as a reset, so
+  "The failure happened at 13:42 UTC; contact support" flipped a real quota to reset-passed and the lane read running.
+  Now a clock time counts only when reset or retry wording (resets, retry, try again, available again, until, lifts,
+  resumes) stands before it in the same clause with no event word between (happened, occurred, failed, logged, was):
+  "reset in 21 seconds (at 07:37 UTC)" and "retry after 13:42 UTC" still count; "error at 07:37 UTC", "happened at …"
+  and "occurred at 07:37 UTC, please retry later" do not. Probes, before → after: error-at 07:37 absolute-utc → none;
+  happened-at 07:37 absolute-utc → none; end to end running/reset-passed → quota/current-reset-unmeasured. Positive
+  controls unchanged: ISO attached to retry wording, relative "retry after 30 minutes" and "resets in 30 minutes",
+  "resets at 3pm" (local), and that night's real "reset in 21 seconds (at 07:37 UTC)".
+- Unchanged and rerun: defect 3 (the post-launch gate) gives the same result in every probe; the first reviewer's
+  probes, the round-1 probe and the replay of that night's lanes (v9rpb, aqpk, aorj) are line for line the same.
+- Tests: `test/providercondition.test.mjs` sections 9 and 10, `test/agentmonitor.test.mjs` (h3: the re-review's
+  probes and real work after the report).
+- **Suite results** (every `test/*.test.mjs` in its own process with its own temp HOME/USERPROFILE, from PowerShell):
+  on Jarvis's own Node (`jarvis-node.exe` v24.22.2) 167 pass, 1 fail of 168; on nvm's Node v22.23.3 167 pass, 1 fail.
+  The one failure in both is `brainsetup-sidecar` (this machine's OneDrive Desktop path; this time on v24 its cleanup's
+  ENOTEMPTY in `finally` showed instead of the assertion, the same failure).
+
 ### Orchestration repair, fixes from the independent review of 6ce6851 (3 Dec 2026)
 An independent review of the P0 commit (`6ce6851`) found two provider-condition defects that told the wrong truth in
 opposite directions, a post-launch gate that armed for one tool only, and a test gate that was not clean on this

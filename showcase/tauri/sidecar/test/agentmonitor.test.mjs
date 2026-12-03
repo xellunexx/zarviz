@@ -286,6 +286,18 @@ try {
     assert.deepEqual([p2.state, p2.condition?.status, p2.condition?.resetAt, p2.condition?.observedAt], ['running', 'superseded', null, now - 21 * 60_000], 'running because newer work came, not because a made-up reset passed');
     const p3 = sameFile('rev-probe3', `${iso(now - 21 * 60_000)} Error: You have exceeded your current quota (insufficient_quota). Please try again after checking your plan.\n`);
     assert.deepEqual([p3.state, p3.attentionKind, p3.condition?.status, p3.condition?.resetAt], ['quota', 'quota', 'current-reset-unmeasured', null], 'a quota alone stays quota: its own stamp is not its reset');
+    // (h3) Re-review, 3 Dec: the error's own report lines are not recovery, and a clock time that says when the failure
+    // happened is not a reset. The re-reviewer's probes, as they ran; real output after the report still supersedes.
+    const r1 = sameFile('rr-header', 'Error: 429 Too Many Requests\nRetry-After: 45\n');
+    assert.deepEqual([r1.state, r1.condition?.class], ['throttled', 'burst_rate_limit'], 'Retry-After is the error\'s header, not work');
+    const r2 = sameFile('rr-brace', 'Error: 429 Too Many Requests\n{\n"errorKind": "rate_limit",\n"retryable": true\n}\n');
+    assert.deepEqual([r2.state, r2.condition?.status], ['throttled', 'current-reset-unmeasured'], 'a brace on its own line is the error\'s JSON');
+    const r3 = sameFile('rr-prose', 'Error: You have exceeded your current quota.\nPlease check your plan and billing details.\n');
+    assert.deepEqual([r3.state, r3.condition?.status], ['quota', 'current-reset-unmeasured'], "the provider's own advice is the error's");
+    const r4 = sameFile('rr-prose-then-work', 'Error: You have exceeded your current quota.\nPlease check your plan and billing details.\nnewer normal work output\n');
+    assert.deepEqual([r4.state, r4.condition?.status], ['running', 'superseded'], 'real output after the whole report supersedes it');
+    const r5 = sameFile('rr-happened', `${iso(now - 5 * 60_000)} Error: You have exceeded your current quota (insufficient_quota). The failure happened at ${iso(now - 3_600_000).slice(11, 16)} UTC; contact support.\n`);
+    assert.deepEqual([r5.state, r5.condition?.status, r5.condition?.resetAt], ['quota', 'current-reset-unmeasured', null], 'when it happened is not when it resets');
     const p4 = sameFile('rev-probe4', `${QUOTA_LINE}\n`);
     assert.deepEqual([p4.state, p4.condition?.observedAt], ['quota', now - 1_000], 'the last thing written: the file\'s time is its time');
 

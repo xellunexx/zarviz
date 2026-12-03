@@ -106,14 +106,27 @@ export function lineStamp(line) {
 }
 
 // ---------- what belongs to an error's report, and what is newer work ----------
-// After an error line come its own details (a vendor's JSON, a stack, a retry notice) and then, perhaps, newer work.
-// Details: lines inside brackets the error opened, closing brackets, "key": value lines, stack frames, "Caused by".
-const DETAIL_RE = /^(?:at\s+(?:async\s+)?[\w$.<>[\]]+\s*\(|at\s+\S+:\d+:\d+|[}\])]+[,;]?$|["'][^"'\n]{1,80}["']\s*:|\.{3}\s*\d+\s+more\b|caused\s+by\b)/i;
-// The vendor waiting it out, not work: "Retrying in 20 seconds", "backing off", "will retry".
-const WAIT_RE = /\b(?:retrying|retry(?:ing)?\s+(?:in|after)|waiting\s+(?:for|until)|backing\s+off|will\s+retry|try(?:ing)?\s+again\s+(?:in|after))\b/i;
+// An error's report is one event, however many lines it is printed on (re-review, 3 Dec: a "Retry-After: 45" line, a
+// brace on its own line and the provider's own "Please check your plan and billing details." were each counted as the
+// lane working again, so a real quota or burst limit vanished). After the error line, these belong to it:
+//   - details: stack frames, "Caused by", JSON fields, brackets on their own (and everything inside brackets opened);
+//   - header and error fields: a hyphenated header ("Retry-After: 45", "X-RateLimit-Reset: …") or an error field
+//     ("status: 429", "request_id: …");
+//   - the provider's own words about the condition: any line whose wording is a condition class, retry notices, and
+//     advice (please, upgrade, contact support, documentation, a link, your plan / account / billing / quota);
+//   - further lines with an error's own marks.
+// Only a line that is none of these is newer work, and only after the whole report does it supersede the condition.
+const DETAIL_RE = /^(?:at\s+(?:async\s+)?[\w$.<>[\]]+\s*\(|at\s+\S+:\d+:\d+|["'][^"'\n]{1,80}["']\s*:|\.{3}\s*\d+\s+more\b|caused\s+by\b)/i;
+const PUNCT_RE = /^[{}[\]()]+[,;]?$/;
+const FIELD_RE = /^(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+|status|code|type|reason|message|details?|request[_ ]?id|trace[_ ]?id|error[_ ]?(?:code|type|kind|message)?)\s*[:=]\s*\S/i;
+// The vendor waiting it out: "Retrying in 20 seconds", "backing off", "will retry".
+const WAIT_RE = /\b(?:retrying|retry(?:ing)?\s+(?:in|after)|waiting\s+(?:for|until)|backing\s+off|will\s+retry|try(?:ing)?\s+again\s+(?:in|after|later))\b/i;
+const ADVICE_RE = /\bplease\b|\bupgrade\b|\bcontact\s+(?:support|us|your)\b|\bsupport\s+(?:team|ticket)\b|\bdocumentation\b|\bdocs\b|\blearn\s+more\b|\bfor\s+more\s+(?:information|details)\b|https?:\/\/|\byour\s+(?:plan|account|usage|limit|quota|billing|subscription|credits?|api\s+key|organi[sz]ation)\b|\bbilling\b|\bsubscription\b/i;
 const nesting = (s) => (String(s).match(/[{[]/g) ?? []).length - (String(s).match(/[}\]]/g) ?? []).length;
-/** Is a log line newer work (not an error report, not a detail of one, not a retry notice)? */
-export const isWorkLine = (line) => { const t = lineStamp(line).text; return !!t && !looksLikeError(t) && !DETAIL_RE.test(t) && !WAIT_RE.test(t); };
+/** Does a log line belong to a provider error's report (its details, fields, advice, retry notices, more errors)? */
+const ofErrorReport = (t) => looksLikeError(t) || DETAIL_RE.test(t) || PUNCT_RE.test(t) || FIELD_RE.test(t) || WAIT_RE.test(t) || ADVICE_RE.test(t) || !!proseClass(t);
+/** Is a log line newer work: something an error's report never says? */
+export const isWorkLine = (line) => { const t = lineStamp(line).text.trim(); return !!t && !ofErrorReport(t); };
 
 // ---------- reset times ----------
 const UNITS = 'milliseconds?|millis|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h';
@@ -122,7 +135,28 @@ const DURATION_SEQ = `(?:\\d+(?:\\.\\d+)?\\s*(?:${UNITS})\\b[\\s,]*(?:and\\s+)?)
 const REL_RE = new RegExp(`\\b(?:resets?|retry(?:ing)?|try\\s+again|available\\s+again|wait)\\s+(?:in|after|for)\\s+(${DURATION_SEQ})`, 'i');
 // "Retry-After: 45" (seconds, as the HTTP header says it); never the first digits of a date or a clock time.
 const RETRY_AFTER_RE = new RegExp(`\\bretry[- ]after\\s*[:=]?\\s*(\\d+(?:\\.\\d+)?)\\b(?![-:.\\d])(?!\\s*(?:${UNITS})\\b)`, 'i');
-const UTC_CLOCK_RE = /\b(?:at|until|by|after|resets?)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)\b/i;
+// A clock time with a zone is the reset only when reset or retry intent governs it in its own clause, with nothing
+// saying it is when something happened in between (re-review, 3 Dec: "The failure happened at 13:42 UTC; contact
+// support" was read as the reset, and a real quota read reset-passed). "resets at 07:37 UTC", "reset in 21 seconds (at
+// 07:37 UTC)", "retry after 13:42 UTC", "limited until 07:50 UTC": a reset. "error at 07:37 UTC", "happened at …",
+// "occurred at 07:37 UTC, please retry later" (the intent comes after the time): not.
+const UTC_CLOCK_G = /\b(at|until|by|after|from)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)\b/gi;
+const INTENT_G = /\b(?:resets?|reset(?:ting)?|retry|retrying|try\s+again|available\s+again|available|resum(?:e|es|ing)|lifts?|lifted|refresh(?:es)?|renews?|until)\b/gi;
+const EVENT_G = /\b(?:happen(?:s|ed)?|occur(?:s|red)?|fail(?:s|ed)?|logged|started|began|detected|received|reported|recorded|was|were)\b/gi;
+const lastIndex = (re, s) => { let at = -1; for (const m of s.matchAll(re)) at = m.index; return at; };
+function statedUtcClock(t, base) {
+  for (const m of t.matchAll(UTC_CLOCK_G)) {
+    const h = Number(m[2]), min = Number(m[3]), s = Number(m[4] ?? 0);
+    if (h > 23 || min > 59 || s > 59) continue;
+    // The clause the time stands in, up to the time: from the last sentence or clause end before it.
+    const from = Math.max(...['.', ';', '!', '?', '\n'].map((c) => t.lastIndexOf(c, m.index - 1))) + 1;
+    const lead = `${t.slice(from, m.index)}${m[1]}`;
+    const intent = m[1].toLowerCase() === 'until' ? lead.length : lastIndex(INTENT_G, lead);
+    if (intent < 0 || lastIndex(EVENT_G, lead) > intent) continue;
+    return nearestUtc(base, h, min, s);
+  }
+  return null;
+}
 // An ISO time counts as the reset only when it is attached to reset or retry wording ("resets at <t>", "retry after
 // <t>", "available again at <t>", "until <t>") or is the value of a reset or retry field ("reset_at": "<t>"). Reset
 // wording somewhere else in the text says nothing about a time standing elsewhere in it.
@@ -168,8 +202,8 @@ export function parseResetAt(text, { observedAt = null, headers = null, retryAft
   }
   // An absolute time the vendor states, in a zone that is named.
   let stated = null, statedBasis = null;
-  const utc = base != null ? UTC_CLOCK_RE.exec(t) : null;
-  if (utc && Number(utc[1]) < 24 && Number(utc[2]) < 60) { stated = nearestUtc(base, Number(utc[1]), Number(utc[2]), Number(utc[3] ?? 0)); statedBasis = 'absolute-utc'; }
+  const utc = base != null ? statedUtcClock(t, base) : null;
+  if (utc != null) { stated = utc; statedBasis = 'absolute-utc'; }
   if (stated == null) {
     const iso = ISO_RESET_RE.exec(t);
     const d = iso ? Date.parse(iso[1].replace(' ', 'T')) : NaN;
