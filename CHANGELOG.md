@@ -6,9 +6,11 @@
 Measured by the sidecar's tests (`claudecode-lane.test.mjs`, new, and the cases added to `agents.test.mjs`,
 `agentpolicy.test.mjs` and `ledger-lanes.test.mjs`), and live against the local `claude` 2.1.333 on 4 Dec 2026: one
 session id over five turns and across a `kill -9` in the middle of one, which the same session carried on from in a
-new process. Not measured live: a Claude Code run actually using its own tools on the lane (the live run that showed
-the wording fault below was not repeated after the fix, because the 5-hour limit stood at 99%). Not seen in the real
-app.
+new process. The live run that showed the wording fault below was repeated after the fix (4 Dec, from `df0ef19`): an
+Edit-files run read and edited its file and was refused the shell, a Full-access run ran its command, the guard was
+asked about each of those calls (`Read`, `Edit`, `Bash`), and a job of Jarvis's own kind before and after them was
+refused the shell. Built from `df0ef19` into the Windows installer and started as the running app; the lane has not
+handled a turn inside the running app yet (not measured).
 
 #### Added
 - **Every job for Claude Code is a turn of one Claude Code session**, kept from Jarvis starting to Jarvis closing
