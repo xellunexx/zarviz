@@ -9,6 +9,7 @@ import { pickMain, savedMain } from './mainmodel.mjs';
 import { applyEnvKeys, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
+import { ClaudeLaneChatAgent, chatRoute, claudeSignIn, laneChatOwn } from './claudecode-lane.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
@@ -937,6 +938,8 @@ let lanes = null;
 const CLAUDE_LANE_ON = config.claudeLane !== false && !process.env.JARVIS_FAKE_AGENT;
 const agents = createAgents({
   claudeLane: CLAUDE_LANE_ON,
+  // The chat talks with the lane's session too (makeAgent): what it is told at its start includes the chat's tools.
+  laneChatTools: () => tools,
   hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => lanes?.laneFinished(a) },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
@@ -1274,11 +1277,34 @@ let ccResume = null;
 const claudeCode = claudeCodeInstaller({
   resolve: () => resolveClaudeCodeBinary(), ensure: () => ensureClaudeCodeBinary(), log: (r) => logLine('claude_code_install', r),
 });
-// The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider).
-async function claudeCodeRoute(provider = config.provider) {
-  if (provider !== 'anthropic' || !(await auth.hasClaudeCodeLogin().catch(() => false))) return null;
-  return { executable: claudeCode.binary(), env: claudeCodeEnv() };
+// Claude Code on this computer, as last looked at ({ executable, loggedIn } or null). Looking runs the CLI (about a
+// second), so a request never waits for it twice: the first look is waited for, later ones happen behind a request
+// that uses what is known. The lane runs on it, and with the lane on it counts as signed in with Claude.
+let claudeLocal = null, claudeLocalAt = 0, claudeLooking = null;
+const lookForClaude = () => (claudeLooking ??= findClaudeCode().catch(() => null).then((r) => { claudeLocal = r; claudeLocalAt = Date.now(); return r; }).finally(() => { claudeLooking = null; }));
+async function localClaude() {
+  if (!CLAUDE_LANE_ON) return null;
+  if (!claudeLocalAt) return lookForClaude();
+  if (Date.now() - claudeLocalAt > 60_000) void lookForClaude();
+  return claudeLocal;
 }
+// The Claude Code process for a side call or a background agent when Anthropic is signed in with Claude (else null:
+// the API, with a key or another provider). Signed in with Claude: their own Sign in with Claude, or, with the lane
+// on, Claude Code signed in on this computer (claudecode-lane.mjs claudeSignIn). Before, only the first counted, so
+// with a key and no Sign in with Claude everything went to the pay-per-use API (live, 4 Dec 2026: "out of credit"
+// from a key with no balance, while Claude Code here was signed in on a subscription).
+async function claudeCodeRoute(provider = config.provider) {
+  if (provider !== 'anthropic') return null;
+  const marker = await auth.hasClaudeCodeLogin().catch(() => false);
+  const found = claudeSignIn({ provider, marker, bundled: marker ? claudeCode.binary() : null, laneOn: CLAUDE_LANE_ON, local: marker ? null : await localClaude() });
+  return found ? { executable: found.executable, env: claudeCodeEnv(), ...(found.local ? { local: true } : {}) } : null;
+}
+// The chat on a Claude model as turns of the lane's one session: when the lane is on, the chat may use it
+// ("claudeLaneChat": false keeps it off) and Claude Code on this computer is signed in.
+const laneChatOn = () => CLAUDE_LANE_ON && config.claudeLaneChat !== false;
+// What their own message may use of Claude Code's own tools ("claudeChatAccess": "full" when not set, "edit" for
+// files only, "none" for Jarvis's tools only), every call past Jarvis's guard (claudecode-lane.mjs laneChatOwn).
+const chatOwn = () => laneChatOwn({ setting: config.claudeChatAccess, home: HOME, cwd: WORKDIR, readOnly: lockedDirs });
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
 // Never routes an agent onto the metered Anthropic API (provider=anthropic, route=api); Claude lanes require a
 // signed-in Claude Code session, and continued/resumed CLI lanes preserve their intended CLI provider.
@@ -1379,12 +1405,12 @@ function thinkingFor(slot, provider, model) {
   if (!supported.length) return setting === 'off' ? undefined : (setting || CHAT_THINKING) ?? undefined;
   return resolveEffort(setting, supported, CHAT_THINKING) ?? undefined;
 }
-function makeAgent(cc) {
+function makeAgent(cc, route) {
   const m = getModel(config.model);
   controller = new AbortController();
   const prior = forProvider(session?.messages ?? [], session?.provider, config.provider);
   if (session) { session.provider = config.provider; session.model = config.model; }
-  agentRoute = config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api';
+  agentRoute = route;
   if (agentRoute !== 'devin') closeDevinChat(); // another model now: the chat's Devin isn't needed
   const common = {
     model: config.model,
@@ -1406,6 +1432,11 @@ function makeAgent(cc) {
   if (agentRoute === 'devin') {
     const model = devinChatModel(routed?.slot ?? 'default');
     agent = new DevinChatAgent({ ...common, model, cwd: WORKDIR, devin: resolveDevin(), sessionKey: session?.id ?? null });
+    return;
+  }
+  // The lane: their message is a turn of the one Claude Code session that also does the jobs (claudecode-lane.mjs).
+  if (agentRoute === 'claude-lane') {
+    agent = new ClaudeLaneChatAgent({ ...common, lane: () => agents.chatLane(), sessionKey: session?.id ?? null, userName, own: chatOwn() });
     return;
   }
   if (cc) {
@@ -1814,12 +1845,16 @@ async function readyAgent() {
   if (!session) { session = newSession(config.provider, config.model); liveBlocks.clear(); agent = null; pruneSessions(); }
   if (agentStale && agent) { agent = null; }
   agentStale = false;
-  let cc;
-  try { cc = await claudeCodeRoute(); } catch (e) { return aloud(problem('reply', e, { who: PROVIDER_LABELS[config.provider] })); }
-  if (agent && agentRoute !== (config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api')) agent = null; // signed in or out of Claude meanwhile, or Devin picked
+  let cc, route;
+  try {
+    cc = await claudeCodeRoute();
+    // Which road the chat takes (claudecode-lane.mjs chatRoute): Devin, the lane, a Claude Code process of its own, or the API.
+    route = chatRoute({ provider: config.provider, devin: config.provider === DEVIN_PROVIDER, laneChat: laneChatOn(), local: config.provider === 'anthropic' && laneChatOn() ? await localClaude() : null, cc });
+  } catch (e) { return aloud(problem('reply', e, { who: PROVIDER_LABELS[config.provider] })); }
+  if (agent && agentRoute !== route) agent = null; // signed in or out of Claude meanwhile, Devin picked, or the lane's sign-in came or went
   if (!agent) {
     try { const c = await credsFor(); credsBaseUrl = c.baseUrl; credsAccountId = c.accountId; } catch { credsBaseUrl = undefined; credsAccountId = undefined; }
-    makeAgent(cc);
+    makeAgent(cc, route);
   }
   return null;
 }

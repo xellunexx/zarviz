@@ -25,7 +25,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
-import { Channel, SdkMessageMapper, createToolBridge, laneGate, laneMode, laneSdkOptions, toSdkUserContent, toSdkUserMessage } from './claudecode.mjs';
+import { AgentStream } from '@kenkaiiii/gg-agent';
+import { Channel, SdkMessageMapper, createToolBridge, fingerprint, laneGate, laneMode, laneSdkOptions, renderTranscript, toSdkUserContent, toSdkUserMessage } from './claudecode.mjs';
+import { guardClaudeTool } from './ccguard.mjs';
 import { identityOf, processStarts } from './procident.mjs';
 
 export const LANE_KEY = 'claude-code';
@@ -34,6 +36,9 @@ export const SIGNED_OUT = 'Claude Code is signed out. Run claude auth login in a
 export const METERED = 'Claude Code is signed in with an API key, which is billed per use. The lane runs only on a Claude subscription sign-in: run claude auth login.';
 const CRASH_NOTE = '(Note from Jarvis, the app running you: your process stopped while you were working on this, and was started again. Check what is already done, then carry on.)';
 const TWICE = 'Claude Code stopped twice while working on this, so it was not tried a third time.';
+const CUT_NOTE = 'Interrupted before this tool call finished.';
+// A turn's words: text, or parts (words and pictures). The crash note goes in front of either.
+const withNote = (p) => (typeof p === 'string' ? `${CRASH_NOTE}\n\n${p}` : [{ type: 'text', text: CRASH_NOTE }, ...p]);
 const MAX_FOLLOW_UPS = 20;
 const STDERR_TAIL_CHARS = 4_000;
 const START_TIMEOUT_MS = 60_000;
@@ -85,14 +90,18 @@ function createLane(deps, unregister) {
   let last = null; // the newest process of this lane that is on record: { pid, startedAt }
   let owed = null; // a lane on record that has not been retired yet: { lane, why }
   let starting = null, pumping = false, loaded = false;
-  let current = null, active = null; // the item whose turn it is; its turn on the wire
+  let active = null; // the turn on the wire
+  // The items in progress, the one whose turn it is last: the operator's own message runs between a job's own turns,
+  // so a job that stepped aside for it is still in progress underneath.
+  const stack = [];
+  const current = () => stack.at(-1) ?? null;
   const queue = [];
   let usage = zero(), rateLimit = null, lastError = null, closed = null;
   const listeners = new Set();
   const emit = (e) => { for (const fn of listeners) { try { fn(e); } catch (err) { log('claude_lane_error', { what: 'listener', error: said(err).slice(0, 160) }); } } };
 
   // ---------- on disk ----------
-  const pending = () => [current, ...queue].filter((i) => i && i.persist !== false).map(({ id, text, requestedBy, enqueuedAt }) => ({ id, text, requestedBy, enqueuedAt }));
+  const pending = () => [...stack, ...queue].filter((i) => i && i.persist !== false).map(({ id, text, requestedBy, enqueuedAt }) => ({ id, text, requestedBy, enqueuedAt }));
   function save() {
     if (!d.stateFile || !session) return;
     const record = { v: 1, key: LANE_KEY, lifetime: session.lifetime, openedAt: session.openedAt, sessionId: session.sessionId, incarnation: session.incarnation,
@@ -263,7 +272,7 @@ function createLane(deps, unregister) {
     save();
     // Which process of the lane the turn ran on goes with it, so the record lands on the right lane.
     emit({ type: 'usage', id: t.item.id, requestedBy: t.item.requestedBy, usage: { ...t.used }, total: { ...usage }, rateLimit, lane: laneOf(session, { pid: t.p.pid, startedAt: t.p.startedAt }), measuredCost: typeof m.total_cost_usd === 'number' });
-    if (t.interrupted) return t.resolve({ aborted: true });
+    if (t.interrupted) { cut(t); return t.resolve({ aborted: true }); }
     const failed = m.subtype !== 'success' ? ((m.errors ?? []).join('\n') || t.mapper.syntheticError || `Claude Code stopped: ${m.subtype}`) : m.is_error ? (m.result || t.mapper.syntheticError || 'Claude Code request failed.') : null;
     if (failed) { lastError = String(failed).slice(0, 300); return t.resolve({ error: lastError }); }
     t.resolve({ text: typeof m.result === 'string' && m.result ? m.result : t.said });
@@ -282,28 +291,35 @@ function createLane(deps, unregister) {
     if (!d.isPidAlive(p.pid)) retireOwed();
     emit({ type: 'state' });
     const t = active;
-    if (t?.p === p) { active = null; clearTimeout(t.grace); t.resolve(t.interrupted ? { aborted: true } : { crashed: true, error: lastError }); }
+    if (t?.p === p) { active = null; clearTimeout(t.grace); cut(t); t.resolve(t.interrupted ? { aborted: true } : { crashed: true, error: lastError }); }
   }
+  // A turn that ended before its tool calls did: each is closed in what the asker is handed, so calls and results
+  // stay paired there.
+  const cut = (t) => { try { t.mapper.pairDanglingToolCalls(CUT_NOTE); } catch { /* nothing to close */ } };
   // It may not run at all (a metered sign-in): closed for good, and said.
   function refuse(why) { lastError = METERED; retire(why); }
 
   // ---------- the queue ----------
-  function makeItem({ id, text, attachments = null, requestedBy = 'unknown', tools = [], own = null, onEvent = null, onStart = null, followUp = null, model = null, persist = true } = {}, at = d.now()) {
+  function makeItem({ id, text, content = null, attachments = null, requestedBy = 'unknown', tools = [], own = null, onEvent = null, onStart = null, followUp = null, model = null, persist = true, priority = false, messages = null } = {}, at = d.now()) {
     let settle;
     const done = new Promise((r) => { settle = r; });
-    const item = { id: id || `q${crypto.randomBytes(4).toString('hex')}`, text: String(text ?? ''), attachments, requestedBy: String(requestedBy), enqueuedAt: at, startedAt: null,
-      tools, own, onEvent, onStart, followUp, model, persist, begun: false, crashes: 0, cancelled: false, usage: zero(), settle };
+    const item = { id: id || `q${crypto.randomBytes(4).toString('hex')}`, text: String(text ?? ''), content: Array.isArray(content) && content.length ? content : null, attachments, requestedBy: String(requestedBy), enqueuedAt: at, startedAt: null,
+      tools, own, onEvent, onStart, followUp, model, persist, priority: !!priority, messages: Array.isArray(messages) ? messages : null, begun: false, crashes: 0, cancelled: false, usage: zero(), settle };
     return { item, done };
   }
   /** Work for the lane: the next turn of the one conversation, after what is already waiting. → { id, done } where
-   *  done resolves (never rejects) { ok, text, usage } or { ok: false, error, aborted? }. tools: which of Jarvis's
+   *  done resolves (never rejects) { ok, text, usage } or { ok: false, error, aborted? }. text: its words; or content:
+   *  its words and pictures as parts. tools: which of Jarvis's
    *  tools this turn may use. own: { access: 'edit' | 'full', guard(name, input, hookInput) → a reason to refuse, or
    *  null } gives the turn Claude Code's own tools at that access; left out, it has Jarvis's tools only. onStart(): its turn has come (once). onEvent(e): its own turn as it runs. followUp({ text }) → more text for another turn of this same item
-   *  before anyone else's, or null. persist: false keeps it off disk (its owner has its own way back after a restart). */
+   *  before anyone else's, or null. persist: false keeps it off disk (its owner has its own way back after a restart).
+   *  priority: the operator's own message. It goes ahead of what is waiting and before a job's own next turn, and
+   *  never into a turn in progress. messages: an array the turn's own messages (what was said, each tool call and
+   *  its result) are added to. */
   function enqueue(o) {
     const { item, done } = makeItem(o);
     if (state === 'retired') { item.settle({ ok: false, error: `The Claude Code lane is closed (${closed?.why ?? 'retired'}).` }); return { id: item.id, done }; }
-    queue.push(item);
+    if (item.priority) { let i = 0; while (i < queue.length && queue[i].priority) i++; queue.splice(i, 0, item); } else queue.push(item);
     save();
     emit({ type: 'state' });
     void pump();
@@ -313,27 +329,32 @@ function createLane(deps, unregister) {
     if (pumping) return;
     pumping = true;
     try {
-      while (queue.length && state !== 'retired') {
-        const item = queue.shift();
-        current = item; item.startedAt = d.now();
-        let r;
-        try { await ensureProcess(); r = item.cancelled ? { ok: false, aborted: true, error: 'Stopped.' } : await runItem(item); } catch (e) { r = { ok: false, error: said(e) }; }
-        current = null;
-        if (!r.ok && !r.aborted) lastError = r.error;
-        item.settle({ ...r, usage: { ...item.usage } });
-        save();
-      }
+      while (queue.length && state !== 'retired') await runOne(queue.shift());
     } finally {
-      pumping = false; current = null;
+      pumping = false;
       if (state === 'busy') state = 'idle';
       emit({ type: 'state' });
     }
   }
-  // One item: its turn, a second try after a crash, and any follow-up turns it asks for, before the next item.
+  // One item from its first turn to its last, told how it ended.
+  async function runOne(item) {
+    stack.push(item); item.startedAt = d.now();
+    let r;
+    try { await ensureProcess(); r = item.cancelled ? { ok: false, aborted: true, error: 'Stopped.' } : await runItem(item); } catch (e) { r = { ok: false, error: said(e) }; }
+    const i = stack.lastIndexOf(item);
+    if (i >= 0) stack.splice(i, 1);
+    // Whoever asked is told now, so the lane says what is true now: with nothing left to do it is idle.
+    if (!stack.length && !queue.length && state === 'busy') state = 'idle';
+    if (!r.ok && !r.aborted) lastError = r.error;
+    item.settle({ ...r, usage: { ...item.usage } });
+    save();
+  }
+  // One item: its turn, a second try after a crash, and any follow-up turns it asks for, before the next item. What
+  // the operator said meanwhile goes before each of its follow-up turns.
   async function runItem(item) {
-    let text = item.text, attachments = item.attachments, note = false;
+    let words = item.content ?? (item.attachments?.length ? [{ type: 'text', text: item.text }, ...item.attachments] : item.text), note = false;
     for (let follows = 0; ;) {
-      const r = await turn(item, note ? `${CRASH_NOTE}\n\n${text}` : text, attachments);
+      const r = await turn(item, note ? withNote(words) : words);
       if (r.crashed) {
         if (++item.crashes >= 2) return { ok: false, error: TWICE };
         await ensureProcess();
@@ -346,22 +367,24 @@ function createLane(deps, unregister) {
       let more = null;
       if (item.followUp && follows < MAX_FOLLOW_UPS) { try { more = await item.followUp({ text: r.text }); } catch (e) { log('claude_lane_error', { what: 'follow-up', error: said(e).slice(0, 160) }); } }
       if (typeof more !== 'string' || !more.trim() || item.cancelled) return { ok: true, text: r.text };
-      text = more; attachments = null; follows++;
+      while (!item.priority && queue[0]?.priority && state !== 'retired') await runOne(queue.shift());
+      if (item.cancelled) return { ok: false, aborted: true, error: 'Stopped.' }; // stopped while it stood aside
+      words = more; follows++;
     }
   }
-  function turn(item, text, attachments) {
+  function turn(item, words) {
     return new Promise((resolve) => {
       const p = proc;
       if (!p) return resolve({ crashed: true, error: lastError || 'Claude Code is not running.' });
       const t = { item, p, resolve, said: '', used: zero(), interrupted: false, grace: null, abort: new AbortController() };
-      t.mapper = new SdkMessageMapper({ messages: [], takeResult: (id) => p.bridge.takeResult(id) });
+      t.mapper = new SdkMessageMapper({ messages: item.messages ?? [], takeResult: (id) => p.bridge.takeResult(id) });
       active = t;
       state = 'busy';
       emit({ type: 'state' });
       const send = () => {
         if (active !== t) return;
         if (!item.begun) { item.begun = true; try { item.onStart?.(); } catch (err) { log('claude_lane_error', { what: 'item start', error: said(err).slice(0, 160) }); } }
-        p.input.push(toSdkUserMessage(toSdkUserContent(attachments?.length ? [{ type: 'text', text }, ...attachments] : text)));
+        p.input.push(toSdkUserMessage(toSdkUserContent(words)));
       };
       // The model this item asked for and the permission its turn runs with are set on the live session: never a
       // reason for another process. The mode is the turn's own (laneMode), so one run's access is gone with its turn.
@@ -389,7 +412,10 @@ function createLane(deps, unregister) {
       return true;
     }
     if (id == null) return false;
-    if (current?.id === id) { current.cancelled = true; return true; } // its process is still starting
+    // In progress with no turn of its own on the wire: its process is still starting, or it stood aside for the
+    // operator's message. It takes no further turn.
+    const held = stack.find((x) => x.id === id);
+    if (held) { held.cancelled = true; return true; }
     const i = queue.findIndex((x) => x.id === id);
     if (i < 0) return false;
     const [x] = queue.splice(i, 1);
@@ -420,7 +446,7 @@ function createLane(deps, unregister) {
     proc = null; active = null;
     if (p) last = { pid: p.pid, startedAt: p.startedAt };
     for (const x of queue.splice(0)) x.settle({ ok: false, error: `The Claude Code lane closed (${why}).` });
-    if (t) { clearTimeout(t.grace); t.resolve({ aborted: true }); }
+    if (t) { clearTimeout(t.grace); cut(t); t.resolve({ aborted: true }); }
     letGo(p);
     log('claude_lane', { event: 'closed', why: String(why) });
     emit({ type: 'state' });
@@ -438,7 +464,7 @@ function createLane(deps, unregister) {
     if (p) last = { pid: p.pid, startedAt: p.startedAt };
     if (session) { closed = { at: d.now(), why }; save(); }
     session = null; usage = zero(); rateLimit = null; lastError = null; state = 'dead';
-    if (t) { clearTimeout(t.grace); t.interrupted = true; t.resolve({ aborted: true }); }
+    if (t) { clearTimeout(t.grace); t.interrupted = true; cut(t); t.resolve({ aborted: true }); }
     letGo(p);
     await ensureProcess();
     if (!pumping && !active) state = 'idle';
@@ -448,7 +474,7 @@ function createLane(deps, unregister) {
   const view = () => ({
     key: LANE_KEY, state, sessionId: session?.sessionId ?? null, incarnation: session?.incarnation ?? 0, pid: proc?.pid ?? null, processStartedAt: proc?.startedAt ?? null,
     openedAt: session?.openedAt ?? null, uptimeMs: session ? Math.max(0, d.now() - session.openedAt) : 0,
-    current: current ? { id: current.id, requestedBy: current.requestedBy, enqueuedAt: current.enqueuedAt, startedAt: current.startedAt } : null,
+    current: current() ? { id: current().id, requestedBy: current().requestedBy, enqueuedAt: current().enqueuedAt, startedAt: current().startedAt } : null,
     queue: queue.map(({ id, requestedBy, enqueuedAt }) => ({ id, requestedBy, enqueuedAt })),
     usage: { ...usage }, rateLimit: rateLimit ? { ...rateLimit } : null, lastError, closed: closed ? { ...closed } : null,
   });
@@ -462,4 +488,152 @@ function createLane(deps, unregister) {
     /** fn({ type: 'registered' | 'retired' | 'state' | 'usage', ... }) → a function that stops it. */
     subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
   };
+}
+
+// ---------- the chat on the lane ----------
+// The operator talks with the same session that does the jobs: their message is a turn of it, ahead of what waits
+// (enqueue's priority). The session holds the conversation, so only the new message is sent, the way the Devin chat
+// does it (devin.mjs DevinChatAgent). A session that does not hold this conversation yet (a new Jarvis run, or another
+// chat picked in Jarvis) is told how to be Jarvis and what was said before, once.
+const MAX_SEED_CHARS = 400_000;
+const CHAT_WAIT_BEAT_MS = 20_000;
+// What the lane's session holds of the chat: { lane: its session id, key: the conversation, count, anchor }. Kept
+// across rebuilds of the agent (a changed setting rebuilds it), as the Devin chat keeps its link.
+let chatSeen = null;
+/** Forgets what the session was told of the chat (tests). */
+export function forgetLaneChat() { chatSeen = null; }
+/** The model a turn asks the lane for. Fast mode is not asked of a subscription: there it is billed as extra usage
+ *  credits, never as plan usage (gg-core's model notes), so a "-fast" pick runs as the model it is a mode of. */
+export const laneModel = (m) => (typeof m === 'string' && m ? m.replace(/-fast$/, '') : null);
+const CHAT_TOOLS = {
+  full: 'the "gg" tools and your own tools (files and commands)',
+  edit: 'the "gg" tools and your own file tools (commands are off)',
+  none: 'only the "gg" tools: your own built-in tools are refused here',
+};
+/** The line every chat message starts with. It says which tools the message has, each time: what a session is told
+ *  once is not believed later (live, 4 Dec 2026: told once that its tools were off, it never used them again). */
+export const laneChatMark = (who, access) => `(${who} is talking to you in the Jarvis chat. This is not a job. For this message you have ${CHAT_TOOLS[access] ?? CHAT_TOOLS.none}.)`;
+/** What the operator's own message may use of Claude Code's own tools: { access, guard } for laneGate, or null for
+ *  Jarvis's tools only. setting: "full" (also when it is not set: the operator's rule), "edit" (files, no commands)
+ *  or "none"; anything else is not understood and gives the least. The guard is Jarvis's hard blocks (ccguard.mjs),
+ *  asked about every call, with the folder the call runs in. readOnly() → the locked folders, as they are now. */
+export function laneChatOwn({ setting, home, cwd, readOnly = () => [] }) {
+  const s = setting === undefined || setting === null ? 'full' : String(setting).trim().toLowerCase();
+  const access = s === 'full' || s === 'edit' ? s : null;
+  if (!access) return null;
+  return { access, guard: (name, input, hookInput) => guardClaudeTool(name, input, { home, cwd: typeof hookInput?.cwd === 'string' && hookInput.cwd ? hookInput.cwd : cwd, project: cwd, access, readOnly: readOnly() ?? [] }) };
+}
+const chatIntro = (who, another) => `Note from Jarvis, the app running you: ${another ? `a new conversation with ${who} starts here in Jarvis's chat (the one before it is closed)` : `${who} talks with you here in Jarvis's chat`}, in this same session. Each of their messages starts with a line that says so. In those messages you are Jarvis: follow the instructions below. The jobs Jarvis hands you in between stay separate jobs, with their own rules.`;
+const waitingFor = (by) => (String(by ?? '').startsWith('agent:') ? 'a job' : 'another turn');
+
+/** Which road a chat takes: 'devin', 'claude-lane' (a turn of the lane's one session), 'claude-code' (a Claude Code
+ *  process of the chat's own, after Sign in with Claude) or 'api'. laneChat: the lane is on and the chat may use it.
+ *  local: Claude Code on this computer ({ executable, loggedIn } or null). cc: the chat's own Claude Code route. */
+export function chatRoute({ provider, devin = false, laneChat = false, local = null, cc = null }) {
+  if (devin) return 'devin';
+  if (provider === 'anthropic' && laneChat && local?.executable && local.loggedIn) return 'claude-lane';
+  return cc ? 'claude-code' : 'api';
+}
+/** What counts as signed in with Claude for a side call or a background agent: Jarvis's own Sign in with Claude
+ *  (marker, with the Claude Code Jarvis keeps: bundled); else, with the lane on, Claude Code signed in on this
+ *  computer. → { executable, local? } or null (never a key). */
+export function claudeSignIn({ provider, marker = false, bundled = null, laneOn = false, local = null }) {
+  if (provider !== 'anthropic') return null;
+  if (marker) return { executable: bundled };
+  return laneOn && local?.executable && local.loggedIn ? { executable: local.executable, local: true } : null;
+}
+
+/**
+ * The chat's agent on the lane: prompt(content) → AgentStream, getMessages(), setSignal(), warm(). Options: lane() →
+ * the lane, model, system, priorMessages, tools (the chat's own, run for its turn), own ({ access, guard } gives its
+ * turn Claude Code's own tools, or null), signal, transformContext, sessionKey (the conversation), userName.
+ * Stop takes a waiting message out of the queue, or interrupts its turn; the session stays either way.
+ */
+export class ClaudeLaneChatAgent {
+  #running = false;
+  constructor(options) {
+    this.options = options;
+    this.messages = [...(options.system ? [{ role: 'system', content: options.system }] : []), ...(options.priorMessages ?? [])];
+  }
+  get running() { return this.#running; }
+  /** The session holds the conversation and is sent only the new message: the tokens it reports are its own prompt
+   *  and history, so the chat measures how full its own copy is itself (sidekick's compaction meter). */
+  get ownsContext() { return true; }
+  getMessages() { return [...this.messages]; }
+  setSignal(signal) { this.options = { ...this.options, signal }; }
+  steer() {}
+  /** Starts the lane's process now, so the first message does not wait for it (they started talking or typing). */
+  warm() { if (!this.#running) Promise.resolve().then(() => this.options.lane().start()).catch(() => {}); }
+  prompt(content) {
+    if (this.#running) throw new Error('Agent is already running');
+    this.#running = true;
+    this.messages.push({ role: 'user', content });
+    return new AgentStream(this.#run(), () => { this.#running = false; });
+  }
+  async *#run() {
+    const o = this.options, lane = o.lane(), who = o.userName ?? 'The user', key = o.sessionKey ?? null;
+    const access = o.own?.access === 'full' || o.own?.access === 'edit' ? o.own.access : 'none';
+    const history = this.messages.filter((m) => m.role !== 'system');
+    let tail = history.length;
+    while (tail > 0 && history[tail - 1].role === 'user') tail--; // from here on: what they said and nobody answered
+    const laneSession = lane.view().sessionId;
+    // Does the lane's session hold this conversation, and exactly up to where?
+    const held = chatSeen && laneSession && chatSeen.lane === laneSession && chatSeen.key === key ? chatSeen : null;
+    const inStep = !!held && held.count > 0 && held.count < history.length && fingerprint(history[held.count - 1]) === held.anchor;
+    const from = inStep ? Math.max(tail, held.count) : tail; // their words it has not been sent yet
+    const lead = [];
+    if (!held) {
+      const before = history.slice(0, tail);
+      lead.push(chatIntro(who, !!chatSeen && chatSeen.lane === laneSession), o.system ?? '', before.length ? renderTranscript(before, MAX_SEED_CHARS) : '');
+    } else if (inStep && held.count < from) {
+      // Turns it never saw (another model answered them meanwhile): told once, before the new message.
+      lead.push(`(Said in this conversation since your last turn in it, and answered by another model:)\n${renderTranscript(history.slice(held.count, from), MAX_SEED_CHARS)}`);
+    }
+    // Held, but our copy no longer lines up with it (old turns were folded into a summary, or trimmed): the session
+    // has the conversation itself, so nothing is told again.
+    lead.push(laneChatMark(who, access));
+    // The live block and trimming apply to what's sent, not to the saved history.
+    const sent = o.transformContext ? await o.transformContext(this.messages, {}) : this.messages;
+    const n = Math.max(1, history.length - from);
+    const words = sent.slice(-n).filter((m) => m.role === 'user').flatMap((m) => (typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content));
+    const content = [{ type: 'text', text: `${lead.filter(Boolean).join('\n\n')}\n` }, ...words];
+
+    const events = new Channel(), said = [];
+    let started = false, result = null;
+    const job = lane.enqueue({
+      content, requestedBy: 'chat', priority: true, persist: false, tools: o.tools ?? [], own: o.own ?? null, model: laneModel(o.model), messages: said,
+      onStart: () => { started = true; },
+      onEvent: (e) => events.push({ e }),
+    });
+    const stop = () => { try { lane.interrupt(job.id); } catch { /* the lane is gone: its end settles the item */ } };
+    void job.done.then((r) => { result = r; events.push({ end: true }); });
+    const signal = o.signal;
+    if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true });
+    // Another turn has the session: said, so the wait is not taken for silence, and kept alive (sidekick's stall watch).
+    const ahead = lane.view().current;
+    if (ahead && ahead.id !== job.id && !signal?.aborted) yield { type: 'thinking_delta', text: `Claude Code is busy with ${waitingFor(ahead.requestedBy)}; your message is next.\n` };
+    const beat = setInterval(() => { if (!started) events.push({ e: { type: 'lane_wait' } }); }, o.waitBeatMs ?? CHAT_WAIT_BEAT_MS);
+    beat.unref?.();
+    try {
+      for await (const x of events) {
+        if (x.end) break;
+        if (!signal?.aborted) yield x.e;
+      }
+    } finally {
+      clearInterval(beat);
+      signal?.removeEventListener('abort', stop);
+      if (!result) stop(); // whoever was reading left: the turn is not left running for nobody
+      events.end();
+      this.messages.push(...said);
+      if (started) {
+        const now = this.messages.filter((m) => m.role !== 'system');
+        chatSeen = { lane: lane.view().sessionId ?? laneSession, key, count: now.length, anchor: fingerprint(now.at(-1)) };
+      }
+    }
+    if (!result.ok && !result.aborted) throw new Error(result.error || 'Claude Code request failed.');
+    const u = result.usage ?? {};
+    const totalUsage = { inputTokens: u.inputTokens ?? 0, outputTokens: u.outputTokens ?? 0, ...(u.cacheRead ? { cacheRead: u.cacheRead } : {}), ...(u.cacheWrite ? { cacheWrite: u.cacheWrite } : {}) };
+    yield { type: 'agent_done', totalTurns: u.turns ?? 0, totalUsage, ...(u.costUsd ? { costUsd: u.costUsd } : {}) };
+    return { message: said.findLast((m) => m.role === 'assistant') ?? { role: 'assistant', content: [] }, totalTurns: u.turns ?? 0, totalUsage };
+  }
 }

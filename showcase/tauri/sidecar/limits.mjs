@@ -10,6 +10,10 @@ export const COOLDOWN = { limit: 5 * MIN, credit: 60 * MIN, busy: 2 * MIN, auth:
 
 const CREDIT = /insufficient[_ ]quota|credit balance|billing|payment required|\b402\b|out of credits?/i;
 const LIMIT = /usage.?limit|rate.?limit|\b429\b|too many requests|limit (?:has been |was )?(?:reached|exceeded|hit)|hit your (?:usage )?limit|you(?:'ve| have) (?:reached|hit)|exceeded (?:your|the) (?:current )?(?:quota|limit)|quota|resource.?exhausted|tokens? per (?:minute|day)|requests? per (?:minute|day)/i;
+/** Does this text say the account is out of credit, or that a usage limit was hit? The one list of how platforms put
+ *  it: errors.mjs words an error by these, so what is treated as a limit here is never "something went wrong" there. */
+export const isCreditText = (text) => CREDIT.test(String(text ?? ''));
+export const isLimitText = (text) => LIMIT.test(String(text ?? ''));
 const BUSY = /overloaded|\b529\b|\b503\b|service unavailable|at capacity|capacity/i;
 // Not a limit, but the platform can't be used right now.
 const AUTH = /\b40[13]\b|unauthori[sz]ed|forbidden|invalid[_ ](?:x-)?api[_ -]?key|authentication|not signed in|signed out|token (?:has )?expired|expired token|permission denied/i;

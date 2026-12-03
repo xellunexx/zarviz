@@ -575,7 +575,8 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   };
   const tool = (name, execute) => ({ name, description: name, parameters: z.object({ path: z.string().optional() }), execute });
   const mgr = createAgents({ fork, ui: (m) => events.push(m.e), config, root, userName: 'Ken', runner: '/x/agentrun.mjs', safety: { checkRead, checkWrite, checkOpen, checkLink }, home, now: () => T,
-    claudeLane: { get: () => { L.made++; return L; }, peek: () => (L.made ? L : null) },
+    claudeLane: { get: (deps) => { L.made++; L.deps = deps; return L; }, peek: () => (L.made ? L : null) },
+    laneChatTools: () => [tool('show_card', async () => 'shown'), tool('write_file', async () => 'the chat wrote')],
     laneWorkTools: async ({ a, io }) => { built.push({ id: a.id, type: a.type, access: a.access ?? null, project: a.project ?? null }); return [tool('write_file', async () => 'ok'), tool('run_command', async () => ((await io.ask('Run the build?')) ? 'ran' : 'refused'))]; } });
   const until = async (ok, ms = 5000) => { for (const t0 = Date.now(); !ok() && Date.now() - t0 < ms;) await new Promise((r) => setTimeout(r, 20)); assert.ok(ok(), 'it happened in time'); };
   const rowOf = (id) => events.filter((e) => e.agent?.id === id).at(-1)?.agent;
@@ -601,7 +602,16 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   assert.match(ia.text, /For this job, use only the "gg" tools/);
   assert.doesNotMatch(laneSystem('Ken'), /switched off/, 'the session is never told its own tools are off: that is true for some jobs only');
   assert.match(laneSystem('Ken'), /each job says which tools it has/i);
+  assert.match(laneSystem('Ken'), /Ken may talk to you in Jarvis's chat/, 'the session is told its other kind of turn: the operator talking to it');
+  assert.match(laneSystem('Ken'), /not a job/);
   assert.deepEqual(ia.tools.map((t) => t.name).sort(), ['finish', 'plan', 'run_command', 'write_file']);
+  // The chat talks with the same session (sidekick.mjs makes its agent on chatLane): the session is told the chat's
+  // tools at its start too, beside every job's, each named once.
+  assert.equal(mgr.chatLane(), L, 'the chat is handed the one lane, never one of its own');
+  const told = (await L.deps.catalog()).map((t) => t.name);
+  assert.ok(told.includes('show_card'), "the chat's own tools are in what the session is told");
+  for (const n of ['plan', 'finish', 'write_file', 'run_command']) assert.ok(told.includes(n), `${n} is still there for the jobs`);
+  assert.equal(told.filter((n) => n === 'write_file').length, 1, 'a tool the chat and a job both have is told once');
   assert.equal(mgr.get(a.id).model.route, 'claude-code');
   // Waiting in the queue is not work: no clock runs, and it is not "stuck".
   assert.match(rowOf(a.id).step, /waiting/i, 'its row says it is waiting for Claude Code');
@@ -795,6 +805,7 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   await assert.rejects(mgr.start({ type: 'maker', title: 'Song', brief: 'Write a song.' }), /lane is switched off/);
   assert.equal(forks.length, 2);
   assert.throws(() => mgr.enqueueClaudeLane({ text: 'hello' }), /lane is switched off/);
+  assert.throws(() => mgr.chatLane(), /lane is switched off/, 'and the chat is handed none');
   await assert.rejects(mgr.startApprovedClaudeRun({ title: 'P', brief: 'x', folder: proj, access: 'full', by: 'policy:claude' }), /lane is switched off/);
   assert.equal(forks[0].sent[0].agent.claudeLaneOn, false, 'a worker is told whether the lane is on');
   mgr.stopAll();

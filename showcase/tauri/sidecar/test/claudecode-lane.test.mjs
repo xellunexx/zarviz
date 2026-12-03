@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
-import { LANE_KEY, getClaudeLane } from '../claudecode-lane.mjs';
+import { ClaudeLaneChatAgent, LANE_KEY, SIGNED_OUT, chatRoute, claudeSignIn, forgetLaneChat, getClaudeLane, laneChatMark, laneChatOwn, laneModel } from '../claudecode-lane.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-lane-'));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -576,6 +576,352 @@ const openState = (file, over = {}) => fs.writeFileSync(file, JSON.stringify({
   await lanes.reconcile();
   assert.equal(mine().length, 2, 'and a look afterwards brings nothing back');
   assert.equal(claude().find((l) => l.id.includes('their-own-session')).ended, null, "the operator's own session is untouched");
+}
+
+// ---------- the operator's own message goes ahead of waiting jobs, and never into a turn in progress ----------
+// The operator's rule (4 Dec 2026): they talk with the same session that does the jobs. One session takes one turn at a
+// time, so their message waits for the turn that is running, then goes before anything else: before the next job, and
+// before a job's own next turn.
+{
+  let open;
+  const hold = new Promise((r) => { open = r; });
+  const during = {};
+  const w = world({ onTurn: async ({ w: me, q, out, text }) => {
+    if (text === 'job one') await hold;
+    // Something that makes the lane write its record in the middle of their turn (Claude Code reporting its limit).
+    if (text === 'the operator speaks again') { out.push({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour' } }); await wait(10); }
+    during[text] = me.readState().pending.map((p) => p.text);
+    say(out, q, `did ${text}`); done(out, q, `did ${text}`);
+  } });
+  const lane = getClaudeLane(w.deps);
+  const more = ['job one, part two'];
+  const a = lane.enqueue({ text: 'job one', requestedBy: 'agent:a1', followUp: async () => more.shift() ?? null });
+  const b = lane.enqueue({ text: 'job two', requestedBy: 'agent:b2' });
+  await until(() => w.queries[0]?.inputs.length === 1, 'the first turn to be sent');
+  const c = lane.enqueue({ text: 'the operator speaks', requestedBy: 'chat', priority: true, persist: false });
+  const c2 = lane.enqueue({ text: 'the operator speaks again', requestedBy: 'chat', priority: true, persist: false });
+  assert.deepEqual(lane.view().queue.map((x) => x.requestedBy), ['chat', 'chat', 'agent:b2'], 'ahead of the waiting job, in the order said');
+  await wait(30);
+  assert.equal(w.queries[0].inputs.length, 1, 'the turn in progress is not cut into');
+  open();
+  const [ra, rb, rc, rc2] = await Promise.all([a.done, b.done, c.done, c2.done]);
+  assert.deepEqual([ra.ok, rb.ok, rc.ok, rc2.ok], [true, true, true, true]);
+  assert.deepEqual(w.queries[0].inputs.map(textOf), ['job one', 'the operator speaks', 'the operator speaks again', 'job one, part two', 'job two'],
+    "after the running turn: before the job's own next turn, and before the next job");
+  assert.deepEqual(during['the operator speaks'], ['job one', 'job two'], 'a job that stepped aside for them is still on disk as unfinished');
+  assert.deepEqual(during['the operator speaks again'], ['job one', 'job two'], 'and stays there through every save made while it stands aside');
+  assert.equal(ra.text, 'did job one, part two', 'and it carries on where it was');
+  assert.equal(lane.view().current, null);
+  assert.equal(w.queries.length, 1, 'all of it in the one conversation');
+
+  // A job stopped while the operator's message has the turn does not take its next turn.
+  let open2;
+  const hold2 = new Promise((r) => { open2 = r; });
+  w.onTurn = async ({ q, out, text }) => { if (text === 'chat while job three waits') await hold2; say(out, q, `did ${text}`); done(out, q, `did ${text}`); };
+  let released;
+  const gate = new Promise((r) => { released = r; });
+  const j3 = lane.enqueue({ text: 'job three', requestedBy: 'agent:c3', followUp: async () => { await gate; return 'job three, part two'; } });
+  await until(() => w.queries[0].inputs.length === 6, 'job three to have had its first turn');
+  const c3 = lane.enqueue({ text: 'chat while job three waits', requestedBy: 'chat', priority: true, persist: false });
+  released();
+  await until(() => w.queries[0].inputs.length === 7, "the operator's message to be sent");
+  assert.equal(lane.interrupt(j3.id), true, 'a job that stepped aside can still be stopped');
+  open2();
+  const [r3, rc3] = await Promise.all([j3.done, c3.done]);
+  assert.equal(rc3.ok, true);
+  assert.deepEqual([r3.ok, r3.aborted], [false, true]);
+  assert.ok(!w.queries[0].inputs.map(textOf).includes('job three, part two'), 'its next turn is never sent');
+  await lane.retire('jarvis-closed');
+}
+
+// ---------- a turn can be sent as parts (words and pictures), and hands back what was said in it ----------
+{
+  const w = world({ onTurn: async ({ q, out }) => { say(out, q, 'I see it'); done(out, q, 'I see it'); } });
+  const lane = getClaudeLane(w.deps);
+  const messages = [];
+  const r = await lane.enqueue({ content: [{ type: 'text', text: 'look at this' }, { type: 'image', mediaType: 'image/png', data: 'AAAA' }], requestedBy: 'chat', messages }).done;
+  const sent = w.queries[0].inputs[0].message.content;
+  assert.deepEqual(sent.map((b) => b.type), ['text', 'image']);
+  assert.equal(sent[0].text, 'look at this');
+  assert.deepEqual(sent[1].source, { type: 'base64', media_type: 'image/png', data: 'AAAA' });
+  assert.equal(r.ok, true);
+  assert.deepEqual(messages.map((m) => m.role), ['assistant'], "the turn's own messages are handed back to whoever asked");
+  assert.equal(messages[0].content[0].text, 'I see it');
+  await lane.retire('jarvis-closed');
+}
+
+// ---------- the chat (ClaudeLaneChatAgent): the operator talks with the session that does the jobs ----------
+// It has the surface sidekick.mjs uses of the chat's agent (prompt, getMessages, setSignal, warm). The session holds
+// the conversation, so only the new message is sent (as the Devin chat does); a session that does not hold it yet is
+// given how to be Jarvis and what was said before, once.
+const drive = (stream) => {
+  const live = [];
+  const it = stream[Symbol.asyncIterator]();
+  stream.then(undefined, () => {});
+  const all = (async () => {
+    let error = null;
+    try { for (;;) { const n = await it.next(); if (n.done) break; if (n.value?.type === 'error') error = n.value.error; else live.push(n.value); } } catch (e) { error = e; }
+    return { events: live, types: live.map((e) => e.type), error };
+  })();
+  return Object.assign(all, { live });
+};
+const toolTurn = async ({ q, out }) => {
+  const id = `msg_${++msgSeq}`;
+  out.push(ev({ type: 'message_start', message: { id, usage: { input_tokens: 3 } } }, q.session));
+  out.push({ type: 'assistant', parent_tool_use_id: null, message: { id, model: 'claude-test', content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__gg__note', input: { text: 'milk' } }] } });
+  out.push(ev({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 3, output_tokens: 2 } }, q.session));
+  out.push(ev({ type: 'message_stop' }, q.session));
+  await q.rpc('tools/call', { name: 'note', arguments: { text: 'milk' }, _meta: { 'claudecode/toolUseId': 'tu1' } });
+  out.push({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'Noted.' }] } });
+  say(out, q, 'It is noted.'); done(out, q, 'It is noted.');
+};
+const lastLine = (t) => t.trim().split('\n').at(-1).replace('<live>now</live>', '');
+{
+  forgetLaneChat();
+  const notes = [], guardSeen = [], modes = {}, hooked = {};
+  const note = { name: 'note', description: 'Write a note down.', parameters: z.object({ text: z.string() }), execute: async ({ text }) => { notes.push(text); return 'Noted.'; } };
+  const w = world({ onTurn: async (x) => {
+    const said = lastLine(x.text);
+    modes[said] = x.q.mode;
+    if (said.includes('run a command')) {
+      const o = x.q.options;
+      const h = await o.hooks.PreToolUse[0].hooks[0]({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo hi' }, tool_use_id: 't9' }, 't9', { signal: new AbortController().signal });
+      hooked[said] = h.hookSpecificOutput?.permissionDecision ?? 'pass';
+    }
+    return said.includes('note milk') ? toolTurn(x) : reply(`heard: ${said}`)(x);
+  } });
+  w.catalog = [note];
+  const live = async (msgs) => msgs.map((m, i) => (i === msgs.length - 1 && m.role === 'user' ? { ...m, content: [{ type: 'text', text: m.content }, { type: 'text', text: '<live>now</live>' }] } : m));
+  const agentFor = (over = {}) => new ClaudeLaneChatAgent({
+    lane: () => getClaudeLane(w.deps), userName: 'Ana', sessionKey: 'chat-1', model: 'claude-fable-5-2-fast', system: 'You are Jarvis. Be brief.',
+    priorMessages: [{ role: 'user', content: 'what is my dog called?' }, { role: 'assistant', content: [{ type: 'text', text: 'Rex.' }] }],
+    tools: [note], own: { access: 'full', guard: (name) => { guardSeen.push(name); return null; } }, ...over,
+  });
+  const agent = agentFor({ transformContext: live });
+  assert.equal(agent.ownsContext, true, 'the session holds the conversation: Jarvis measures its own copy itself');
+  assert.equal(w.procs.length, 0, 'making the agent starts nothing');
+
+  const one = await drive(agent.prompt('hello there'));
+  assert.equal(one.error, null);
+  const first = textOf(w.queries[0].inputs[0]);
+  assert.match(first, /You are Jarvis\. Be brief\./, 'a session that does not hold the conversation yet is told how to be Jarvis');
+  assert.match(first, /<conversation_so_far>[\s\S]*Rex\./, 'and what was said before');
+  assert.ok(first.includes(laneChatMark('Ana', 'full')), 'each message says it is the operator talking, and which tools it has');
+  assert.match(laneChatMark('Ana', 'full'), /not a job/);
+  assert.match(laneChatMark('Ana', 'full'), /your own tools \(files and commands\)/, 'said in the message itself: what is said once for a session is not believed later (live, 4 Dec)');
+  assert.match(laneChatMark('Ana', 'edit'), /commands are off/);
+  assert.match(laneChatMark('Ana', 'none'), /only the "gg" tools/);
+  assert.ok(first.indexOf('hello there') > first.indexOf(laneChatMark('Ana', 'full')), 'then their words');
+  assert.match(first, /<live>now<\/live>/, 'as prepared for sending (the live state rides on it)');
+  assert.equal(w.queries[0].model, 'claude-fable-5-2', 'fast mode is not asked of a subscription: it bills extra credits');
+  assert.equal(laneModel('claude-opus-5-5-fast'), 'claude-opus-5-5');
+  assert.equal(laneModel('claude-opus-5-5'), 'claude-opus-5-5');
+  assert.equal(laneModel(null), null);
+  assert.equal(modes['hello there'], 'bypassPermissions', "full access: Claude Code's own tools, for their turn");
+  assert.deepEqual(one.types.filter((t) => ['text_delta', 'turn_end', 'agent_done'].includes(t)), ['text_delta', 'turn_end', 'agent_done'], 'the reply streams as any reply does');
+  const saved = () => agent.getMessages().filter((m) => m.role !== 'system');
+  assert.deepEqual(saved().map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.equal(saved()[2].content, 'hello there', 'the saved conversation holds their words as they said them');
+  assert.equal(saved()[3].content[0].text, 'heard: hello there');
+  assert.equal(agent.getMessages()[0].role, 'system');
+
+  // The next message: the session has the rest already.
+  await drive(agent.prompt('and again'));
+  const second = textOf(w.queries[0].inputs[1]);
+  assert.ok(!second.includes('You are Jarvis') && !second.includes('conversation_so_far'), 'only the new message is sent');
+  assert.ok(second.startsWith(laneChatMark('Ana', 'full')));
+  assert.match(second, /and again/);
+
+  // The agent is rebuilt often (a setting changed): to the session it is the same conversation.
+  const again = agentFor({ priorMessages: saved() });
+  await drive(again.prompt('third'));
+  assert.ok(!textOf(w.queries[0].inputs[2]).includes('conversation_so_far'), 'a rebuilt agent does not tell it all again');
+
+  // Its turn runs the chat's own tools, and what was called is in the saved conversation, paired with its result.
+  const tooled = await drive(again.prompt('note milk'));
+  assert.equal(tooled.error, null);
+  assert.deepEqual(notes, ['milk']);
+  assert.ok(tooled.types.includes('tool_call_start') && tooled.types.includes('tool_call_end'));
+  const tail = again.getMessages().slice(-3);
+  assert.deepEqual(tail.map((m) => m.role), ['assistant', 'tool', 'assistant']);
+  assert.equal(tail[0].content[0].type, 'tool_call');
+  assert.equal(tail[1].content[0].content, 'Noted.');
+
+  // Claude Code's own tools in their turn, each call past the guard; a job right after it has none of that.
+  await drive(again.prompt('run a command'));
+  assert.equal(hooked['run a command'], 'pass');
+  assert.deepEqual(guardSeen, ['Bash'], "Jarvis's guard is asked about each call of its own tools");
+  let jobMode = null;
+  const before = w.onTurn;
+  w.onTurn = async (x) => { jobMode = x.q.mode; return reply('ok')(x); };
+  await getClaudeLane(w.deps).enqueue({ text: 'a maker job', requestedBy: 'agent:m1' }).done;
+  assert.equal(jobMode, 'default', "the chat's access is gone with its turn");
+  w.onTurn = before;
+
+  // With no tools of its own (the setting), the message says so and the turn runs with nothing raised.
+  const plain = agentFor({ priorMessages: again.getMessages().filter((m) => m.role !== 'system'), own: null });
+  await drive(plain.prompt('just talk'));
+  assert.equal(modes['just talk'], 'default');
+  assert.ok(textOf(w.queries[0].inputs.at(-1)).startsWith(laneChatMark('Ana', 'none')));
+
+  // Turns the session did not see (another model answered meanwhile) are told to it, once, before the new message.
+  const mixed = agentFor({ priorMessages: [...plain.getMessages().filter((m) => m.role !== 'system'), { role: 'user', content: 'what is 2+2?' }, { role: 'assistant', content: [{ type: 'text', text: 'Four, said Devin.' }] }] });
+  await drive(mixed.prompt('back to you'));
+  const caught = textOf(w.queries[0].inputs.at(-1));
+  assert.match(caught, /Four, said Devin\./, 'what another model answered meanwhile');
+  assert.ok(!caught.includes('Rex.'), 'not what the session already holds');
+  assert.ok(!caught.includes('You are Jarvis'));
+
+  // Another conversation in Jarvis (a new chat) is told as one: it is the same session, so it says where it starts.
+  const other = agentFor({ sessionKey: 'chat-2', priorMessages: [] });
+  await drive(other.prompt('a new topic'));
+  const fresh = textOf(w.queries[0].inputs.at(-1));
+  assert.match(fresh, /new conversation/i);
+  assert.match(fresh, /You are Jarvis\. Be brief\./);
+  assert.ok(!fresh.includes('conversation_so_far'), 'with nothing said before, there is nothing to tell');
+  assert.equal(w.queries.length, 1, 'still the one session');
+  assert.equal(w.procs.length, 1);
+
+  // A new Jarvis run is a new session: it is told the conversation again.
+  await getClaudeLane(w.deps).retire('jarvis-closed');
+  const w2 = world();
+  const later = new ClaudeLaneChatAgent({ lane: () => getClaudeLane(w2.deps), userName: 'Ana', sessionKey: 'chat-2', model: 'claude-opus-5-5', system: 'You are Jarvis. Be brief.', priorMessages: other.getMessages().filter((m) => m.role !== 'system'), tools: [] });
+  await drive(later.prompt('next day'));
+  assert.match(textOf(w2.queries[0].inputs[0]), /<conversation_so_far>[\s\S]*a new topic/);
+  await getClaudeLane(w2.deps).retire('jarvis-closed');
+}
+
+// ---------- a message said while a job's turn runs: it says it waits, stays alive, and goes before the next job ----------
+{
+  forgetLaneChat();
+  let open;
+  const hold = new Promise((r) => { open = r; });
+  const w = world({ onTurn: async ({ q, out, text }) => { if (text === 'long job') await hold; say(out, q, 'ok'); done(out, q, 'ok'); } });
+  const lane = getClaudeLane(w.deps);
+  const a = lane.enqueue({ text: 'long job', requestedBy: 'agent:a1' });
+  const b = lane.enqueue({ text: 'next job', requestedBy: 'agent:b2' });
+  await until(() => w.queries[0]?.inputs.length === 1, 'the job to have the turn');
+  const agent = new ClaudeLaneChatAgent({ lane: () => lane, userName: 'Ana', sessionKey: 'chat-w', model: 'claude-opus-5-5', tools: [], waitBeatMs: 15 });
+  const run = drive(agent.prompt('are you there?'));
+  await wait(90);
+  assert.ok(run.live.some((e) => e.type === 'thinking_delta' && /Claude Code is busy/.test(e.text)), 'it says why nothing is coming yet');
+  assert.ok(run.live.filter((e) => e.type === 'lane_wait').length >= 2, 'and something keeps arriving, so the wait is not taken for a stall');
+  assert.equal(w.queries[0].inputs.length, 1, 'nothing of it is sent into the running turn');
+  open();
+  const r = await run;
+  await Promise.all([a.done, b.done]);
+  assert.equal(r.error, null);
+  assert.deepEqual(w.queries[0].inputs.map((i) => lastLine(textOf(i))), ['long job', 'are you there?', 'next job']);
+
+  // Stop while it waits: it leaves the queue and nothing of it is sent. What was never delivered goes with the next.
+  let open2;
+  const hold2 = new Promise((r2) => { open2 = r2; });
+  w.onTurn = async ({ q, out, text }) => { if (text === 'another long job') await hold2; say(out, q, 'ok'); done(out, q, 'ok'); };
+  const c = lane.enqueue({ text: 'another long job', requestedBy: 'agent:c3' });
+  await until(() => w.queries[0].inputs.length === 4, 'the job to have the turn');
+  const ac = new AbortController();
+  agent.setSignal(ac.signal);
+  const stopped = drive(agent.prompt('never mind this'));
+  await wait(30);
+  ac.abort();
+  const rs = await stopped;
+  assert.equal(rs.error, null, 'Stop ends it quietly');
+  assert.deepEqual(lane.view().queue, [], 'it left the queue');
+  open2();
+  await c.done;
+  assert.equal(w.queries[0].inputs.length, 4, 'and was never sent');
+  agent.setSignal(new AbortController().signal);
+  await drive(agent.prompt('this instead'));
+  const both = textOf(w.queries[0].inputs.at(-1));
+  assert.ok(both.includes('never mind this') && both.includes('this instead'), 'the session is told what it missed with the next message');
+
+  // Stop in the middle of its own turn: the turn is interrupted, the session stays, and the conversation goes on.
+  let cut;
+  const interrupted = new Promise((r3) => { cut = r3; });
+  w.onTurn = async ({ q, out, text }) => {
+    if (lastLine(text) !== 'a long answer') { say(out, q, 'ok'); return done(out, q, 'ok'); }
+    q.onInterrupt = () => { out.push({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: q.session }); cut(); };
+    out.push(ev({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Well, ' } }, q.session));
+  };
+  const ac2 = new AbortController();
+  agent.setSignal(ac2.signal);
+  const mid = drive(agent.prompt('a long answer'));
+  await until(() => mid.live.some((e) => e.type === 'text_delta'), 'its first words');
+  ac2.abort();
+  await interrupted;
+  const rm = await mid;
+  assert.equal(rm.error, null);
+  assert.equal(lane.view().state, 'idle');
+  assert.equal(w.procs.length, 1, 'the session stays');
+  w.onTurn = reply('ok');
+  agent.setSignal(new AbortController().signal);
+  await drive(agent.prompt('go on'));
+  assert.ok(textOf(w.queries[0].inputs.at(-1)).startsWith(laneChatMark('Ana', 'none')), 'and the next message is only itself');
+  assert.ok(!textOf(w.queries[0].inputs.at(-1)).includes('a long answer'));
+  await lane.retire('jarvis-closed');
+}
+
+// ---------- when the lane cannot run, the chat is told why ----------
+{
+  forgetLaneChat();
+  const w = world();
+  w.found = { executable: '/bin/claude', loggedIn: false };
+  const agent = new ClaudeLaneChatAgent({ lane: () => getClaudeLane(w.deps), userName: 'Ana', sessionKey: 'chat-x', model: 'claude-opus-5-5', tools: [] });
+  const r = await drive(agent.prompt('hello'));
+  assert.equal(r.error?.message, SIGNED_OUT);
+  assert.equal(w.procs.length, 0);
+  const again = drive(agent.prompt('one'));
+  assert.throws(() => agent.prompt('two'), /already running/, 'one message at a time');
+  await again;
+  await getClaudeLane(w.deps).retire('jarvis-closed');
+}
+
+// ---------- which road a chat on Claude takes, and what counts as signed in with Claude ----------
+{
+  const local = { executable: '/usr/bin/claude', loggedIn: true };
+  // The chat: the lane when it is on and Claude Code on this computer is signed in; else as it was.
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: true, local, cc: null }), 'claude-lane', 'a subscription sign-in on this computer wins over a stored key');
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: true, local, cc: { executable: 'x' } }), 'claude-lane', 'and over a Claude Code process of the chat\'s own');
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: false, local, cc: { executable: 'x' } }), 'claude-code', 'switched off: as before');
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: false, local, cc: null }), 'api');
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: true, local: { executable: '/usr/bin/claude', loggedIn: false }, cc: null }), 'api', 'signed out there: the lane could not run');
+  assert.equal(chatRoute({ provider: 'anthropic', laneChat: true, local: null, cc: { executable: 'x' } }), 'claude-code');
+  assert.equal(chatRoute({ provider: 'openai', laneChat: true, local, cc: null }), 'api', 'only a Claude model');
+  assert.equal(chatRoute({ provider: 'devin', devin: true, laneChat: true, local, cc: null }), 'devin');
+  // Side calls and background agents: Jarvis's own "Sign in with Claude" first; else, with the lane on, Claude Code
+  // signed in on this computer counts as signed in with Claude. Never a key.
+  assert.deepEqual(claudeSignIn({ provider: 'anthropic', marker: true, bundled: '/app/claude', laneOn: true, local }), { executable: '/app/claude' });
+  assert.deepEqual(claudeSignIn({ provider: 'anthropic', marker: false, bundled: '/app/claude', laneOn: true, local }), { executable: '/usr/bin/claude', local: true });
+  assert.equal(claudeSignIn({ provider: 'anthropic', marker: false, bundled: '/app/claude', laneOn: false, local }), null, 'lane off: only their own Sign in with Claude counts');
+  assert.equal(claudeSignIn({ provider: 'anthropic', marker: false, bundled: '/app/claude', laneOn: true, local: { executable: '/usr/bin/claude', loggedIn: false } }), null);
+  assert.equal(claudeSignIn({ provider: 'openai', marker: true, bundled: '/app/claude', laneOn: true, local }), null);
+}
+
+// ---------- what their own message may use of Claude Code's own tools, and what stays refused at every level ----------
+// The operator's rule (4 Dec 2026): talking to it, they give it Claude Code's own tools, so the default is full access.
+// Jarvis's hard blocks (ccguard.mjs, on safety.mjs) hold at every level, and a setting that is not understood gives
+// the least, never the most.
+{
+  const home = os.homedir(), locked = path.join(home, 'locked-folder');
+  const make = (setting) => laneChatOwn({ setting, home, cwd: path.join(home, 'work'), readOnly: () => [locked] });
+  const full = make(undefined);
+  assert.equal(full.access, 'full', 'not set: full access, as they asked');
+  assert.equal(make('full').access, 'full');
+  assert.equal(full.guard('Bash', { command: 'echo hi' }, {}), null, 'a plain command goes through');
+  assert.match(full.guard('Read', { file_path: path.join(home, '.ssh', 'id_rsa') }, {}), /passwords or keys/, 'secrets stay unread');
+  assert.ok(full.guard('Write', { file_path: path.join(locked, 'a.txt'), content: 'x' }, {}), 'a locked folder stays locked');
+  assert.ok(full.guard('Write', { file_path: path.join(home, '.claude', 'settings.json'), content: '{}' }, {}), "Claude Code's own settings are not changed from a message");
+  assert.ok(full.guard('CronCreate', {}, {}), 'nothing is set going for after the turn');
+  assert.equal(full.guard('Write', { file_path: 'notes.txt', content: 'x' }, { cwd: path.join(home, 'elsewhere') }), null);
+  assert.ok(full.guard('Write', { file_path: 'a.txt', content: 'x' }, { cwd: locked }), 'a path is read from the folder the call runs in: a bare name there is still the locked folder');
+  const edit = make('edit');
+  assert.equal(edit.access, 'edit');
+  assert.match(edit.guard('Bash', { command: 'echo hi' }, {}), /Commands are off/);
+  assert.equal(make('none'), null, 'none: Jarvis\'s tools only');
+  assert.equal(make(' NONE '), null);
+  assert.equal(make('off'), null, 'a setting that is not understood gives the least, never the most');
+  assert.equal(make('everything'), null);
+  assert.equal(make(false), null);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

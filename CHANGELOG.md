@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+### The chat talks with the same Claude Code session that does the jobs (after 6fe1a12)
+Measured by the sidecar's tests (the cases added to `claudecode-lane.test.mjs`, `agents.test.mjs` and
+`devinchat.test.mjs`; twenty-two deliberate breakages of the new code, each caught by a test), and live against the local
+`claude` 2.1.333 on 4 Dec 2026: six chat messages and three jobs in one session and one process. The chat answered,
+knew after a job in between both what it had been told two messages earlier and what the conversation held before
+the session started, ran a command with Claude Code's own tools (the guard was asked), used a Jarvis tool, and a
+message said while a job had the turn said "Claude Code is busy with a job; your message is next", then ran before
+the next job. First words came 1.2 to 5.8 s after a message (measured while the test suite was running on the same
+computer), about 75,000 tokens of prompt per model call, the lane up in 9 s. Not measured: inside the running app.
+
+#### Why
+Live, 4 Dec: with a Claude model picked for the chat, Jarvis answered "This account is out of credit". It held an
+Anthropic API key with no balance and no "Sign in with Claude", so the chat went to the pay-per-use API, while
+Claude Code on the same computer was signed in on a subscription and the lane was running on it. The same error is in
+the logs of 29 Nov, 1 Dec and 3 Dec.
+
+#### Added
+- **A chat message on a Claude model is a turn of the lane's one session** (`ClaudeLaneChatAgent` in
+  `claudecode-lane.mjs`), when the lane is on and Claude Code on this computer is signed in. That wins over a stored
+  API key and over a Claude Code process of the chat's own. `"claudeLaneChat": false` in the settings puts the chat
+  back where it was.
+- **Your message goes ahead of what waits**: before the next job, and before a job's own next turn. It never cuts
+  into a turn that is running: it says it waits ("Claude Code is busy with a job; your message is next") and is kept
+  from being taken for a stall. Stop takes a waiting message out of the queue, or interrupts its turn; the session
+  stays. A job that stepped aside stays on record as unfinished, and can still be stopped.
+- **The session holds the conversation, so only the new message is sent** (as the Devin chat does). A session that
+  does not hold it yet (a new Jarvis run, or another chat picked in Jarvis) is told how to be Jarvis and what was said
+  before, once; turns another model answered meanwhile are told once too.
+- **A chat message has Jarvis's chat tools and Claude Code's own tools**, at full access by default, every call of
+  the latter past Jarvis's guard (`ccguard.mjs`: secrets, Jarvis's own folders, Claude Code's settings, what outlives
+  the turn). `"claudeChatAccess": "edit"` leaves commands off, `"none"` leaves Jarvis's tools only, and a value that
+  is not one of the three gives the least, never the most. Each message says which it has, and the access is gone
+  with its turn.
+
+#### Changed
+- **Claude Code signed in on this computer counts as signed in with Claude** for side calls (folding the
+  conversation, memory, `web_search`'s own search) and for background agents on a Claude model, when the lane is on.
+  Before, only Jarvis's own "Sign in with Claude" counted; with a key and no such sign-in, all of those went to the
+  pay-per-use API or were refused.
+- **A "-fast" Claude model runs as the model it is a mode of on the lane** (`claude-fable-5-2-fast` as
+  `claude-fable-5-2`): on a subscription fast mode is billed as extra usage credits.
+- The lane's session is told, at its start, that the operator may talk to it between jobs, and the chat's tools
+  beside the jobs' tools.
+
+#### Fixed
+- **A usage limit put in words Jarvis's message table did not know was "Something went wrong (E20). Ask me again."**
+  Live, 4 Dec: after 23 minutes of chat on a Claude model (24 answers, the last ones reading 300,000 to 880,000
+  tokens of conversation each), the subscription answered "You've hit your weekly limit · resets 7pm", and Jarvis
+  showed E20 for it fourteen times, which says to try again when trying again cannot work. `limits.mjs` took the
+  same text for a limit; `errors.mjs` went by a shorter list of its own. Out of credit and a usage limit are now
+  told apart by `limits.mjs`'s lists in both places, so that text reads "I've hit this model's usage limit. Pick
+  another model." (before and after measured in `errors.test.mjs`, which also holds that every wording `limits.mjs`
+  takes for the user's quota is worded as one). A chat that got too long is still worded as that.
+
+#### Not done
+- The message for a usage limit does not say when it resets (the lines are fixed ones; the time is in the log).
+- Thinking effort picked for the chat is not passed to the lane (the session runs at Claude Code's own setting).
+- A tool that joins the chat after the lane's process started (an MCP server connected later) is not known to the
+  session until that process starts again.
+- A turn that names no model runs on whichever model the session was last set to.
+- After the sidecar restarts inside the same Jarvis, the session is told the conversation once more.
+
 ### Claude Code: one session for the whole Jarvis run (after e8d83a6)
 Measured by the sidecar's tests (`claudecode-lane.test.mjs`, new, and the cases added to `agents.test.mjs`,
 `agentpolicy.test.mjs` and `ledger-lanes.test.mjs`), and live against the local `claude` 2.1.333 on 4 Dec 2026: one
@@ -56,7 +118,8 @@ handled a turn inside the running app yet (not measured).
 #### Not done
 - A card for the lane in the overlay (it shows in the live state and through `claude_lane`).
 - "Claude Code" as a choice for a subagent on the Subagents page (the route exists: `claude-code:<model>`).
-- The chat on "Sign in with Claude", side calls and `web_search` still start Claude Code processes of their own.
+- Side calls and `web_search` still start Claude Code processes of their own (the chat no longer does: see the
+  entry above).
 - With your own setup loaded the session is heavy: 10 s to start, and about 73,000 tokens of prompt in every turn
   (259 tools, 17 MCP servers, 29 plugins on this computer).
 

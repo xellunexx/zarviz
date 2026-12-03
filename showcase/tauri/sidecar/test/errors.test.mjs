@@ -104,6 +104,15 @@ const CASES = [
   ['reply', new Error('500 timed out waiting for llama runner to start - progress 0.00'), 'Local', "The model didn't load. Check its app or pick a smaller one."],
   ['reply', new Error('CUDA error: out of memory'), 'Local', "The model didn't load. Check its app or pick a smaller one."],
   ['reply', new Error('400 the request exceeds the available context size, try increasing it'), 'Local', 'This chat got too long. Start a new one.'],
+  // Live, 4 Dec 2026: a Claude subscription's weekly limit was "Something went wrong (E20). Ask me again.", fourteen
+  // times in a row. limits.mjs knew it for a limit; the words for it here went by a shorter list of their own.
+  ['reply', new Error("You've hit your weekly limit · resets 7pm (Europe/Sofia)"), 'Claude', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error("You've hit your limit · resets 3am"), 'Claude', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error('Usage limit has been reached for this workspace'), 'OpenAI', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error('RESOURCE_EXHAUSTED: requests per minute'), 'Gemini', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error('You are out of credits.'), 'OpenAI', 'This account is out of credit. Top up or switch model.'],
+  // A chat that is too long is still that, however it is put.
+  ['reply', new Error("You've reached the maximum context length for this model"), 'OpenAI', 'This chat got too long. Start a new one.'],
   ['key', new Error('keychain unavailable'), 'x', "Keychain didn't save the key. Try again.", 'Keychain'],
   ['key', new Error("the keyring didn't answer (Cannot autolaunch D-Bus); a keyring app such as GNOME Keyring or KWallet needs to be running"), 'x', "Keyring didn't save the key. Try again.", 'keyring'],
   ['key', new Error('Windows could not protect the key'), 'x', "The key didn't save safely. Try again."],
@@ -153,6 +162,22 @@ assert.match(detailsText(undefined), /^Jarvis error \? \(\?\)/, 'nothing to repo
 {
   const side = (await import('node:fs')).readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   assert.deepEqual(side.split('\n').flatMap((l, i) => (/\b(const|let|var)\s+problem\b/.test(l) ? [i + 1] : [])), [], 'nothing in sidekick.mjs hides problem()');
+}
+
+// What limits.mjs takes for the user's quota (a limit, or out of credit) is worded as that here, never as "something
+// went wrong": the two go by one list. Each way a platform puts it that limits.mjs is tested with, and a few more.
+{
+  const { limitFrom } = await import('../limits.mjs');
+  const SAID = [
+    "You've hit your weekly limit · resets 7pm (Europe/Sofia)", "You've hit your limit · resets 3am", 'usage limit reached: try again in 20 minutes', 'Rate limit exceeded',
+    '429 Too Many Requests', 'You have reached your usage limit', 'Limit has been reached', 'You exceeded your current quota', 'RESOURCE_EXHAUSTED', 'tokens per minute',
+    'Your credit balance is too low to access the Anthropic API', 'insufficient_quota', '402 Payment Required', 'out of credits',
+  ];
+  for (const text of SAID) {
+    const kind = limitFrom(new Error(text))?.kind;
+    assert.ok(kind === 'limit' || kind === 'credit', `limits.mjs takes "${text}" for the user's quota`);
+    assert.equal(explain('reply', new Error(text), { who: 'Claude' }).code, kind === 'credit' ? 'E23' : 'E24', `"${text}" is worded as ${kind === 'credit' ? 'out of credit' : 'a usage limit'}`);
+  }
 }
 
 console.log('errors tests: passed');

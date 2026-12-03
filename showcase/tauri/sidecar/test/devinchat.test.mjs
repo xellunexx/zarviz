@@ -185,7 +185,13 @@ assert.match(side, /if \(seen && !agent\?\.ownsContext\) lastInput = /, 'the com
 assert.match(side, /config\.provider === DEVIN_PROVIDER \? \{ devin: resolveDevin\(\) \} : \{\}/, 'side calls on Devin get the CLI');
 const brainSrc = fs.readFileSync(new URL('../brain.mjs', import.meta.url), 'utf8');
 assert.match(brainSrc, /provider === DEVIN_PROVIDER \? new DevinAgent\(/);
-assert.match(side, /agentRoute = config\.provider === DEVIN_PROVIDER \? 'devin'/);
+// Which road the chat takes is decided in one place (claudecode-lane.mjs chatRoute): Devin picked is Devin, whatever else is signed in.
+assert.match(side, /route = chatRoute\(\{ provider: config\.provider, devin: config\.provider === DEVIN_PROVIDER,/);
+assert.match(side, /if \(agentRoute === 'devin'\) \{/);
+{
+  const { chatRoute } = await import('../claudecode-lane.mjs');
+  assert.equal(chatRoute({ provider: 'devin', devin: true, laneChat: true, local: { executable: '/x/claude', loggedIn: true }, cc: { executable: '/x/claude' } }), 'devin');
+}
 assert.match(side, /new DevinChatAgent\(\{ \.\.\.common, model, cwd: WORKDIR, devin: resolveDevin\(\), sessionKey: session\?\.id \?\? null \}\)/);
 // It runs the model's variant for the chat slot's Effort level (automatic: the model's own, max when Devin marks it Free;
 // Off: the lowest), and so does a subagent, for its slot. Side calls run the chat's own (devinChatModel).

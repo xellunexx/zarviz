@@ -2,6 +2,7 @@
 // what happened and what to do. The raw error never reaches the screen: it goes to the activity log and to Copy
 // details. Causes Jarvis doesn't recognise keep their area's code in the line, so a report can be traced.
 import { redact } from './diagnostics.mjs';
+import { isCreditText, isLimitText } from './limits.mjs';
 
 /** The longest a line may be. */
 export const MAX_LINE = 60;
@@ -12,6 +13,9 @@ export const GUIDE_LINKED = 41;
 
 const NET = /fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONNRE(?:SET|FUSED)|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR|socket hang up|timed? ?out|error sending request|dns error|connection (?:refused|reset|closed)/i;
 const DISK_FULL = /ENOSPC|no space left|os error 28|disk full|not enough (?:disk )?space/i;
+// A chat that got too long. And what this table always took for a usage limit, whatever else the text says.
+const TOO_LONG = /context.{0,20}(?:length|window)|prompt is too long|too many tokens|maximum context|exceeds the available context/i;
+const OWN_LIMIT = /usage.?limit|quota|rate.?limit|\b429\b|too many requests/i;
 const NO_ACCESS = /EACCES|EPERM|EROFS|permission denied|operation not permitted|read-only|os error (?:13|30)\b/i;
 
 // Each cause: [code, how to spot it (in the error's summary, or from the error itself), the line, offer Copy details].
@@ -40,9 +44,13 @@ const AREAS = {
     known: [
       ['E21', /Claude Code is updating/i, () => 'Claude Code is updating. Ask me again in a minute.'],
       ['E22', /not logged in|NotLoggedIn|\b401\b|unauthori[sz]ed|invalid_grant|token refresh failed|authentication_error|(?:invalid|incorrect).{0,6}api.?key/i, (c) => `My ${c.who} login stopped working. Sign in again.`, false, 'model'],
-      ['E23', /insufficient_quota|credit balance|billing|payment required|\b402\b/i, () => 'This account is out of credit. Top up or switch model.', false, 'model'],
-      ['E24', /usage.?limit|quota|rate.?limit|\b429\b|too many requests/i, () => "I've hit this model's usage limit. Pick another model.", false, 'model'],
-      ['E25', /context.{0,20}(?:length|window)|prompt is too long|too many tokens|maximum context|exceeds the available context/i, () => 'This chat got too long. Start a new one.'],
+      // Out of credit and a usage limit are told apart by limits.mjs's own lists (isCreditText, isLimitText): the same
+      // ones that decide whether a model is left alone for a while. Before, this table had shorter lists of its own,
+      // and a limit put another way ("You've hit your weekly limit", Claude Code) was "Something went wrong (E20)".
+      // A chat that got too long is not a usage limit, however it is put.
+      ['E23', (e, s) => isCreditText(s), () => 'This account is out of credit. Top up or switch model.', false, 'model'],
+      ['E24', (e, s) => OWN_LIMIT.test(s) || (isLimitText(s) && !TOO_LONG.test(s)), () => "I've hit this model's usage limit. Pick another model.", false, 'model'],
+      ['E25', TOO_LONG, () => 'This chat got too long. Start a new one.'],
       ['E26', /model_not_found|model.{0,40}(?:not found|does not exist|not available|not supported)/i, () => "That model isn't available. Pick another one.", false, 'model'],
       // A model on this computer (Ollama, LM Studio) that didn't load or ran out of memory (#107). Before E28: Ollama's
       // "timed out waiting for llama runner to start" isn't the internet.
