@@ -20,8 +20,8 @@
 - **Seen in the operator's own use afterwards** (their log, 03:56 to 04:05 UTC): the first request after the start came
   during the warm-up (8.0 s, 94,281 tokens read fresh), waited for it and went on that session, reading 94,208 tokens
   from the cache and 6,736 not. The keep-warm tick at 03:57:41 found the typing bar open (opened at 03:57:14, sent
-  at 03:58:19) and sent nothing, as the review fix has it. A note itself is not seen yet: no gap between their
-  requests so far had a quiet minute.
+  at 03:58:19) and sent nothing, as the review fix has it. The first quiet minute came after a request that ended at
+  04:17:21.5: a note went out 62.5 s later and read 101,376 tokens from the cache (248 not), 2.5 s.
 - This build also carries what `feat/cli-lanes-first-class` had beyond the build it replaced (that one was from
   1 Dec, `7a077ad`): `bcd8a29`, `eaa4610`, `a26bf63`, `0c78d54`, `c8fc98d`, `2555def`, `e8d83a6`.
 
