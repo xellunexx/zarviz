@@ -937,6 +937,9 @@ const agents = createAgents({
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
     agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile, agentOpsRoot: AGENTOPS_CODE_ROOT, runsDir: AGENTOPS_RUNS_DIR },
+    // How long a background agent may work: "agentLimits": { "turns": 250, "minutes": 120 } in the settings. agents.mjs
+    // checks the values and uses its default for any it can't use. Read when a run starts.
+    agentLimits: () => config.agentLimits,
     // { ok, error }: the box that asked shows how it went (agents.mjs answerOpen). A failure used to be dropped here.
     open: (p) => (process.platform === 'win32'
       ? winOpen(p).then((r) => ({ ok: !r.err, error: r.err ? (r.stderr.trim() || String(r.err.message ?? r.err)).slice(0, 200) : null }))

@@ -16,7 +16,7 @@ import { createTools } from './tools.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
-import { agentSystem, assertLauncherRoute, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
+import { AGENT_BUDGET, agentSystem, assertLauncherRoute, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
 import { preToolUseHook } from './ccguard.mjs';
 import os from 'node:os';
 
@@ -153,7 +153,7 @@ async function run({ agent: a, model: md, content }) {
   const ctl = new AbortController();
   const budget = (md.budget ?? 100_000) * 3.6;
   const common = {
-    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? 80,
+    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? AGENT_BUDGET.turns,
     thinking: md.thinking ?? undefined, signal: ctl.signal, priorMessages: [], transformContext: (msgs) => trimRun(msgs, budget),
   };
   const Fake = process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;

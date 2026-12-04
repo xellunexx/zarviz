@@ -315,11 +315,43 @@ export function claudeCodeNote({ userName = 'the user', project, access = 'edit'
 }
 
 const RECENT_MS = 24 * 3600_000; // "recent" for an ended agent, as in the live state above
-const LIMITS = { running: 3, local: 1, workMs: 30 * 60_000, turns: 80, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000 };
+
+// ---------- budgets ----------
+// How long one of Jarvis's own agents (send_agent) may work: a number of turns and of minutes of work time. Both are
+// settings: "agentLimits": { "turns": 250, "minutes": 120 } in settings.json (sidekick.mjs hands it over as
+// config.agentLimits), read when a run starts. They were fixed at 80 turns and 30 minutes, which normal work already
+// sat close to (measured 29 Nov to 4 Dec 2026: 3 runs lost to the turn cap, 15 to the time cap). A Claude Code run
+// (use_claude_code) keeps its own limits below.
+export const AGENT_BUDGET = { turns: 250, minutes: 120 };
+/** The least a setting may say: under it a run has no room for its warning and its hand-in. */
+export const AGENT_BUDGET_MIN = { turns: 10, minutes: 10 };
+/**
+ * The budget in use, from what the settings hold: { turns, minutes, ignored }. Each is a whole number at or over its
+ * least allowed value, else the default. ignored: what was saved and not used, with why (for the log).
+ */
+export function agentBudget(saved) {
+  const out = { ...AGENT_BUDGET, ignored: [] };
+  if (saved == null) return out;
+  const show = (v) => (typeof v === 'number' ? String(v) : JSON.stringify(v) ?? String(v));
+  if (typeof saved !== 'object' || Array.isArray(saved)) { out.ignored.push(`agentLimits: ${show(saved)} is not { turns, minutes }`); return out; }
+  for (const k of Object.keys(AGENT_BUDGET)) {
+    const v = saved[k];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isInteger(v)) out.ignored.push(`${k}: ${show(v)} is not a whole number`);
+    else if (v < AGENT_BUDGET_MIN[k]) out.ignored.push(`${k}: ${v} is under the least allowed (${AGENT_BUDGET_MIN[k]})`);
+    else out[k] = v;
+  }
+  return out;
+}
+
+const LIMITS = { running: 3, local: 1, workMs: AGENT_BUDGET.minutes * 60_000, turns: AGENT_BUDGET.turns, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000 };
 // A Claude Code run: its own turns (no cap of ours), a build or test reports only when it ends, and coding takes longer.
 const CLAUDE_CODE_LIMITS = { ...LIMITS, workMs: 2 * 3600_000, turns: Infinity, stuckMs: 15 * 60_000 };
-const limitsOf = (a) => (a?.type === 'claude_code' ? CLAUDE_CODE_LIMITS : LIMITS);
-const minutes = (ms) => (ms >= 3600_000 ? `${ms / 3600_000} hour${ms === 3600_000 ? '' : 's'}` : `${ms / 60_000} minutes`);
+// A run's own limits: the budget it was started with (a.budget), so a change of the setting never moves a run that
+// is already going, and what it says when it fails is the limit it really had.
+const limitsOf = (a) => (a?.type === 'claude_code' ? CLAUDE_CODE_LIMITS : a?.budget ? { ...LIMITS, turns: a.budget.turns, workMs: a.budget.minutes * 60_000 } : LIMITS);
+// "2 hours" for whole hours, else minutes ("90 minutes"): any number of minutes can be set.
+const minutes = (ms) => (ms >= 3600_000 && ms % 3600_000 === 0 ? `${ms / 3600_000} hour${ms === 3600_000 ? '' : 's'}` : `${Math.round(ms / 60_000)} minutes`);
 const GLYPH = { act_in_app: 'gear', read_window: 'eye', take_screenshot: 'eye', list_windows: 'eye', write_file: 'pen', web_fetch: 'lens', web_search: 'lens', run_command: 'gear', run_agent_policy: 'gear', agent_policy: 'eye', read_file: 'eye', list_files: 'eye', search_files: 'eye' };
 const IMAGE = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const one = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -330,7 +362,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
  * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null, checkEvery = 5000 }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   // The lane registry (lanes.mjs) is told when an agent starts (or is prepared and waits for its Start) and when it
   // ends, at the places where that happens. A hook that fails is logged and never reaches the request: the agent
@@ -432,7 +464,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       for (const sub of ['files', 'work', 'inputs']) await fs.promises.mkdir(path.join(a.dir, sub), { recursive: true });
     }
     a.returns = returnsOf(a);
-    Object.assign(a, { state: 'working', told: true, started: now(), workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, ask: null, model: { provider: md.provider, model: md.model, route: md.route } });
+    // Its budget, as the settings say now; a saved value that can't be used is logged and the default stands in.
+    const budget = agentBudget(config.agentLimits?.());
+    if (budget.ignored.length) log('agent_limits', { ignored: budget.ignored, using: { turns: budget.turns, minutes: budget.minutes } });
+    Object.assign(a, { state: 'working', told: true, started: now(), workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, ask: null, model: { provider: md.provider, model: md.model, route: md.route }, budget: { turns: budget.turns, minutes: budget.minutes } });
     const images = [], given = [];
     for (const item of (Array.isArray(inputs) ? inputs : []).slice(0, 10)) {
       if (item === 'snap') {
@@ -465,7 +500,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const content = images.length ? [{ type: 'text', text }, ...images] : text;
     await saveState(a);
     agents.set(a.id, a);
-    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns, ...(config.agentPolicies ? { agentPolicies: config.agentPolicies } : {}) }, model: md, content });
+    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: a.budget.turns, minutes: a.budget.minutes, ...(config.agentPolicies ? { agentPolicies: config.agentPolicies } : {}) }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
     lane('started', a);
@@ -684,8 +719,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       else if (a.state === 'working' && t - p.event > L.stuckMs) stop(a.id, { state: 'failed', reason: `Got stuck (nothing happened for ${minutes(L.stuckMs)})` });
     }
   }
-  const watch = setInterval(check, 5000);
-  watch.unref?.();
+  // checkEvery: 0 leaves the checking to the caller (tests, which move their own clock).
+  const watch = checkEvery ? setInterval(check, checkEvery) : null;
+  watch?.unref?.();
 
   function answer(id, allow, { via = 'row' } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));

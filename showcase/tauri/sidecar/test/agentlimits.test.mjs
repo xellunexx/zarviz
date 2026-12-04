@@ -1,0 +1,177 @@
+// The turn and time budgets of Jarvis's own background agents (send_agent): the settings behind them, what an agent
+// is told, the warning before a limit, the hand-in at it, and what is kept when a run still fails on one.
+// Part A drives the manager (agents.mjs) with a fake fork and a fake clock. Part B runs the real worker
+// (agentrun.mjs) in its own process with a stand-in model (test/fakelimits.mjs). No real model is called.
+// Run: npm test
+import assert from 'node:assert/strict';
+import { fork as realFork } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentlimits-')));
+// The worker's home is the temp folder too, so nothing it does can reach the real one.
+process.env.HOME = process.env.USERPROFILE = tmp;
+process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
+process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
+process.env.FAKE_STEP_MS = '15';
+const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentsRoot, createAgents } = await import('../agents.mjs');
+const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
+const MIN = 60_000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok, ms = 10_000, what = 'it') => { for (const t0 = Date.now(); !ok();) { if (Date.now() - t0 > ms) throw new Error(`waited ${ms} ms for ${what}`); await sleep(10); } };
+
+// ---------- part A: the manager, with a fake fork and a fake clock ----------
+// One agent to a manager: time passes for every agent a manager holds, and each must be heard from to count as alive.
+let seq = 0;
+function manager({ saved, route = 'api' } = {}) {
+  const home = path.join(tmp, `mgr${++seq}`), root = path.join(home, 'Jarvis');
+  fs.mkdirSync(home, { recursive: true });
+  let T = new Date(2026, 11, 4, 10, 0).getTime();
+  const children = [], events = [], logs = [];
+  const fork = () => {
+    const c = new EventEmitter();
+    Object.assign(c, { sent: [], connected: true, signals: [], send(m) { c.sent.push(m); }, kill(sig) { c.signals.push(sig); if (sig === 'SIGTERM') setImmediate(() => c.emit('close', null, sig)); } });
+    children.push(c);
+    return c;
+  };
+  const mgr = createAgents({
+    fork, ui: (m) => { if (m.kind === 'agents') events.push(m.e); }, root, userName: 'Ken', runner: '/x/agentrun.mjs', home, now: () => T, checkEvery: 0,
+    log: (kind, data) => logs.push([kind, data]), safety: { checkRead, checkWrite, checkOpen },
+    config: {
+      model: async () => ({ provider: 'openai', model: 'm1', route }), creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {},
+      agentLimits: () => saved, claudeCode: async () => ({ loggedIn: true, executable: '/x/claude' }),
+    },
+  });
+  return {
+    mgr, children, events, logs, home,
+    // Time passes while it works: the clock moves, the agent is heard from (as a live one is), and the manager looks.
+    work(c, ms) { T += ms; c.emit('message', { t: 'tick' }); mgr.check(); },
+    turns(c, n) { for (let i = 0; i < n; i++) c.emit('message', { t: 'turn', usage: { in: 10, out: 1 } }); },
+    budgets: (c) => c.sent.filter((m) => m.t === 'budget'),
+    // Ended, with its record written and its end told to the overlay.
+    closed: (a) => until(() => events.some((e) => ['fail', 'done', 'gone'].includes(e.type) && e.agent.id === a.id), 5000, `${a.id} to end`),
+  };
+}
+
+// ---- 1. The limits are settings: 250 turns and 120 minutes unless the settings say otherwise
+assert.deepEqual(AGENT_BUDGET, { turns: 250, minutes: 120 });
+assert.deepEqual(AGENT_BUDGET_MIN, { turns: 10, minutes: 10 });
+for (const none of [undefined, null, {}]) assert.deepEqual(agentBudget(none), { turns: 250, minutes: 120, ignored: [] }, 'nothing saved: the defaults');
+assert.deepEqual(agentBudget({ turns: 400, minutes: 180 }), { turns: 400, minutes: 180, ignored: [] });
+assert.deepEqual(agentBudget({ minutes: 45 }), { turns: 250, minutes: 45, ignored: [] }, 'one of the two may be set');
+assert.deepEqual(agentBudget({ turns: 10, minutes: 10 }), { turns: 10, minutes: 10, ignored: [] }, 'the least allowed is allowed');
+// Not a whole number, or under the least allowed: the default is used, and what was ignored is there for the log.
+for (const bad of ['400', 12.5, null, true, [], {}, NaN, Infinity, -5, 0, 9]) {
+  const b = agentBudget({ turns: bad, minutes: bad });
+  assert.deepEqual([b.turns, b.minutes], [250, 120], `${JSON.stringify(bad)} is not used`);
+  assert.equal(b.ignored.length, 2, `${JSON.stringify(bad)} is reported, for turns and for minutes`);
+}
+assert.equal(agentBudget({ turns: 9 }).ignored[0], 'turns: 9 is under the least allowed (10)');
+assert.equal(agentBudget({ minutes: 12.5 }).ignored[0], 'minutes: 12.5 is not a whole number');
+assert.equal(agentBudget({ turns: '400' }).ignored[0], 'turns: "400" is not a whole number');
+assert.equal(agentBudget({ turns: 400, minutes: 5 }).turns, 400, 'a bad value does not take a good one with it');
+for (const bad of ['fast', 300, [250, 120], true]) assert.deepEqual([agentBudget(bad).turns, agentBudget(bad).minutes, agentBudget(bad).ignored.length], [250, 120, 1], `${JSON.stringify(bad)} is not a pair of limits`);
+{
+  // What a run is started with: the settings' numbers, in the worker's start message and on its own record.
+  const d = manager();
+  const a = await d.mgr.start({ type: 'maker', title: 'Defaults', brief: 'x' });
+  assert.deepEqual([d.children[0].sent[0].agent.maxTurns, d.children[0].sent[0].agent.minutes], [250, 120]);
+  assert.deepEqual(d.mgr.get(a.id).budget, { turns: 250, minutes: 120 });
+  const s = manager({ saved: { turns: 40, minutes: 90 } });
+  await s.mgr.start({ type: 'maker', title: 'Set', brief: 'x' });
+  assert.deepEqual([s.children[0].sent[0].agent.maxTurns, s.children[0].sent[0].agent.minutes], [40, 90]);
+  assert.deepEqual(s.logs.filter(([k]) => k === 'agent_limits'), [], 'settings that can be used are not news for the log');
+  const b = manager({ saved: { turns: 3, minutes: '90' } });
+  await b.mgr.start({ type: 'maker', title: 'Bad', brief: 'x' });
+  assert.deepEqual([b.children[0].sent[0].agent.maxTurns, b.children[0].sent[0].agent.minutes], [250, 120], 'settings that cannot be used: the defaults');
+  assert.deepEqual(b.logs.filter(([k]) => k === 'agent_limits').map(([, v]) => v), [{ ignored: ['turns: 3 is under the least allowed (10)', 'minutes: "90" is not a whole number'], using: { turns: 250, minutes: 120 } }]);
+  for (const x of [d, s, b]) x.mgr.stopAll();
+}
+// The wording of a limit failure carries the limit the run really had (it said 80 turns and 30 minutes whatever).
+for (const [saved, turns, mins, said] of [[{ turns: 40, minutes: 90 }, 40, 90, '90 minutes'], [undefined, 250, 120, '2 hours'], [{ minutes: 60 }, 250, 60, '1 hour']]) {
+  const s = manager({ saved });
+  const a = await s.mgr.start({ type: 'maker', title: 'Turns', brief: 'x' });
+  s.turns(s.children[0], turns);
+  assert.deepEqual(s.children[0].signals, [], `${turns} turns are its own`);
+  s.turns(s.children[0], 1);
+  assert.deepEqual(s.children[0].signals, ['SIGTERM']);
+  await s.closed(a);
+  assert.deepEqual([s.mgr.get(a.id).state, s.mgr.get(a.id).reason], ['failed', `Used all its ${turns} turns`]);
+  const t = manager({ saved });
+  const b = await t.mgr.start({ type: 'maker', title: 'Time', brief: 'x' });
+  t.work(t.children[0], mins * MIN - 1000);
+  assert.deepEqual(t.children[0].signals, [], `${mins} minutes are its own`);
+  t.work(t.children[0], 2000);
+  assert.deepEqual(t.children[0].signals, ['SIGTERM']);
+  await t.closed(b);
+  assert.deepEqual([t.mgr.get(b.id).state, t.mgr.get(b.id).reason], ['failed', `Took longer than ${said}`]);
+  s.mgr.stopAll(); t.mgr.stopAll();
+}
+{
+  // A Claude Code run (use_claude_code) keeps its own limits whatever the setting says: no turn cap, two hours.
+  const d = manager({ saved: { turns: 20, minutes: 15 } });
+  const a = await d.mgr.start({ type: 'claude_code', title: 'Fix the build', brief: 'Fix it.' });
+  assert.deepEqual(await d.mgr.answer(a.id, true), { started: true });
+  const c = d.children[0];
+  assert.equal(c.sent[0].agent.maxTurns, null);
+  d.turns(c, 400);
+  d.work(c, 2 * 60 * MIN - 1000);
+  assert.deepEqual(c.signals, [], 'no turn cap, and its two hours');
+  d.work(c, 2000);
+  assert.deepEqual(c.signals, ['SIGTERM']);
+  await d.closed(a);
+  assert.equal(d.mgr.get(a.id).reason, 'Took longer than 2 hours');
+  d.mgr.stopAll();
+}
+
+// ---------- part B: the real worker in its own process, with a stand-in model ----------
+// live(): a manager that forks agentrun.mjs for real. Its clock is the test's (it only moves when the test says), and
+// the test asks it to look (check) itself, so nothing here depends on how fast the machine is.
+function live({ saved, route = 'api' } = {}) {
+  let T = Date.now(), onEnd = null;
+  const events = [], logs = [];
+  const mgr = createAgents({
+    fork: realFork, root: agentsRoot(), userName: 'Ken', home: tmp, runner: fileURLToPath(new URL('../agentrun.mjs', import.meta.url)), now: () => T, checkEvery: 0,
+    log: (kind, data) => logs.push([kind, data]), safety: { checkRead, checkWrite, checkOpen },
+    config: { model: async () => ({ provider: 'openai', model: 'fake', route }), creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {}, agentLimits: () => saved },
+    ui: (m) => {
+      if (m.kind !== 'agents') return;
+      events.push(m.e);
+      if (m.e.type === 'ask') setTimeout(() => mgr.answer(m.e.agent.id, true), 20);
+      if (['done', 'fail', 'gone'].includes(m.e.type)) onEnd?.(m.e);
+    },
+  });
+  let n = 0;
+  return {
+    mgr, events, logs,
+    // Starts one, on a log of its own: → { a, end (how it ended), said() (what the stand-in model logged so far) }.
+    async run(mode, title) {
+      const file = path.join(tmp, `fake-${++seq}-${++n}.log`);
+      process.env.FAKE_LOG = file;
+      const end = new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${title}: no end in 30 s: ${JSON.stringify(events.map((e) => e.type))}`)), 30_000);
+        onEnd = (e) => { clearTimeout(t); onEnd = null; resolve(e); };
+      });
+      const a = await mgr.start({ type: 'maker', title, brief: `MODE=${mode} Write the parts.` });
+      return { a, end, said: () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []) };
+    },
+    // Work time passes: the clock moves, then the worker is heard from again (so it counts as alive), then the manager looks.
+    async work(a, ms) { T += ms; const at = mgr.get(a.id).turns; await until(() => mgr.get(a.id).turns > at || mgr.get(a.id).state !== 'working', 10_000, 'the next turn'); mgr.check(); },
+  };
+}
+{
+  // The setting reaches the worker: it runs with the turn cap from the settings, and says that number when it runs out.
+  const x = live({ saved: { turns: 10, minutes: 10 } });
+  const r = await x.run('ignore', 'Ten turns');
+  const end = await r.end;
+  assert.equal(r.said().find((l) => l.prompt).maxTurns, 10, 'the model runs under the cap from the settings');
+  assert.deepEqual([end.type, end.agent.reason], ['fail', 'Used all its 10 turns']);
+  x.mgr.stopAll();
+}
+
+await sleep(300); // the last records are written
+try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+console.log('agentlimits tests: passed');
