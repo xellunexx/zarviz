@@ -1,7 +1,7 @@
 // Failed agent requests must not crash the sidecar. Run: npm test
 import assert from 'node:assert/strict';
 import { AgentStream } from '@kenkaiiii/gg-agent';
-import { agentEvents, modelWatch, stallWatch } from '../agentstream.mjs';
+import { agentEvents, modelWatch, retryAfterSilentModel, stallWatch } from '../agentstream.mjs';
 
 const unhandled = [];
 process.on('unhandledRejection', (e) => unhandled.push(e));
@@ -67,5 +67,19 @@ assert.deepEqual(types, ['text_delta'], 'a normal run is unchanged');
   held.event({ type: 'tool_call_end', toolCallId: 'a' });
   advance(180); assert.equal(stalls, 1, 'the wait starts again only after the tool ends');
   held.stop();
+
+  // Regression: the retry after a silent model must resend the operator's request, not Jarvis's own warning.
+  const original = { text: 'build the activity stream', image: 'IMG', note: '', byVoice: false, listenAfter: false, news: null };
+  let retried = null;
+  now = 0; timers.length = 0;
+  modelWatch({
+    amberMs: 20, speakMs: 60, abortMs: 180,
+    onStall: () => { retried = retryAfterSilentModel(original, 'No answer from the fake silent model.', 1); },
+    setTimer, clearTimer,
+  });
+  advance(180);
+  assert.equal(retried.text, original.text, 'the retried prompt is the original request');
+  assert.equal(retried.info.text, 'No answer from the fake silent model.', 'the warning is only retry metadata');
+  assert.equal(retried.info.count, 1);
 }
 console.log('agent stream ok');

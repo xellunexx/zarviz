@@ -6,6 +6,11 @@ export function agentEvents(stream) {
   return events;
 }
 
+/** The one automatic retry after a silent model call: the request payload is unchanged; only its retry note is new. */
+export function retryAfterSilentModel(request, notice, count) {
+  return { ...request, info: { text: notice, quiet: true, count } };
+}
+
 /** Truthful model liveness: waiting thresholds, then one abort. A running tool pauses every timer. */
 export function modelWatch({ amberMs, speakMs, abortMs, onWaiting = () => {}, onStall, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const tools = new Set();

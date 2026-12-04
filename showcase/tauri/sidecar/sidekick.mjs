@@ -20,7 +20,7 @@ import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
-import { agentEvents, modelWatch } from './agentstream.mjs';
+import { agentEvents, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
   AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
@@ -2037,12 +2037,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       onStall: () => {
         stalled = true;
         const first = retryCount === 0;
-        const text = first ? `No answer from ${modelName(config.model)} for three minutes. I'm stopping that call and trying once more.`
+        const notice = first ? `No answer from ${modelName(config.model)} for three minutes. I'm stopping that call and trying once more.`
           : `No answer from ${modelName(config.model)} after the retry, so I'm stopping.`;
         logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
-        if (first && ownRequest) retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
-        activityStream.stalled(turn, text, Date.now() - use.t);
-        say(text, 'concerned'); voiceOnly(text);
+        if (first && ownRequest) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
+        activityStream.stalled(turn, notice, Date.now() - use.t);
+        say(notice, 'concerned'); voiceOnly(notice);
         ctl.abort();
       },
     });
