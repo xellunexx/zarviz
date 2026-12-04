@@ -633,7 +633,11 @@ async function devinRun(model, title, { engine = null } = {}) {
   const e = await end;
   assert.equal(e.type, 'done', e.agent.reason);
   assert.equal(e.agent.result.outcome, 'Made 1 part.');
-  assert.equal(devin().filter((l) => l.cancel).length, 1);
+  // This Devin never ends its turn by itself, so "done" here means the worker cut the turn short. Whether Devin got
+  // as far as noting the cancel is not checked: with the result in, the worker ends at once and Devin goes with it
+  // (measured: in 3 of 14 such runs Devin was gone before it logged the cancel; all 14 ended done).
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['out-of-time']);
+  assert.equal(x.mgr.get(a.id).workMs, 10 * MIN + 1000, 'it ended at its limit, not at the stop two minutes later');
   assert.equal(devin().filter((l) => l.prompt).length, 1, 'no second prompt to an agent that is done');
   x.mgr.stopAll();
 }
