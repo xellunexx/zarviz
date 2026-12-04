@@ -17,7 +17,7 @@ process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
 process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
 process.env.FAKE_STEP_MS = '15';
-const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, createAgents } = await import('../agents.mjs');
+const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, checkFinish, createAgents } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const MIN = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -94,16 +94,18 @@ for (const bad of ['fast', 300, [250, 120], true]) assert.deepEqual([agentBudget
 for (const [saved, turns, mins, said] of [[{ turns: 40, minutes: 90 }, 40, 90, '90 minutes'], [undefined, 250, 120, '2 hours'], [{ minutes: 60 }, 250, 60, '1 hour']]) {
   const s = manager({ saved });
   const a = await s.mgr.start({ type: 'maker', title: 'Turns', brief: 'x' });
-  s.turns(s.children[0], turns);
-  assert.deepEqual(s.children[0].signals, [], `${turns} turns are its own`);
+  // (Since the hand-in, item 4 below: the manager stops it only past the room left for handing in, 4 turns and
+  // 2 minutes. The wording still names the limit itself.)
+  s.turns(s.children[0], turns + 4);
+  assert.deepEqual(s.children[0].signals, [], `${turns} turns are its own, and the room to hand in on top`);
   s.turns(s.children[0], 1);
   assert.deepEqual(s.children[0].signals, ['SIGTERM']);
   await s.closed(a);
   assert.deepEqual([s.mgr.get(a.id).state, s.mgr.get(a.id).reason], ['failed', `Used all its ${turns} turns`]);
   const t = manager({ saved });
   const b = await t.mgr.start({ type: 'maker', title: 'Time', brief: 'x' });
-  t.work(t.children[0], mins * MIN - 1000);
-  assert.deepEqual(t.children[0].signals, [], `${mins} minutes are its own`);
+  t.work(t.children[0], mins * MIN - 1000); t.work(t.children[0], 2 * MIN);
+  assert.deepEqual(t.children[0].signals, [], `${mins} minutes are its own, and two more to hand in`);
   t.work(t.children[0], 2000);
   assert.deepEqual(t.children[0].signals, ['SIGTERM']);
   await t.closed(b);
@@ -156,6 +158,59 @@ for (const [saved, mins, said] of [[undefined, 120, '2 hours'], [{ minutes: 90 }
   assert.equal(d.budgets(c).length, 1, 'said once');
   assert.deepEqual(d.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => [v.id, v.kind]), [[a.id, 'warn-time']]);
   assert.deepEqual(c.signals, [], 'a warning stops nothing');
+
+  // ---- 4. Out of time: told to hand in what it has, and stopped only two minutes of work later
+  d.work(c, 3 * MIN - 1000);
+  assert.equal(d.budgets(c).length, 1, 'not yet over');
+  d.work(c, 2000);
+  assert.deepEqual(d.budgets(c)[1], { t: 'budget', text: budgetText('out-of-time', { limit: said, grace: 2 }), handin: true, reason: `Took longer than ${said}` });
+  assert.equal(d.budgets(c)[1].text, `(Out of time: this run's ${said} are used up. Hand in what you have now: call finish, listing the files you already wrote and saying in outcome what is done and what is not. Do no other work: the run is stopped in 2 minutes.)`);
+  assert.deepEqual(c.signals, [], 'told to hand in, not stopped');
+  d.work(c, MIN);
+  assert.deepEqual([d.budgets(c).length, c.signals], [2, []], 'told once, and still going inside the two minutes');
+  assert.deepEqual(d.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['warn-time', 'out-of-time']);
+  if (mins === 120) {
+    // It hands in inside the two minutes: done, like any other run.
+    fs.writeFileSync(path.join(a.dir, 'files', 'part.md'), 'x');
+    c.emit('message', { t: 'finish', result: checkFinish({ outcome: 'Half of it is done.', files: [{ path: 'files/part.md' }] }, { dir: a.dir }).result });
+    c.emit('message', { t: 'end', ok: true }); c.emit('close', 0, null);
+    await d.closed(a);
+    assert.deepEqual([d.mgr.get(a.id).state, d.mgr.get(a.id).result.outcome, c.signals], ['done', 'Half of it is done.', []]);
+  } else if (mins === 90) {
+    // It ends by itself with nothing handed in, saying what the manager told it the run failed on.
+    c.emit('message', { t: 'end', ok: false, error: `Took longer than ${said}` }); c.emit('close', 0, null);
+    await d.closed(a);
+    assert.deepEqual([d.mgr.get(a.id).state, d.mgr.get(a.id).reason], ['failed', 'Took longer than 90 minutes']);
+  } else {
+    // It goes on: stopped when the two minutes of work are over. Waiting for a yes is not work time here either.
+    c.emit('message', { t: 'ask', id: 1, question: 'Run it?' });
+    d.work(c, 30 * MIN);
+    assert.deepEqual(c.signals, [], 'a wait for a yes inside the two minutes does not use them up');
+    assert.ok(d.mgr.answer(a.id, true));
+    d.work(c, MIN - 2000);
+    assert.deepEqual(c.signals, []);
+    d.work(c, 2000);
+    assert.deepEqual(c.signals, ['SIGTERM']);
+    await d.closed(a);
+    assert.deepEqual([d.mgr.get(a.id).state, d.mgr.get(a.id).reason], ['failed', 'Took longer than 10 minutes']);
+  }
+  d.mgr.stopAll();
+}
+{
+  // Out of turns is the worker's to handle (part B): it says so, and the manager's count leaves it the room.
+  const d = manager({ saved: { turns: 20 } });
+  const a = await d.mgr.start({ type: 'maker', title: 'Last turn', brief: 'x' });
+  const c = d.children[0];
+  d.turns(c, 20);
+  c.emit('message', { t: 'handin', why: 'turns' });
+  d.turns(c, 2); // the hand-in turn, and one more for a finish that was refused
+  assert.deepEqual(c.signals, []);
+  assert.deepEqual(d.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => [v.kind, v.turns]), [['warn-turns', 17], ['out-of-turns', 20]]);
+  fs.writeFileSync(path.join(a.dir, 'files', 'part.md'), 'x');
+  c.emit('message', { t: 'finish', result: checkFinish({ outcome: 'Handed in one part.', files: [{ path: 'files/part.md' }] }, { dir: a.dir }).result });
+  c.emit('message', { t: 'end', ok: true }); c.emit('close', 0, null);
+  await d.closed(a);
+  assert.deepEqual([d.mgr.get(a.id).state, d.mgr.get(a.id).turns], ['done', 22]);
   d.mgr.stopAll();
 }
 {
@@ -226,6 +281,10 @@ function live({ saved, route = 'api' } = {}) {
   const end = await r.end;
   assert.equal(r.said().find((l) => l.prompt).maxTurns, 10, 'the model runs under the cap from the settings');
   assert.deepEqual([end.type, end.agent.reason], ['fail', 'Used all its 10 turns']);
+  // (Item 4: before it failed it was given its last turn, held to one turn, and this one did not hand in.)
+  assert.deepEqual(r.said().filter((l) => l.prompt).map((l) => [l.prompt.split('\n').at(-1).slice(0, 13), l.maxTurns]), [['MODE=ignore W', 10], ['(Out of turns', 1]]);
+  assert.equal(r.said().filter((l) => l.prompt)[1].prompt, budgetText('out-of-turns', { turns: 10 }));
+  assert.equal(x.mgr.get(r.a.id).turns, 11, 'ten turns and the last one');
   // And it was told: the worker's system prompt carries this run's own numbers.
   assert.ok(r.said()[0].system.includes('This run has a budget: 10 turns (each reply of yours is one turn) and 10 minutes of work.'), 'the worker tells the model its budget');
   x.mgr.stopAll();
@@ -282,6 +341,92 @@ function live({ saved, route = 'api' } = {}) {
   const end = await r.end;
   assert.equal(end.type, 'done', end.agent.reason);
   assert.equal(r.said().filter((l) => l.prompt).length, 1, 'no second prompt');
+  x.mgr.stopAll();
+}
+
+// ---- 4. A hand-in instead of a kill
+{
+  // Out of turns: one last turn, with a message to hand in what it has. A model that does is done, with its files.
+  // (Before: "failed: Used all its N turns", result none, whatever it had written.)
+  const x = live({ saved: { turns: 10, minutes: 10 } });
+  const r = await x.run('obey', 'Hands in at the cap');
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.equal(end.agent.result.outcome, 'Handed in 10 parts; the rest is not done.');
+  assert.deepEqual(end.agent.result.files.map((f) => f.rel), Array.from({ length: 10 }, (_, i) => `files/part-${i + 1}.md`), 'the files it had already written are the result');
+  assert.deepEqual(r.said().filter((l) => l.prompt).map((l) => l.maxTurns), [10, 1], 'the last turn is one turn');
+  assert.equal(r.said().filter((l) => l.prompt)[1].prompt, `(Out of turns: this run's 10 turns are used up, and this is your last one. Hand in what you have now: call finish, listing the files you already wrote and saying in outcome what is done and what is not. Call nothing else.)`);
+  assert.equal(x.mgr.get(r.a.id).turns, 11);
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => [v.kind, v.turns]), [['warn-turns', 9], ['out-of-turns', 10]], 'the manager heard it was handing in');
+  x.mgr.stopAll();
+}
+{
+  // Its finish is refused on that last turn (an outcome over 90 characters): one more turn to put it right.
+  const x = live({ saved: { turns: 10, minutes: 10 } });
+  const r = await x.run('refused', 'Finish refused once');
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  const prompts = r.said().filter((l) => l.prompt);
+  assert.deepEqual(prompts.map((l) => l.maxTurns), [10, 1, 1]);
+  assert.match(prompts[2].prompt, /^\(finish was refused: outcome is \d+ characters; keep it under 90 \(one short sentence\)\. Call finish again now, corrected, and nothing else\.\)$/);
+  assert.equal(end.agent.result.files.length, 10);
+  assert.equal(x.mgr.get(r.a.id).turns, 12);
+  x.mgr.stopAll();
+}
+{
+  // Out of time, mid-run (the API route's steering): told to hand in, and a model that does is done inside the grace.
+  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const r = await x.run('obey', 'Hands in when time is up');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 10 * MIN + 1000);
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.match(end.agent.result.outcome, /^Handed in \d+ parts?; the rest is not done\.$/);
+  assert.deepEqual(r.said().filter((l) => l.steer).map((l) => l.steer), [budgetText('out-of-time', { limit: '10 minutes', grace: 2 })]);
+  assert.equal(r.said().filter((l) => l.prompt).length, 1);
+  x.mgr.stopAll();
+}
+{
+  // One that goes on regardless is stopped when the two minutes are over, and says which limit it was.
+  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const r = await x.run('ignore', 'Ignores time');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 10 * MIN + 1000);
+  await until(() => r.said().some((l) => l.steer), 5000, 'the hand-in message');
+  assert.equal(x.mgr.get(r.a.id).state, 'working', 'told, not stopped');
+  await x.work(r.a, MIN);
+  assert.equal(x.mgr.get(r.a.id).state, 'working', 'one minute on: still its own');
+  await x.work(r.a, MIN + 1000);
+  const end = await r.end;
+  assert.deepEqual([end.type, end.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  x.mgr.stopAll();
+}
+{
+  // Out of time on a route with no mid-run steering: the message waits for the turn to end. A turn that ends inside
+  // the two minutes gets it as its next message and can still hand in.
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const r = await x.run('pause', 'Told when its turn ends');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 10 * MIN + 1000);
+  await sleep(200); // the message has reached the worker
+  fs.writeFileSync(path.join(r.a.dir, 'work', 'stop'), '');
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.deepEqual(r.said().filter((l) => l.steer), []);
+  assert.deepEqual(r.said().filter((l) => l.prompt).map((l) => l.prompt).slice(1), [budgetText('out-of-time', { limit: '10 minutes', grace: 2 })]);
+  x.mgr.stopAll();
+}
+{
+  // The same route, and the turn does not end in time: nothing reaches the model, and it is stopped after the grace.
+  // (Measured 29 Nov to 4 Dec 2026: all 15 "took longer than 30 minutes" runs were on the Devin route.)
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const r = await x.run('pause', 'Turn outlasts the grace');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 10 * MIN + 1000);
+  await x.work(r.a, 2 * MIN);
+  const end = await r.end;
+  assert.deepEqual([end.type, end.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  assert.equal(r.said().filter((l) => l.prompt).length, 1, 'the message never reached it');
   x.mgr.stopAll();
 }
 

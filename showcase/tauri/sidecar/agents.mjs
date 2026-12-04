@@ -351,17 +351,27 @@ const LIMITS = {
   // One of Jarvis's own agents is warned once when this share of its turns is used, and once this long before its
   // time is up, while it can still act on it.
   warnPct: 85, warnMs: 5 * 60_000,
+  // At the limit it is not stopped at once: it is told to hand in what it has. Out of time, it has this much more
+  // work time to do that before it is stopped. Out of turns, the worker gives it one last turn (agentrun.mjs), and
+  // the manager's own count leaves room for it: that turn, one more if its finish was refused, and the turn or two
+  // an engine may count on top of its cap (measured 4 Dec 2026: 81 counted here against Claude Code's cap of 80).
+  graceMs: 2 * 60_000, handInTurns: 4,
 };
-// The warning is for Jarvis's own agents. A Claude Code run keeps what it had: its limits, and no word before them.
+// The warning and the hand-in are for Jarvis's own agents. A Claude Code run keeps what it had: its limits, no word
+// before them, and a stop at them.
 const budgeted = (a) => a?.type !== 'claude_code';
 /**
- * What an agent is told about its budget while it works. The manager sends it and the worker passes it on
- * (agentrun.mjs), in the manager's words, not the user's. warn-turns { used, turns }; warn-time { left: minutes,
- * limit: the whole time in words }.
+ * What an agent is told about its budget while it works, in the manager's words, not the user's. The manager sends
+ * the warnings and "out of time"; the worker passes them on and says "out of turns" itself (agentrun.mjs).
+ * warn-turns { used, turns }; warn-time { left: minutes, limit: the whole time in words }; out-of-turns { turns };
+ * out-of-time { limit, grace: minutes until it is stopped }.
  */
-export function budgetText(kind, { used, turns, left, limit } = {}) {
+export function budgetText(kind, { used, turns, left, limit, grace } = {}) {
+  const handIn = 'Hand in what you have now: call finish, listing the files you already wrote and saying in outcome what is done and what is not.';
   if (kind === 'warn-turns') return `(Budget: you have used ${used} of this run's ${turns} turns. Start no new work: write down what you have in your files and call finish in the next few turns.)`;
   if (kind === 'warn-time') return `(Budget: about ${left} minutes of this run's ${limit} are left. Start no new work: write down what you have in your files and call finish now.)`;
+  if (kind === 'out-of-turns') return `(Out of turns: this run's ${turns} turns are used up, and this is your last one. ${handIn} Call nothing else.)`;
+  if (kind === 'out-of-time') return `(Out of time: this run's ${limit} are used up. ${handIn} Do no other work: the run is stopped in ${grace} minutes.)`;
   return '';
 }
 // A Claude Code run: its own turns (no cap of ours), a build or test reports only when it ends, and coding takes longer.
@@ -622,7 +632,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function spawn(a, startMsg) {
     const child = fork(runner, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced', env: { ...process.env, JARVIS_AGENT: a.id } });
-    const p = { child, beat: now(), event: now(), end: null, stopping: null, kill: null, warned: { turns: false, time: false } };
+    const p = { child, beat: now(), event: now(), end: null, stopping: null, kill: null, warned: { turns: false, time: false }, handIn: false };
     procs.set(a.id, p);
     for (const s of [child.stdout, child.stderr]) s?.on('data', (d) => process.stderr.write(`[agent ${a.id}] ${d}`));
     child.on('message', (m) => onMessage(a, p, m));
@@ -652,7 +662,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     else if (m.t === 'turn') {
       p.event = now(); a.lastEventAt = p.event; a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
       const L = limitsOf(a);
-      if (a.turns > L.turns) stop(a.id, { state: 'failed', reason: `Used all its ${L.turns} turns` });
+      // Out of turns is the worker's to handle: its engine stops at the cap, and it gives the agent a last turn to
+      // hand in (agentrun.mjs). This count only stops one that goes on past the room left for that.
+      if (a.turns > L.turns + (budgeted(a) ? L.handInTurns : 0)) stop(a.id, { state: 'failed', reason: `Used all its ${L.turns} turns` });
       // Nearly out of turns: said once, while there are turns left to act on it.
       else if (budgeted(a) && !p.warned.turns && a.turns >= Math.ceil((L.turns * L.warnPct) / 100) && a.turns < L.turns) { p.warned.turns = true; tellBudget(a, p, 'warn-turns', { used: a.turns, turns: L.turns }); }
     } else if (m.t === 'plan') { p.event = now(); a.lastEventAt = p.event; a.step = one(m.text, 60); update(a); }
@@ -669,6 +681,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
     } else if (m.t === 'finish') a.result = m.result;
     else if (m.t === 'cost' && typeof m.usd === 'number') a.costUsd = (a.costUsd ?? 0) + m.usd;
+    // The worker says its agent is out of turns and is getting its last one, to hand in.
+    else if (m.t === 'handin') { p.event = now(); a.lastEventAt = p.event; log('agent_budget', { id: a.id, kind: 'out-of-turns', turns: a.turns, ms: pub(a).workMs }); }
     else if (m.t === 'end') p.end = m;
   }
   function resume(a) {
@@ -741,10 +755,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     for (const a of running()) {
       const p = procs.get(a.id);
       if (!p || p.stopping) continue;
-      const L = limitsOf(a), work = pub(a).workMs;
-      if (work > L.workMs) stop(a.id, { state: 'failed', reason: `Took longer than ${minutes(L.workMs)}` });
+      const L = limitsOf(a), work = pub(a).workMs, own = budgeted(a), late = `Took longer than ${minutes(L.workMs)}`;
+      // Out of time. A Claude Code run is stopped, as it was. One of Jarvis's own is first told to hand in what it has
+      // (below, once) and is stopped only if it is still going after the grace, counted in work time like the limit.
+      if (work > L.workMs + (own ? L.graceMs : 0)) stop(a.id, { state: 'failed', reason: late });
       else if (t - p.beat > LIMITS.beatMs) stop(a.id, { state: 'failed', reason: 'Froze (no heartbeat for a minute)' });
       else if (a.state === 'working' && t - p.event > L.stuckMs) stop(a.id, { state: 'failed', reason: `Got stuck (nothing happened for ${minutes(L.stuckMs)})` });
+      // reason: what the run failed on, should it end with nothing handed in (the worker says it when it ends).
+      else if (own && work > L.workMs) { if (!p.handIn) { p.handIn = true; tellBudget(a, p, 'out-of-time', { limit: minutes(L.workMs), grace: Math.round(L.graceMs / 60_000) }, { handin: true, reason: late }); } }
       // Nearly out of time: said once, five minutes before.
       else if (budgeted(a) && !p.warned.time && work >= L.workMs - L.warnMs) { p.warned.time = true; tellBudget(a, p, 'warn-time', { left: Math.round(L.warnMs / 60_000), limit: minutes(L.workMs) }); }
     }

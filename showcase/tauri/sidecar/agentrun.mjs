@@ -16,7 +16,7 @@ import { createTools } from './tools.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
 import { guardTools } from './loopguard.mjs';
 import { withoutThinking } from './store.mjs';
-import { AGENT_BUDGET, agentSystem, assertLauncherRoute, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
+import { AGENT_BUDGET, agentSystem, assertLauncherRoute, budgetText, checkFinish, claudeCodeNote, steersAfterTurn, toolsFor } from './agents.mjs';
 import { preToolUseHook } from './ccguard.mjs';
 import os from 'node:os';
 
@@ -45,11 +45,15 @@ function steer(text) {
   if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: t });
   else queued.push(t);
 }
-// What the manager says about the run's budget (agents.mjs budgetText: "nearly used"): its words, not the user's.
+// What the manager says about the run's budget (agents.mjs budgetText: "nearly used", "out of time, hand in what
+// you have"): its words, not the user's.
 // It goes the way a steer goes. The API route takes it mid-run. Claude Code, Codex and Devin have no mid-run
 // steering, so there it waits until their current turn ends (run() below), which can be too late for a warning.
 const notes = [];
+// "Out of time, hand in now" comes with what the run failed on, should it still end with no result.
+let limitReason = null;
 function budget(m) {
+  if (m.handin && typeof m.reason === 'string' && m.reason) limitReason = m.reason.slice(0, 120);
   const text = String(m.text ?? '').slice(0, 1000);
   if (!text) return;
   if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: text });
@@ -115,6 +119,7 @@ async function run({ agent: a, model: md, content }) {
   allow = a.allow !== false;
   route = steersAfterTurn(md.route) ? md.route : 'api';
   let result = null;
+  let refused = null; // why finish was last refused by its own check, until one goes through
   // Delegated workers may inspect and execute already-approved local agent CLI policies non-interactively
   // (avoiding confirmation-prompt stalls on routine launches), but can NEVER mint, update, import, or delete policies.
   const agentPolicies = a.agentPolicies?.dataDir ? createAgentPolicyStore({
@@ -153,7 +158,8 @@ async function run({ agent: a, model: md, content }) {
       parameters: z.object({ outcome: z.string(), report: z.string().optional(), place: z.string().optional(), files: z.array(z.object({ path: z.string(), what: z.string().optional() })).max(20).optional(), needs_you: z.string().optional() }),
       execute: async (args) => {
         const r = checkFinish(args, { dir: a.dir, deliverTo: a.deliverTo, returns: a.returns });
-        if (r.error) throw new Error(r.error);
+        if (r.error) { refused = r.error; throw new Error(r.error); }
+        refused = null;
         result = r.result;
         send({ t: 'finish', result });
         return 'Saved: that is what they see. You are done; stop now and write nothing more.';
@@ -218,7 +224,17 @@ async function run({ agent: a, model: md, content }) {
     const c = r && checkFinish(r, { dir: a.dir, deliverTo: a.deliverTo, returns: a.returns });
     if (c && !c.error) { result = c.result; send({ t: 'finish', result }); }
   }
-  if (!result && !outOfTurns) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
+  // Out of turns with nothing handed in. It used to end there, failed, whatever it had made. Now it gets one last
+  // turn to hand in what it has (the manager is told, and its own count leaves room for it), and one more only if
+  // that finish was refused (an outcome too long, a file that isn't there): a slip there should not cost the run.
+  // The engine is held to one turn for it; engines that read their options when a prompt starts take that.
+  if (!result && outOfTurns) {
+    send({ t: 'handin', why: 'turns' });
+    const lastTurn = async (text) => { if (agent.options) agent.options = { ...agent.options, maxTurns: 1 }; refused = null; await once(text); };
+    await lastTurn(budgetText('out-of-turns', { turns: common.maxTurns }));
+    if (!result && refused) await lastTurn(`(finish was refused: ${refused} Call finish again now, corrected, and nothing else.)`);
+  } else if (!result) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
   if (result) return end(true);
-  end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result');
+  // Told its time was up and still nothing handed in: that is what it failed on.
+  end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : limitReason ?? 'Ended without a result');
 }
