@@ -7,7 +7,9 @@
 // 'swe-overtime' writes a file and then works in one turn that only a cancel ends; told it is out of time on a later
 // turn, it hands in (finish, with that file). 'swe-overtime-mute' is the same, but calls nothing after the cancel;
 // 'swe-overtime-done' hands in first and then goes on working. 'swe-waits' calls the client's `wait` tool and then
-// idles until cancelled whenever its prompt ends with "Wait.", and ends any other turn at once.
+// idles until cancelled whenever its prompt ends with "Wait.", and ends any other turn at once. 'swe-slowwrite' works
+// until work/go appears in its folder, then calls the client's `slow_write` tool and idles until cancelled; told it
+// is out of time on a later turn, it hands in that file.
 // The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
 // streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
 // its first prompt.
@@ -116,6 +118,14 @@ async function prompt(id, params) {
     out({ id, result: { stopReason: 'cancelled' } });
   } else if (model === 'swe-waits') {
     out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 1 } } });
+  } else if (model === 'swe-slowwrite' && turns === 1) {
+    for (let n = 1; !fs.existsSync(`${process.cwd()}/work/go`); n++) { await call('plan', { now: `Working, step ${n}` }); await new Promise((r) => setTimeout(r, 100)); }
+    log({ wrote: await call('slow_write', { path: 'files/slow.md' }) });
+    while (!cancelled) await new Promise((r) => setTimeout(r, 20));
+    out({ id, result: { stopReason: 'cancelled' } });
+  } else if (model === 'swe-slowwrite') {
+    if (/^\(Out of time/.test(text)) await call('finish', { outcome: 'Handed in the file.', files: [{ path: 'files/slow.md', what: 'written slowly' }] });
+    out({ id, result: { stopReason: 'end_turn', usage } });
   } else if (/^swe-overtime/.test(model) && turns === 1) {
     const part = { path: 'files/part-1.md', what: 'part 1' };
     await call('write_file', { path: part.path, content: 'part 1' });

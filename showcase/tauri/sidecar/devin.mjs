@@ -400,9 +400,12 @@ export class DevinAgent {
   get running() { return this.#running; }
   steer() {} // no mid-run steering: agentrun queues it as the next turn
   /** Stops the turn in progress and keeps the session, as the chat's Stop does: the turn's stream ends with no error
-   *  and no turn_end, tool calls it had running are cut off, and the next prompt goes on from there. A Devin run is
-   *  one long turn that takes no message meanwhile, so this is how something is said to it before the turn ends by
-   *  itself (agentrun.mjs: the hand-in when its time is up). → whether a turn was running. */
+   *  and no turn_end, and the next prompt goes on from there. Tool calls it had running are given the stop signal,
+   *  and only one that listens to it stops (a wait for the user's yes, say). write_file, edit_file and run_command
+   *  (tools.mjs) do not: a write or a command that has started runs to its end, so no file is left half written,
+   *  and the next prompt waits for Devin to end the cancelled turn. A Devin run is one long turn that takes no
+   *  message meanwhile, so this is how something is said to it before the turn ends by itself (agentrun.mjs: the
+   *  hand-in when its time is up). → whether a turn was running. */
   cancelTurn() {
     if (!this.#turn) return false;
     this.#turn.stop.abort();
