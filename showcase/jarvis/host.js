@@ -446,7 +446,7 @@
         break;
       }
       // The parts of a "do this, then that" request, ticking off.
-      case 'trail': if (notchOn()) N().setPlan?.(e); else a.cards?.trail(e); break;
+      case 'trail': if (notchOn()) N().setPlan?.(e); a.cards?.trail(e); break;
       case 'emote':
         nextMood = MOODS[e.action] ?? null;
         if (!capR()) a.act(e.action);

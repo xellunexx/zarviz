@@ -54,6 +54,15 @@ assert.match(sidekick, /if \(!stalled && !controller\.signal\.aborted\) \{ activ
 assert.match(sidekick, /if \(activityTurn && !activityClosed\) activityStream\.close\(activityTurn, \{ speaking: speakingOpen/, 'every other prompt exit closes the stream');
 assert.match(notch, /ev\.phase === 'done' \|\| ev\.phase === 'refused' \|\| ev\.phase === 'stopped'/, 'refusals end the open activity turn');
 
+// The pinned plan is per turn: it clears at turn start/end, the × applies only to that turn, and cards still receive it.
+const host = fs.readFileSync(fileURLToPath(new URL('../../../jarvis/host.js', import.meta.url)), 'utf8');
+assert.match(sidekick, /type: 'trail', turn: requestNo/, 'trail events carry their request turn');
+assert.match(notch, /ev\.phase === 'heard'\) \{ st\.activityOpen = true; st\.activityDoneAt = 0; st\.plan = null/, 'a new request clears the old plan');
+assert.match(notch, /st\.activityDoneAt = performance\.now\(\); st\.plan = null/, 'the end of a request clears its plan');
+assert.match(notch, /e\.turn != null && e\.turn === st\.planDismissedTurn/, 'the plan close applies only to its own turn');
+assert.match(notch, /st\.activityDoneAt = 0; close\(\)/, 'the idle close consumes the done timestamp');
+assert.match(host, /case 'trail': if \(notchOn\(\)\) N\(\)\.setPlan\?\.\(e\); a\.cards\?\.trail\(e\); break;/, 'cards receive the trail even while the capsule shows it');
+
 // Command wording exposes only the executable basename, not arguments.
 assert.deepEqual(streamToolWords('run_command', { command: '"C:\\Tools\\node.exe" secret-script.js --key=abc' }), ['Running node.exe', 'Ran node.exe']);
 console.log('activitystream tests: passed');

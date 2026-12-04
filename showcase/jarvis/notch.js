@@ -969,7 +969,7 @@
       if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) setMode('error', "Jarvis isn't responding");
       else if (curActivity.state === 'running' || curActivity.state === 'waiting') setMode(activityMode(curActivity), activityWords(now));
     }
-    if (st.activityDoneAt && !st.activityOpen && now - st.activityDoneAt > 5000 && !st.text && !st.pinnedText && !st.prompt && !st.agents.length && !monitorBusy()) close();
+    if (st.activityDoneAt && !st.activityOpen && now - st.activityDoneAt > 5000 && !st.text && !st.pinnedText && !st.prompt && !st.agents.length && !monitorBusy()) { st.activityDoneAt = 0; close(); }
     // Persistence rule: when output text is displayed, never auto-dismiss on a timer; wait for deliberate Minimize or Close.
     if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting') && !monitorBusy()) {
       const speaking = st.speech ? !R.voiceOut?.finished?.(st.speech) : playing;
@@ -1593,8 +1593,8 @@
       st.activity.push(ev);
       st.activity.sort((a, b) => a.seq - b.seq);
       if (st.activity.length > 30) st.activity.splice(0, st.activity.length - 30);
-      if (ev.phase === 'heard') { st.activityOpen = true; st.activityDoneAt = 0; }
-      if (ev.phase === 'done' || ev.phase === 'refused' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); }
+      if (ev.phase === 'heard') { st.activityOpen = true; st.activityDoneAt = 0; st.plan = null; st.planDismissedTurn = null; }
+      if (ev.phase === 'done' || ev.phase === 'refused' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); st.plan = null; st.planDismissedTurn = null; }
       st.activityTickAt = performance.now();
       renderActivity();
       if (!st.activityOn || !notchEnabled) return;
@@ -1607,7 +1607,8 @@
     },
     setPlan(e) {
       if (!e || !Array.isArray(e.steps)) return;
-      st.plan = { head: e.head || 'Plan', steps: e.steps.map((s) => ({ text: String(s.text ?? ''), state: String(s.state ?? '') })) };
+      if (e.turn != null && e.turn === st.planDismissedTurn) return; // the × dismissed this turn's plan, not every later one
+      st.plan = { turn: e.turn ?? null, head: e.head || 'Plan', steps: e.steps.map((s) => ({ text: String(s.text ?? ''), state: String(s.state ?? '') })) };
       renderActivity();
       show();
       refit();

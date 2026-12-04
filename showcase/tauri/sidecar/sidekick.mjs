@@ -1059,7 +1059,7 @@ const trail = {
     const ok = this.steps.filter((s) => s.state === 'ok').length, bad = this.steps.filter((s) => s.state === 'bad').length;
     const head = final ? (bad ? `${ok} DONE · ${bad} SKIPPED` : ok === this.steps.length ? 'ALL DONE' : `${ok} OF ${this.steps.length} DONE`) : 'YOUR REQUEST';
     // Each step's words, then the lanes working on it (the ledger's, lanes.mjs): none wired, nothing added.
-    ui({ kind: 'agent', e: { type: 'trail', steps: this.steps.map(({ text, state, why }, i) => ({ text: `${text}${laneSuffix(i + 1)}`, state, why })), head, final } });
+    ui({ kind: 'agent', e: { type: 'trail', turn: requestNo, steps: this.steps.map(({ text, state, why }, i) => ({ text: `${text}${laneSuffix(i + 1)}`, state, why })), head, final } });
   },
   plan({ steps, now, skipped, lanes: wiring, unwire } = {}) {
     if (steps?.length) { this.steps = steps.slice(0, 8).map((t) => ({ text: String(t).slice(0, 48), state: '' })); this.open.clear(); }
