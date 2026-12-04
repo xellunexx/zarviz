@@ -83,11 +83,13 @@ assert.deepEqual(types, ['text_delta'], 'a normal run is unchanged');
   assert.equal(retried.info.text, 'No answer from the fake silent model.', 'the warning is only retry metadata');
   assert.equal(retried.info.count, 1);
 }
-// Regression: watchdog warnings ride on the turn's already-open voice; they never open a second speech stream.
+// Regression: the one-minute warning rides on the turn's already-open voice. The three-minute stall notice does not:
+// that voice is aborted at once, so the notice gets a fresh voice after the abort (covered behaviorally in stallvoice-sidecar).
 {
   const sidekick = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   assert.match(sidekick, /function voiceOnly\(text, openVoice = null\)/, 'warnings can use the open turn voice');
   assert.match(sidekick, /voiceOnly\(waiting, voice\)/, 'the one-minute warning uses the turn voice');
-  assert.match(sidekick, /voiceOnly\(notice, voice\)/, 'the silent-model warning uses the turn voice');
+  assert.doesNotMatch(sidekick, /voiceOnly\(notice, voice\)/, 'the stall notice is not queued on the voice being aborted');
+  assert.match(sidekick, /if \(stallNotice\) voiceOnly\(stallNotice\)/, 'the stall notice is spoken after the abort');
 }
 console.log('agent stream ok');

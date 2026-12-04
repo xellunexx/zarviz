@@ -546,6 +546,13 @@ async function envKeys() {
     if ((r.applied.length || r.unknown.length || r.created) && sig !== envSeen) { envSeen = sig; logLine('env_keys', r); }
   } catch (e) { logLine('env_keys', { error: String(e?.message ?? e).slice(0, 160) }); }
 }
+const envMs = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const modelWaitAmberMs = () => envMs('JARVIS_MODEL_WAIT_AMBER_MS', MODEL_WAIT_AMBER_MS);
+const modelWaitSpeakMs = () => envMs('JARVIS_MODEL_WAIT_SPEAK_MS', MODEL_WAIT_SPEAK_MS);
+const modelAbortMs = () => envMs('JARVIS_MODEL_ABORT_MS', MODEL_ABORT_MS);
 async function refreshAuthNow() {
   await envKeys();
   await repairClaudeMarker(auth);
@@ -1957,7 +1964,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0;
+  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0, stallNotice = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -2036,13 +2043,13 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     };
     const ctl = controller;
     watch = modelWatch({
-      amberMs: MODEL_WAIT_AMBER_MS,
-      speakMs: MODEL_WAIT_SPEAK_MS,
-      abortMs: MODEL_ABORT_MS,
+      amberMs: modelWaitAmberMs(),
+      speakMs: modelWaitSpeakMs(),
+      abortMs: modelAbortMs(),
       onWaiting: (ms) => {
-        const waiting = ms === MODEL_WAIT_AMBER_MS ? `Still waiting for ${modelName(config.model)} (20 s)` : `No answer from ${modelName(config.model)} for a minute`;
+        const waiting = ms === modelWaitAmberMs() ? `Still waiting for ${modelName(config.model)} (${Math.round(ms / 1000)} s)` : `No answer from ${modelName(config.model)} for ${ms === MODEL_WAIT_SPEAK_MS ? 'a minute' : `${Math.round(ms / 1000)} seconds`}`;
         activityStream.stalled(turn, waiting, ms);
-        if (ms === MODEL_WAIT_SPEAK_MS) { say(waiting, 'concerned'); voiceOnly(waiting, voice); }
+        if (ms === modelWaitSpeakMs()) { say(waiting, 'concerned'); voiceOnly(waiting, voice); }
       },
       onStall: () => {
         stalled = true;
@@ -2052,7 +2059,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
         if (first && ownRequest) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
         activityStream.stalled(turn, notice, Date.now() - use.t);
-        say(notice, 'concerned'); voiceOnly(notice, voice);
+        say(notice, 'concerned');
+        stallNotice = notice;
         ctl.abort();
       },
     });
@@ -2133,7 +2141,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
     if (controller.signal.aborted && !quiet) lastFailed = true;
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); if (voice) { activityStream.spoken(turn, use.t); speakingOpen = false; } }
+    if (controller.signal.aborted) { voice?.abort(); if (stallNotice) voiceOnly(stallNotice); } else { spoken?.flush(); voice?.end(); if (voice) { activityStream.spoken(turn, use.t); speakingOpen = false; } }
     trail.end();
     ink.endRequest();
     // Asked by voice and answered with a question: the overlay opens the mic once the reply has been typed and said.
@@ -2149,7 +2157,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   } catch (err) {
     lastFailed = true;
     hatchOff();
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
+    if (controller.signal.aborted) { voice?.abort(); if (stallNotice) voiceOnly(stallNotice); } else { spoken?.flush(); voice?.end(); }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.
     // The ChatGPT plan ran out while an OpenAI API key is saved too (limits.mjs planOutSwitch): the plan is marked used
