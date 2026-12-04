@@ -65,17 +65,22 @@ export function markSigninWorked(provider, { source, fingerprint }, now = Date.n
   }
 }
 
-/** Keeps gg-core's shared, non-secret marker in step with Jarvis's own credential. External edits do not win. */
+/** Sets gg-core's shared, non-secret compatibility marker when Jarvis has its own credential. Never clears it here:
+ * another GG app may own that shared marker, while Jarvis's own route is the Jarvis credential or API key. */
 export async function repairClaudeMarker(auth, state = inspectClaudeSignin()) {
   const marker = await auth.hasClaudeCodeLogin().catch(() => false);
-  if (marker === state.signedIn) return { changed: false, signedIn: state.signedIn };
+  if (!state.signedIn || marker) return { changed: false, signedIn: state.signedIn };
   try {
-    if (state.signedIn) await auth.setClaudeCodeLogin();
-    else await auth.clearClaudeCodeLogin();
-    return { changed: true, signedIn: state.signedIn };
+    await auth.setClaudeCodeLogin();
+    return { changed: true, signedIn: true };
   } catch {
     return { changed: false, signedIn: marker, error: true };
   }
+}
+
+/** Anthropic auth Jarvis may actually use: its own Claude Code credential, or an Anthropic API key — never another app's shared marker alone. */
+export async function jarvisAnthropicAuth(auth) {
+  return inspectClaudeSignin().signedIn || await auth.hasApiKey('anthropic').catch(() => false);
 }
 
 /** Options for gg-core's Claude commands: Jarvis's config home, with test-injected binary options preserved. */

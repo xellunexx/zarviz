@@ -14,7 +14,7 @@ const fakeClaude = fileURLToPath(new URL('./cp13-fakeclaude.mjs', import.meta.ur
 
 const {
   CLAUDE_CODE_HOME, CLAUDE_CONFIG_DIR, CLAUDE_CREDENTIALS_FILE, CLAUDE_SOURCE, SIGNIN_STATE_FILE,
-  inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
+  inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
 } = await import('../claudeauth.mjs');
 const { openAuth } = await import('../providers.mjs');
 const { ownSdkOptions } = await import('../claudecode.mjs');
@@ -88,10 +88,12 @@ try {
   assert.equal((inspectClaudeSignin()).signedIn, false);
   assert.equal(await auth.hasClaudeCodeLogin(), false);
 
-  // If an outside app writes the shared marker without a Jarvis credential, the next check clears it instead of trusting it.
+  // If an outside app writes the shared marker without a Jarvis credential, refresh leaves that app's marker alone
+  // but Jarvis still does not treat it as its own sign-in.
   await auth.setClaudeCodeLogin();
-  assert.deepEqual(await repairClaudeMarker(auth), { changed: true, signedIn: false });
-  assert.equal(await auth.hasClaudeCodeLogin(), false, 'a foreign marker is not enough to sign Jarvis in');
+  assert.deepEqual(await repairClaudeMarker(auth), { changed: false, signedIn: false });
+  assert.equal(await auth.hasClaudeCodeLogin(), true, 'the foreign shared marker is not cleared behind another app');
+  assert.equal(await jarvisAnthropicAuth(auth), false, 'a foreign marker alone is not enough to sign Jarvis in');
 
   console.log('claudeauth tests: passed');
 } finally {

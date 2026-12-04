@@ -81,7 +81,7 @@ import { createActivity } from './activity.mjs';
 import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
-import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
+import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
 import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
@@ -550,7 +550,7 @@ async function refreshAuthNow() {
   await repairClaudeMarker(auth);
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
-  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
+  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push((p === 'anthropic' ? jarvisAnthropicAuth(auth) : auth.hasProviderAuth(p).catch(() => false)).then(set(signedIn, p)));
   signedIn.set(DEVIN_PROVIDER, !!devinState.ok); // its own sign-in (devin auth login), checked by refreshDevin
   for (const p of Object.keys(OAUTH)) {
     const check = p === 'anthropic' ? auth.hasClaudeCodeLogin() : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
