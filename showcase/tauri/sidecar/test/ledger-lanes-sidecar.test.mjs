@@ -126,7 +126,7 @@ try {
   assert.match(src, /lanes = createLanes\(\{ ledger, agentsManager: agents,[^\n]*enabled: \(\) => config\.ledger !== false/, 'made after the ledger, behind the same setting');
   assert.match(src, /lanes = createLanes\(\{[^\n]*agentsDir: path\.join\(agentsRoot\(\), 'Agents'\)/, "given the agents' own folders, so an agent older than the manager keeps is still adopted");
   assert.match(src, /tools\.push\(\.\.\.lanes\.tools\);/, "lane_status is among the chat's tools");
-  assert.match(src, /hooks: \{ started: \(a\) => lanes\?\.laneStarted\(a\), finished: \(a\) => lanes\?\.laneFinished\(a\) \}/, 'the agents manager tells the registry of every start and end');
+  assert.match(src, /hooks: \{ started: \(a\) => lanes\?\.laneStarted\(a\), finished: \(a\) => \{ lanes\?\.laneFinished\(a\); agentActivityDone\(a\); \} \}/, 'the agents manager tells the registry of every start and end');
   assert.match(src, /\$\{projectsLine\(\)\}\$\{lanesLine\(\)\}/, 'the lanes are in the live state of every request');
   assert.match(src, /projects\.reconcile\(\)[^\n]*\n?[^\n]*lanes\.reconcile\(\)/, 'looked at with the projects: at launch and every 15 minutes');
   assert.match(src, /news: \(\) => withLaneNews\(\[\.\.\.agents\.news\(\), \.\.\.agentMonitor\.pendingNews\(\)\]\)/, "the ledger's untold ends join the news, less what is already being told");
