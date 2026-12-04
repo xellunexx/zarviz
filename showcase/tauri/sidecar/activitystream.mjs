@@ -49,7 +49,8 @@ export function createActivityStream({ now = () => Date.now(), send = () => {}, 
     toolEnd(turn, id, isError = false, phase = 'tool') {
       const t = tools.get(id) ?? { words: generic('tool'), at: now(), name: 'tool' };
       tools.delete(id);
-      const label = phase === 'agent' ? 'Agent finished' : t.words[1];
+      if (phase === 'agent') return emit({ turn, phase, state: isError ? 'failed' : 'done', text: isError ? 'Agent did not start' : 'Agent started', ms: now() - t.at });
+      const label = t.words[1];
       return emit({ turn, phase, state: isError ? 'failed' : 'done', text: isError ? `Couldn't finish: ${label.charAt(0).toLowerCase()}${label.slice(1)}` : label, ms: now() - t.at });
     },
     agentDone: (turn, name, failed = false, ms) => emit({ turn, phase: 'agent', state: failed ? 'failed' : 'done', text: failed ? `${clip(name, 32)} failed` : `${clip(name, 32)} finished`, ms }),

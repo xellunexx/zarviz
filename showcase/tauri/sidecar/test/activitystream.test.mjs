@@ -39,6 +39,16 @@ stream.stalled('turn-2', 'Still waiting for Claude (20 s)', 20_000);
 stream.stopped('turn-2', 21_000);
 assert.deepEqual(sent.slice(-3).map((e) => [e.phase, e.state]), [['refused', 'failed'], ['stalled', 'waiting'], ['stopped', 'failed']]);
 
+// send_agent's tool end is the launch, never the lane's end; the lane end is emitted separately when it really finishes.
+stream.toolStart('turn-agent', 'agent-call', 'send_agent', {}, 'agent');
+stream.toolEnd('turn-agent', 'agent-call', false, 'agent');
+stream.agentDone('turn-agent', 'Build the report', false, 61_000);
+assert.deepEqual(sent.slice(-3).map((e) => [e.phase, e.state, e.text]), [
+  ['agent', 'running', 'Starting agent'],
+  ['agent', 'done', 'Agent started'],
+  ['agent', 'done', 'Build the report finished'],
+]);
+
 // Every failed or cut-off turn closes its open Speaking row, then closes the turn itself.
 stream.speaking('turn-3');
 stream.close('turn-3', { speaking: true, ms: 1200 });
@@ -62,6 +72,8 @@ assert.match(notch, /st\.activityDoneAt = performance\.now\(\); st\.plan = null/
 assert.match(notch, /e\.turn != null && e\.turn === st\.planDismissedTurn/, 'the plan close applies only to its own turn');
 assert.match(notch, /st\.activityDoneAt = 0; close\(\)/, 'the idle close consumes the done timestamp');
 assert.match(host, /case 'trail': if \(notchOn\(\)\) N\(\)\.setPlan\?\.\(e\); a\.cards\?\.trail\(e\); break;/, 'cards receive the trail even while the capsule shows it');
+assert.match(sidekick, /finished: \(a\) => \{ lanes\?\.laneFinished\(a\); agentActivityDone\(a\); \}/, 'the activity stream hears the real agent lane end');
+assert.match(sidekick, /activityStream\.agentDone\(a\.turn, a\.title/, 'the lane-end row carries its launching turn and agent name');
 
 // Command wording exposes only the executable basename, not arguments.
 assert.deepEqual(streamToolWords('run_command', { command: '"C:\\Tools\\node.exe" secret-script.js --key=abc' }), ['Running node.exe', 'Ran node.exe']);

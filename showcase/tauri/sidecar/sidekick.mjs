@@ -976,12 +976,12 @@ const skillsUsed = new Set(); // skills followed during the request being answer
 // agents manager's hooks reach nothing.
 let lanes = null;
 const agents = createAgents({
-  hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => lanes?.laneFinished(a) },
+  hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => { lanes?.laneFinished(a); agentActivityDone(a); } },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
     ready: () => startupReady,
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, requestTurn: () => requestNo,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
@@ -1292,6 +1292,11 @@ const activityStream = createActivityStream({
   send: (e) => ui({ kind: 'activity', e }),
   log: (e) => logLine('activity', { seq: e.seq, phase: e.phase, state: e.state, text: e.text, ms: e.ms }),
 });
+// send_agent's tool call ends when the lane starts; this row is the lane's real end.
+function agentActivityDone(a) {
+  if (!a || a.turn == null) return;
+  activityStream.agentDone(a.turn, a.title, a.state === 'failed' || a.state === 'stopped', Number.isFinite(a.started) ? (a.ended ?? Date.now()) - a.started : undefined);
+}
 // Rebuild the agent (same conversation) before the next message. Rarely needed now: memory and settings
 // reach the model through the live section, which is refreshed before every call.
 let agentStale = false;
