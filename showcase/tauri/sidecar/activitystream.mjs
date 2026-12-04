@@ -58,6 +58,10 @@ export function createActivityStream({ now = () => Date.now(), send = () => {}, 
     refused: (turn, text) => emit({ turn, phase: 'refused', state: 'failed', text }),
     stalled: (turn, text, ms) => emit({ turn, phase: 'stalled', state: 'waiting', text, ms }),
     stopped: (turn, ms) => emit({ turn, phase: 'stopped', state: 'failed', text: 'Stopped', ms }),
+    close(turn, { speaking = false, ms } = {}) {
+      if (speaking) emit({ turn, phase: 'speaking', state: 'failed', text: 'Speaking stopped', ms });
+      return emit({ turn, phase: 'stopped', state: 'failed', text: 'Stopped', ms });
+    },
   };
 }
 

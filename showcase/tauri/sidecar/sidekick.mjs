@@ -1948,7 +1948,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null;
+  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -1983,7 +1983,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     ui({ kind: 'activity_tick', at: Date.now(), turn });
     activityStream.heard(turn);
     activityStream.thinking(turn, modelName(config.model));
-    if (voice) activityStream.speaking(turn);
+    activityStartedAt = Date.now();
+    if (voice) { activityStream.speaking(turn); speakingOpen = true; }
     logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id });
     const use = { t: Date.now(), model: config.model, calls: 0, tools: 0, in: 0, cacheRead: 0, cacheWrite: 0, out: 0 };
     const learn = { ok: 0, bad: 0, saved: false }; // for the skill pass: tools that worked, ones that failed
@@ -2123,7 +2124,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
     if (controller.signal.aborted && !quiet) lastFailed = true;
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); if (voice) activityStream.spoken(turn, use.t); }
+    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); if (voice) { activityStream.spoken(turn, use.t); speakingOpen = false; } }
     trail.end();
     ink.endRequest();
     // Asked by voice and answered with a question: the overlay opens the mic once the reply has been typed and said.
@@ -2133,7 +2134,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
     learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
-    activityStream.done(turn, Date.now() - use.t, use.calls);
+    if (!stalled && !controller.signal.aborted) { activityStream.done(turn, Date.now() - use.t, use.calls); activityClosed = true; }
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
     await noteClaudeSigninWorked();
   } catch (err) {
@@ -2187,6 +2188,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   } finally {
     watch?.stop();
     clearInterval(activityTick); activityTick = null;
+    if (activityTurn && !activityClosed) activityStream.close(activityTurn, { speaking: speakingOpen, ms: activityStartedAt ? Date.now() - activityStartedAt : undefined });
     busy = false; turnVoice = null; turnImage = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at

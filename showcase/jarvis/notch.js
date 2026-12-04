@@ -1594,7 +1594,7 @@
       st.activity.sort((a, b) => a.seq - b.seq);
       if (st.activity.length > 30) st.activity.splice(0, st.activity.length - 30);
       if (ev.phase === 'heard') { st.activityOpen = true; st.activityDoneAt = 0; }
-      if (ev.phase === 'done' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); }
+      if (ev.phase === 'done' || ev.phase === 'refused' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); }
       st.activityTickAt = performance.now();
       renderActivity();
       if (!st.activityOn || !notchEnabled) return;

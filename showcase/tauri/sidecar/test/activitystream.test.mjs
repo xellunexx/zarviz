@@ -1,5 +1,7 @@
 // Ordered activity stream events: sequence, wording and privacy. The renderer must be able to sort by seq alone.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createActivityStream, streamToolWords } from '../activitystream.mjs';
 
 let t = 1_000;
@@ -36,6 +38,21 @@ stream.refused('turn-2', 'My Claude login stopped working. Sign in again.');
 stream.stalled('turn-2', 'Still waiting for Claude (20 s)', 20_000);
 stream.stopped('turn-2', 21_000);
 assert.deepEqual(sent.slice(-3).map((e) => [e.phase, e.state]), [['refused', 'failed'], ['stalled', 'waiting'], ['stopped', 'failed']]);
+
+// Every failed or cut-off turn closes its open Speaking row, then closes the turn itself.
+stream.speaking('turn-3');
+stream.close('turn-3', { speaking: true, ms: 1200 });
+assert.deepEqual(sent.slice(-2).map((e) => [e.phase, e.state, e.text]), [
+  ['speaking', 'failed', 'Speaking stopped'],
+  ['stopped', 'failed', 'Stopped'],
+]);
+
+// The sidecar uses that close-out in prompt()'s finally, and the capsule ends the turn on a refusal too.
+const sidekick = fs.readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
+const notch = fs.readFileSync(fileURLToPath(new URL('../../../jarvis/notch.js', import.meta.url)), 'utf8');
+assert.match(sidekick, /if \(!stalled && !controller\.signal\.aborted\) \{ activityStream\.done/, 'done is only for a successful turn');
+assert.match(sidekick, /if \(activityTurn && !activityClosed\) activityStream\.close\(activityTurn, \{ speaking: speakingOpen/, 'every other prompt exit closes the stream');
+assert.match(notch, /ev\.phase === 'done' \|\| ev\.phase === 'refused' \|\| ev\.phase === 'stopped'/, 'refusals end the open activity turn');
 
 // Command wording exposes only the executable basename, not arguments.
 assert.deepEqual(streamToolWords('run_command', { command: '"C:\\Tools\\node.exe" secret-script.js --key=abc' }), ['Running node.exe', 'Ran node.exe']);
