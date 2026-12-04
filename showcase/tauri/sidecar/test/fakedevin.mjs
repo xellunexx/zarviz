@@ -9,7 +9,8 @@
 // 'swe-overtime-done' hands in first and then goes on working. 'swe-waits' calls the client's `wait` tool and then
 // idles until cancelled whenever its prompt ends with "Wait.", and ends any other turn at once. 'swe-slowwrite' works
 // until work/go appears in its folder, then calls the client's `slow_write` tool and idles until cancelled; told it
-// is out of time on a later turn, it hands in that file.
+// is out of time on a later turn, it hands in that file. 'swe-deaf' writes a file and works on for good: it takes no
+// notice of a cancel and never answers its prompt.
 // The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
 // streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
 // its first prompt.
@@ -126,6 +127,9 @@ async function prompt(id, params) {
   } else if (model === 'swe-slowwrite') {
     if (/^\(Out of time/.test(text)) await call('finish', { outcome: 'Handed in the file.', files: [{ path: 'files/slow.md', what: 'written slowly' }] });
     out({ id, result: { stopReason: 'end_turn', usage } });
+  } else if (model === 'swe-deaf') {
+    await call('write_file', { path: 'files/part-1.md', content: 'part 1' });
+    for (let n = 1; ; n++) { await call('plan', { now: `Working, step ${n}` }); await new Promise((r) => setTimeout(r, 100)); }
   } else if (/^swe-overtime/.test(model) && turns === 1) {
     const part = { path: 'files/part-1.md', what: 'part 1' };
     await call('write_file', { path: part.path, content: 'part 1' });

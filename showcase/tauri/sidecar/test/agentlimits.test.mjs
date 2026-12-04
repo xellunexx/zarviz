@@ -666,6 +666,33 @@ async function devinRun(model, title, { engine = null } = {}) {
   x.mgr.stopAll();
 }
 {
+  // A Devin that takes no notice of the cancel. Its turn never ends, so the hand-in is never said: the next prompt
+  // waits for the cancelled turn (DevinLink.prompt), with no limit of its own. The run must not hang on that. The
+  // manager's own stop ends it when the two minutes are over: failed on its time limit, its file on record, and the
+  // Devin process gone with it. (The limit is 10 minutes and the grace 2, so the test moves the manager's clock.)
+  const started = Date.now();
+  const { x, a, end, devin } = await devinRun('swe-deaf', 'Devin ignores the cancel');
+  await x.workInTurn(a, 10 * MIN + 1000);
+  await until(() => devin().some((l) => l.cancel), 10_000, 'the cancel to reach Devin');
+  const { pid } = devin().find((l) => l.argv);
+  await x.workInTurn(a, 2 * MIN - 2000); // one second short of the two minutes
+  await sleep(300);
+  assert.equal(x.mgr.get(a.id).state, 'working', 'inside the two minutes it is left to itself');
+  assert.equal(devin().filter((l) => l.prompt).length, 1, 'the hand-in could not be said: the cancelled turn has not ended');
+  assert.doesNotThrow(() => process.kill(pid, 0), 'Devin is still running');
+  const over = Date.now();
+  await x.workInTurn(a, 2000); // the two minutes are over
+  const e = await end;
+  assert.deepEqual([e.type, e.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  assert.ok(Date.now() - over < 10_000, `it ended ${Date.now() - over} ms after the two minutes were over`);
+  assert.deepEqual(x.mgr.get(a.id).left.files, ['files/part-1.md'], 'what it wrote is on record');
+  assert.match(x.mgr.get(a.id).left.step, /^Working, step \d+$/);
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 5000, 'the Devin process to end with the run');
+  assert.deepEqual([devin().filter((l) => l.cancel).length, devin().filter((l) => l.prompt).length], [1, 1], 'one cancel, and still only its first prompt');
+  assert.ok(Date.now() - started < 2 * MIN + 10_000, 'the whole of it took less than the grace and a few seconds');
+  x.mgr.stopAll();
+}
+{
   // The engine on its own. cancelTurn stops the turn in progress the way the chat's Stop does: a tool call it had
   // running that listens to the stop signal is cut off (one that does not runs to its end: above), its stream ends
   // with no error and no turn_end, and the next prompt goes to the same Devin.
