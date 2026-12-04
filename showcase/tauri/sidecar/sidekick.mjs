@@ -561,7 +561,7 @@ async function refreshAuthNow() {
   for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push((p === 'anthropic' ? jarvisAnthropicAuth(auth) : auth.hasProviderAuth(p).catch(() => false)).then(set(signedIn, p)));
   signedIn.set(DEVIN_PROVIDER, !!devinState.ok); // its own sign-in (devin auth login), checked by refreshDevin
   for (const p of Object.keys(OAUTH)) {
-    const check = p === 'anthropic' ? auth.hasClaudeCodeLogin() : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
+    const check = p === 'anthropic' ? Promise.resolve(inspectClaudeSignin().signedIn) : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
     jobs.push(check.catch(() => false).then(set(oauthOn, p)));
   }
   for (const meta of AUTH_PROVIDERS.filter((x) => x.methods?.includes('apikey'))) {
