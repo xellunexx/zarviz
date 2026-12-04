@@ -19,7 +19,7 @@ process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
 process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
 process.env.FAKE_STEP_MS = '15';
-const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, checkFinish, createAgents, leftWords, newsDesk, newsText } = await import('../agents.mjs');
+const { AGENT_BUDGET, AGENT_BUDGET_MAX, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, checkFinish, createAgents, leftWords, newsDesk, newsText } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const MIN = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,6 +77,16 @@ assert.equal(agentBudget({ turns: 9 }).ignored[0], 'turns: 9 is under the least 
 assert.equal(agentBudget({ minutes: 12.5 }).ignored[0], 'minutes: 12.5 is not a whole number');
 assert.equal(agentBudget({ turns: '400' }).ignored[0], 'turns: "400" is not a whole number');
 assert.equal(agentBudget({ turns: 400, minutes: 5 }).turns, 400, 'a bad value does not take a good one with it');
+// There is a most allowed too: 1,000 turns and 480 minutes. A setting over it is ignored like one under the least
+// (the default is used and the log says why), so a run that loops is still stopped by its budget.
+// (Before: { turns: 1000000000, minutes: 100000000 } was taken as it stood, and such a run was in practice never stopped.)
+assert.deepEqual(agentBudget({ turns: 1000, minutes: 480 }), { turns: 1000, minutes: 480, ignored: [] }, 'the most allowed is allowed');
+assert.deepEqual(agentBudget({ turns: 1001, minutes: 481 }), { turns: 250, minutes: 120, ignored: ['turns: 1001 is over the most allowed (1000)', 'minutes: 481 is over the most allowed (480)'] }, 'one over the most: not used');
+assert.deepEqual(agentBudget({ turns: 1e9, minutes: 1e9 }), { turns: 250, minutes: 120, ignored: ['turns: 1000000000 is over the most allowed (1000)', 'minutes: 1000000000 is over the most allowed (480)'] });
+assert.deepEqual(agentBudget({ turns: 1000000000, minutes: 100000000 }), { turns: 250, minutes: 120, ignored: ['turns: 1000000000 is over the most allowed (1000)', 'minutes: 100000000 is over the most allowed (480)'] });
+assert.deepEqual(agentBudget({ turns: 1001, minutes: 480 }), { turns: 250, minutes: 480, ignored: ['turns: 1001 is over the most allowed (1000)'] }, 'each limit on its own');
+assert.deepEqual(agentBudget({ turns: 1000, minutes: 481 }), { turns: 1000, minutes: 120, ignored: ['minutes: 481 is over the most allowed (480)'] });
+assert.deepEqual(AGENT_BUDGET_MAX, { turns: 1000, minutes: 480 });
 for (const bad of ['fast', 300, [250, 120], true]) assert.deepEqual([agentBudget(bad).turns, agentBudget(bad).minutes, agentBudget(bad).ignored.length], [250, 120, 1], `${JSON.stringify(bad)} is not a pair of limits`);
 {
   // What a run is started with: the settings' numbers, in the worker's start message and on its own record.
@@ -92,7 +102,16 @@ for (const bad of ['fast', 300, [250, 120], true]) assert.deepEqual([agentBudget
   await b.mgr.start({ type: 'maker', title: 'Bad', brief: 'x' });
   assert.deepEqual([b.children[0].sent[0].agent.maxTurns, b.children[0].sent[0].agent.minutes], [250, 120], 'settings that cannot be used: the defaults');
   assert.deepEqual(b.logs.filter(([k]) => k === 'agent_limits').map(([, v]) => v), [{ ignored: ['turns: 3 is under the least allowed (10)', 'minutes: "90" is not a whole number'], using: { turns: 250, minutes: 120 } }]);
-  for (const x of [d, s, b]) x.mgr.stopAll();
+  // Settings far over the most allowed: the run starts on the defaults, and is stopped by them like any other.
+  const h = manager({ saved: { turns: 1000000000, minutes: 100000000 } });
+  const big = await h.mgr.start({ type: 'maker', title: 'Huge', brief: 'x' });
+  assert.deepEqual([h.children[0].sent[0].agent.maxTurns, h.children[0].sent[0].agent.minutes], [250, 120]);
+  assert.deepEqual(h.logs.filter(([k]) => k === 'agent_limits').map(([, v]) => v), [{ ignored: ['turns: 1000000000 is over the most allowed (1000)', 'minutes: 100000000 is over the most allowed (480)'], using: { turns: 250, minutes: 120 } }]);
+  h.turns(h.children[0], 250 + 4 + 1);
+  assert.deepEqual(h.children[0].signals, ['SIGTERM'], 'a run that goes on and on is stopped past its 250 turns');
+  await h.closed(big);
+  assert.equal(h.mgr.get(big.id).reason, 'Used all its 250 turns');
+  for (const x of [d, s, b, h]) x.mgr.stopAll();
 }
 // The wording of a limit failure carries the limit the run really had (it said 80 turns and 30 minutes whatever).
 for (const [saved, turns, mins, said] of [[{ turns: 40, minutes: 90 }, 40, 90, '90 minutes'], [undefined, 250, 120, '2 hours'], [{ minutes: 60 }, 250, 60, '1 hour']]) {
@@ -408,7 +427,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 {
   // Routes with no mid-run steering (Claude Code, Codex, Devin): the warning waits for the current turn to end and is
   // said then, as the next message. Here the time warning, to a model that stops without finish.
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const x = live({ saved: { turns: 1000, minutes: 10 }, route: 'devin' });
   const r = await x.run('pause', 'Told between turns');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 5 * MIN + 1000);
@@ -424,7 +443,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 {
   // The same wait, but the model hands in by itself before the note can be said: the note is dropped, not sent as
   // one more prompt to an agent that is done.
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const x = live({ saved: { turns: 1000, minutes: 10 }, route: 'devin' });
   const r = await x.run('wrap', 'Done before the note');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 5 * MIN + 1000);
@@ -468,7 +487,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 }
 {
   // Out of time, mid-run (the API route's steering): told to hand in, and a model that does is done inside the grace.
-  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const x = live({ saved: { turns: 1000, minutes: 10 } });
   const r = await x.run('obey', 'Hands in when time is up');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -481,7 +500,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 }
 {
   // One that goes on regardless is stopped when the two minutes are over, and says which limit it was.
-  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const x = live({ saved: { turns: 1000, minutes: 10 } });
   const r = await x.run('ignore', 'Ignores time');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -501,7 +520,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 {
   // One that stops by itself with nothing handed in, after being told its time was up: it failed on its time, and
   // says so (not "Ended without a result"), and what it wrote is on record.
-  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const x = live({ saved: { turns: 1000, minutes: 10 } });
   const r = await x.run('quit', 'Stops without handing in');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -515,7 +534,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
   // Out of time on a route with no mid-run steering and no way to cut a turn short (Codex, Claude Code): the message
   // waits for the turn to end. A turn that ends inside the two minutes gets it as its next message and can still
   // hand in.
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'codex' });
+  const x = live({ saved: { turns: 1000, minutes: 10 }, route: 'codex' });
   const r = await x.run('pause', 'Told when its turn ends');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -530,7 +549,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 {
   // The same route, and the turn does not end in time: nothing reaches the model, and it is stopped after the grace.
   // (The Devin route ended this way too, until its turn could be cancelled: below.)
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'codex' });
+  const x = live({ saved: { turns: 1000, minutes: 10 }, route: 'codex' });
   const r = await x.run('pause', 'Turn outlasts the grace');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -549,7 +568,7 @@ function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake
 // CLI (test/fakedevin.mjs): still no real model.
 const devinCli = fileURLToPath(new URL('./fakedevin.mjs', import.meta.url));
 async function devinRun(model, title) {
-  const x = live({ saved: { turns: 2000, minutes: 10 }, model: { provider: 'devin', model, route: 'devin', devin: { bin: process.execPath, args: [devinCli] } } });
+  const x = live({ saved: { turns: 1000, minutes: 10 }, model: { provider: 'devin', model, route: 'devin', devin: { bin: process.execPath, args: [devinCli] } } });
   const file = path.join(tmp, `devin-${++seq}.log`), standIn = process.env.JARVIS_FAKE_AGENT;
   delete process.env.JARVIS_FAKE_AGENT; // this worker runs the real engine
   process.env.FAKE_DEVIN_LOG = file;

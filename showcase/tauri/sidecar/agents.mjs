@@ -341,9 +341,11 @@ const RECENT_MS = 24 * 3600_000; // "recent" for an ended agent, as in the live 
 export const AGENT_BUDGET = { turns: 250, minutes: 120 };
 /** The least a setting may say: under it a run has no room for its warning and its hand-in. */
 export const AGENT_BUDGET_MIN = { turns: 10, minutes: 10 };
+/** The most a setting may say: over it a run that loops would in practice never be stopped by its budget. */
+export const AGENT_BUDGET_MAX = { turns: 1000, minutes: 480 };
 /**
- * The budget in use, from what the settings hold: { turns, minutes, ignored }. Each is a whole number at or over its
- * least allowed value, else the default. ignored: what was saved and not used, with why (for the log).
+ * The budget in use, from what the settings hold: { turns, minutes, ignored }. Each is a whole number from its least
+ * to its most allowed value, else the default. ignored: what was saved and not used, with why (for the log).
  */
 export function agentBudget(saved) {
   const out = { ...AGENT_BUDGET, ignored: [] };
@@ -355,6 +357,7 @@ export function agentBudget(saved) {
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isInteger(v)) out.ignored.push(`${k}: ${show(v)} is not a whole number`);
     else if (v < AGENT_BUDGET_MIN[k]) out.ignored.push(`${k}: ${v} is under the least allowed (${AGENT_BUDGET_MIN[k]})`);
+    else if (v > AGENT_BUDGET_MAX[k]) out.ignored.push(`${k}: ${v} is over the most allowed (${AGENT_BUDGET_MAX[k]})`);
     else out[k] = v;
   }
   return out;
