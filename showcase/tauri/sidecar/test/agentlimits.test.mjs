@@ -17,7 +17,7 @@ process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
 process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
 process.env.FAKE_STEP_MS = '15';
-const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, checkFinish, createAgents } = await import('../agents.mjs');
+const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, checkFinish, createAgents, leftWords, newsDesk, newsText } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const MIN = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,6 +49,8 @@ function manager({ saved, route = 'api' } = {}) {
     mgr, children, events, logs, home,
     // Time passes while it works: the clock moves, the agent is heard from (as a live one is), and the manager looks.
     work(c, ms) { T += ms; c.emit('message', { t: 'tick' }); mgr.check(); },
+    // Time passes with its heart beating and nothing else heard from it.
+    idle(c, ms) { T += ms; c.emit('message', { t: 'beat' }); mgr.check(); },
     turns(c, n) { for (let i = 0; i < n; i++) c.emit('message', { t: 'turn', usage: { in: 10, out: 1 } }); },
     budgets: (c) => c.sent.filter((m) => m.t === 'budget'),
     // Ended, with its record written and its end told to the overlay.
@@ -211,6 +213,90 @@ for (const [saved, mins, said] of [[undefined, 120, '2 hours'], [{ minutes: 90 }
   c.emit('message', { t: 'end', ok: true }); c.emit('close', 0, null);
   await d.closed(a);
   assert.deepEqual([d.mgr.get(a.id).state, d.mgr.get(a.id).turns], ['done', 22]);
+  assert.equal(d.mgr.get(a.id).left, null, 'it handed in: nothing is "left"');
+  d.mgr.stopAll();
+}
+
+// ---- 5. A run that still fails on a limit keeps what it made: its files and its last plan line are on record
+assert.equal(leftWords(null), '');
+assert.equal(leftWords({ files: [], step: null }), '. It left no files');
+assert.equal(leftWords({ files: ['files/a.md'], step: 'Writing part 1' }), '. It left 1 file in its folder: files/a.md. Its last step: "Writing part 1"');
+assert.equal(leftWords({ files: Array.from({ length: 9 }, (_, i) => `files/${i}.md`), step: null }), '. It left 9 files in its folder: files/0.md, files/1.md, files/2.md, files/3.md, files/4.md, files/5.md and 3 more');
+assert.equal(leftWords({ files: ['files/a.md', 'files/b.md'], step: 'Writing part 2' }, { names: false }), '. It left 2 files in its folder', 'the spoken line has no file names');
+for (const why of ['turns', 'time']) {
+  const d = manager({ saved: { turns: 20, minutes: 30 } });
+  const a = await d.mgr.start({ type: 'researcher', title: 'Long review', brief: 'Review it.' });
+  const c = d.children[0];
+  fs.mkdirSync(path.join(a.dir, 'files', 'sub'));
+  for (const f of ['files/review.md', 'files/sub/table.csv', 'work/notes.md', 'inputs/brief.txt']) fs.writeFileSync(path.join(a.dir, f), 'x');
+  c.emit('message', { t: 'plan', text: 'Writing part 1' }); c.emit('message', { t: 'plan', text: 'Writing part 2' });
+  if (why === 'turns') d.turns(c, 25); else { d.work(c, 30 * MIN + 1000); d.work(c, 2 * MIN); }
+  assert.deepEqual(c.signals, ['SIGTERM']);
+  await d.closed(a);
+  const reason = why === 'turns' ? 'Used all its 20 turns' : 'Took longer than 30 minutes', got = d.mgr.get(a.id);
+  assert.deepEqual([got.state, got.reason, got.result], ['failed', reason, null]);
+  assert.deepEqual(got.left, { files: ['files/review.md', 'files/sub/table.csv'], step: 'Writing part 2' }, 'the files in its files folder (not its scratch, not what it was sent) and its last plan line');
+  const said = `${reason}. It left 2 files in its folder: files/review.md, files/sub/table.csv. Its last step: "Writing part 2"`;
+  // The chat is told so: in the news turn, in the live state, and in the plain line said when no model is signed in.
+  const news = d.mgr.news();
+  assert.deepEqual(news.map((n) => [n.id, n.kind, n.left]), [[a.id, 'failed', got.left]]);
+  assert.ok(newsText(news, 'Ken').includes(`- ${a.id} "Long review" (researcher): couldn't finish: ${said}`), newsText(news, 'Ken'));
+  assert.ok(newsText(news, 'Ken', { along: true }).includes(`couldn't finish: ${said}`));
+  assert.ok(d.mgr.liveText().includes(`(not told yet): ${said}`), d.mgr.liveText());
+  {
+    let t = 0;
+    const spoken = [], desk = newsDesk({ gates: () => ({}), news: () => d.mgr.news(), markTold: () => {}, enqueue: () => {}, say: (text) => spoken.push(text), signedIn: () => false, userName: 'Ken', now: () => t });
+    desk.tick(); t += 2000;
+    assert.equal(desk.tick(), 'said');
+    assert.deepEqual(spoken, [`Long review couldn't finish: ${reason}. It left 2 files in its folder.`]);
+  }
+  // On record: its saved state, its history (what agent_report shows), and the log's end line.
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(a.dir, '.agent.json'), 'utf8')).left, got.left);
+  assert.ok(fs.readFileSync(path.join(a.dir, 'history.md'), 'utf8').includes(`Outcome: ${reason}\nLeft: files/review.md, files/sub/table.csv\nLast step: Writing part 2\n`));
+  assert.match(await d.mgr.report(a.id), /Left: files\/review\.md, files\/sub\/table\.csv/);
+  assert.equal(d.logs.filter(([k]) => k === 'agent_end').at(-1)[1].left, 2);
+  // Carried on in the same folder: the next run is told what was left, and its own record starts clean.
+  const b = await d.mgr.start({ type: 'researcher', title: 'Long review', brief: 'Finish it.', continue: a.id });
+  assert.equal(b.left, null);
+  assert.match(d.children[1].sent[0].content, /Earlier runs:[^]*Left: files\/review\.md, files\/sub\/table\.csv\nLast step: Writing part 2[^]*Files so far:\n[^]*files\/review\.md/);
+  d.mgr.stopAll();
+}
+{
+  // Nothing in its files folder: it says so, rather than nothing at all.
+  const d = manager({ saved: { turns: 20 } });
+  const a = await d.mgr.start({ type: 'maker', title: 'Empty', brief: 'x' });
+  d.turns(d.children[0], 25);
+  await d.closed(a);
+  assert.deepEqual(d.mgr.get(a.id).left, { files: [], step: null });
+  assert.ok(d.mgr.liveText().includes("couldn't finish at 10:00 (not told yet): Used all its 20 turns. It left no files"), d.mgr.liveText());
+  assert.ok(fs.readFileSync(path.join(a.dir, 'history.md'), 'utf8').includes('Outcome: Used all its 20 turns\nLeft: no files\n'));
+  d.mgr.stopAll();
+}
+{
+  // A failure that is not a limit (a crash, a stall) is told as it was: this record is for limits.
+  const d = manager();
+  const a = await d.mgr.start({ type: 'maker', title: 'Crash', brief: 'x' });
+  fs.writeFileSync(path.join(a.dir, 'files', 'half.md'), 'x');
+  d.children[0].emit('close', 1, null);
+  await d.closed(a);
+  assert.deepEqual([d.mgr.get(a.id).reason, d.mgr.get(a.id).left], ['It crashed (1)', null]);
+  assert.ok(!newsText(d.mgr.news(), 'Ken').includes('It left'));
+  const s = manager();
+  const b = await s.mgr.start({ type: 'maker', title: 'Stuck', brief: 'x' });
+  fs.writeFileSync(path.join(b.dir, 'files', 'half.md'), 'x');
+  s.idle(s.children[0], 3 * MIN + 1000);
+  await s.closed(b);
+  assert.deepEqual([s.mgr.get(b.id).reason, s.mgr.get(b.id).left], ['Got stuck (nothing happened for 3 minutes)', null]);
+  d.mgr.stopAll(); s.mgr.stopAll();
+}
+{
+  // A Claude Code run works in a project folder, not in files/: its end at its two hours is told as it was.
+  const d = manager();
+  const a = await d.mgr.start({ type: 'claude_code', title: 'Fix the build', brief: 'Fix it.' });
+  await d.mgr.answer(a.id, true);
+  d.work(d.children[0], 2 * 60 * MIN + 1000);
+  await d.closed(a);
+  assert.deepEqual([d.mgr.get(a.id).reason, d.mgr.get(a.id).left], ['Took longer than 2 hours', null]);
   d.mgr.stopAll();
 }
 {
@@ -285,6 +371,9 @@ function live({ saved, route = 'api' } = {}) {
   assert.deepEqual(r.said().filter((l) => l.prompt).map((l) => [l.prompt.split('\n').at(-1).slice(0, 13), l.maxTurns]), [['MODE=ignore W', 10], ['(Out of turns', 1]]);
   assert.equal(r.said().filter((l) => l.prompt)[1].prompt, budgetText('out-of-turns', { turns: 10 }));
   assert.equal(x.mgr.get(r.a.id).turns, 11, 'ten turns and the last one');
+  // (Item 5: it failed, and what it had written is on record and told, not lost.)
+  assert.deepEqual(x.mgr.get(r.a.id).left, { files: Array.from({ length: 11 }, (_, i) => `files/part-${i + 1}.md`).sort(), step: 'Writing part 10' });
+  assert.match(newsText(x.mgr.news(), 'Ken'), /couldn't finish: Used all its 10 turns\. It left 11 files in its folder: files\/part-1\.md, .* and 5 more\. Its last step: "Writing part 10"/);
   // And it was told: the worker's system prompt carries this run's own numbers.
   assert.ok(r.said()[0].system.includes('This run has a budget: 10 turns (each reply of yours is one turn) and 10 minutes of work.'), 'the worker tells the model its budget');
   x.mgr.stopAll();
@@ -399,6 +488,10 @@ function live({ saved, route = 'api' } = {}) {
   await x.work(r.a, MIN + 1000);
   const end = await r.end;
   assert.deepEqual([end.type, end.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  // (Item 5: stopped, and what it had written is on record.)
+  const left = x.mgr.get(r.a.id).left;
+  assert.ok(left.files.length >= 2 && left.files.every((f) => /^files\/part-\d+\.md$/.test(f)), JSON.stringify(left));
+  assert.match(left.step, /^Writing part \d+$/);
   x.mgr.stopAll();
 }
 {
