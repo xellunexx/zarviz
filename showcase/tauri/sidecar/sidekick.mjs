@@ -78,6 +78,7 @@ import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
 import { createLanes } from './lanes.mjs';
 import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
+import { createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
 import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
@@ -580,6 +581,7 @@ async function logStartupSignin() {
   const last = lastWorkingSignin('anthropic');
   const changed = !!last?.fingerprint && state.fingerprint !== last.fingerprint;
   logLine('sign_in', { provider: 'anthropic', source: state.source, fingerprint: state.fingerprint, changed });
+  activityStream.signIn(state.signedIn ? 'Sign-in checked' : 'No Anthropic sign-in', !state.signedIn);
   if (!changed) return;
   const text = state.signedIn ? `The Anthropic sign-in from ${signinSourceName(state.source)} is different from the one that last worked.`
     : `The Anthropic sign-in that last worked is missing; ${signinSourceName(last.source)} no longer has it.`;
@@ -1282,6 +1284,10 @@ function commitmentsText() {
 // whenever settings change, so switching model or toggling a setting never loses the conversation.
 let agent = null, controller = null, busy = false, quiet = false, running = Promise.resolve();
 const activity = createActivity();
+const activityStream = createActivityStream({
+  send: (e) => ui({ kind: 'activity', e }),
+  log: (e) => logLine('activity', { seq: e.seq, phase: e.phase, state: e.state, text: e.text, ms: e.ms }),
+});
 // Rebuild the agent (same conversation) before the next message. Rarely needed now: memory and settings
 // reach the model through the live section, which is refreshed before every call.
 let agentStale = false;
@@ -1691,7 +1697,10 @@ function memorySoon({ wait = false } = {}) {
   if (!n || memoryRunning) return;
   const run = (why) => {
     const before = s.memoryMark?.hash; // a pass that didn't move the mark failed
+    const started = Date.now();
+    activityStream.background('Tidying memory');
     memoryRunning = memoryPass(s, why).finally(() => {
+      activityStream.background('Tidying memory', 'done', Date.now() - started);
       memoryRunning = null;
       memoryFailures = s.memoryMark?.hash === before ? memoryFailures + 1 : 0;
       memorySoon({ wait: true });
@@ -1968,6 +1977,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
     const turn = startRequest();
+    activityStream.heard(turn);
+    activityStream.thinking(turn, modelName(config.model));
+    if (voice) activityStream.speaking(turn);
     logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id });
     const use = { t: Date.now(), model: config.model, calls: 0, tools: 0, in: 0, cacheRead: 0, cacheWrite: 0, out: 0 };
     const learn = { ok: 0, bad: 0, saved: false }; // for the skill pass: tools that worked, ones that failed
@@ -1988,7 +2000,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
-    let fresh = false; // the reply that matters is the last turn's text (after any tool calls)
+    let fresh = false, answered = false, thoughtSent = false; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
     const doneWriting = () => { clearTimeout(writing); writing = null; };
     // Nothing back from the model for a long while (a hung connection, Claude Code retrying out of sight): give up
@@ -2013,6 +2025,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
+        if (!answered) { answered = true; activityStream.answering(turn); }
         const t = echo.push(thoughts.push(e.text));
         if (launched) continue;
         if (hold != null) { hold += t; continue; }
@@ -2038,7 +2051,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
-      else if (e.type === 'thinking_delta') ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      else if (e.type === 'thinking_delta') {
+        if (config.showThoughts && !thoughtSent) { thoughtSent = true; activityStream.thought(turn, e.text); }
+        ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      }
       // The opening line's last sentence waits for more text before it's spoken; a tool call starting means none is
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
@@ -2059,10 +2075,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
         { const did = activity.start(e.toolCallId, e.name, e.args ?? {}); if (did) { inflight.step(did); panel(); } }
+        activityStream.toolStart(turn, e.toolCallId, e.name, e.args ?? {}, e.name === 'send_agent' ? 'agent' : 'tool');
       } else if (e.type === 'tool_call_end') {
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
         activity.end(e.toolCallId, e.isError); panel();
+        activityStream.toolEnd(turn, e.toolCallId, e.isError, toolNames.get(e.toolCallId) === 'send_agent' ? 'agent' : 'tool');
         logLine(e.isError ? 'tool_error' : 'tool_done', { turn, id: e.toolCallId, ms: e.durationMs, result: String(e.result ?? '').replace(/\s+/g, ' ').slice(0, e.isError ? 1000 : 400) });
         if (e.isError && toolNames.get(e.toolCallId) !== 'plan_steps') trail.error(typeof e.result === 'string' ? e.result : '');
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -2081,7 +2099,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
     if (controller.signal.aborted && !quiet) lastFailed = true;
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
+    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); if (voice) activityStream.spoken(turn, use.t); }
     trail.end();
     ink.endRequest();
     // Asked by voice and answered with a question: the overlay opens the mic once the reply has been typed and said.
@@ -2091,6 +2109,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
     learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
+    activityStream.done(turn, Date.now() - use.t, use.calls);
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
     await noteClaudeSigninWorked();
   } catch (err) {
