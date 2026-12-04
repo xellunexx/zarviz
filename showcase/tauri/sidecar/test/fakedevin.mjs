@@ -92,6 +92,11 @@ async function prompt(id, params) {
     }, 50);
     return;
   }
+  if (text.includes('They just said:') && text.includes('"kind":"answer"|"note"|"interrupt"')) {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"kind":"answer","say":"Side lane heard you."}' } });
+    out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 8 } } });
+    return;
+  }
   if (model === 'swe-chatslow' && !cancelled) {
     const t = setInterval(() => {
       if (!cancelled) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } }); return; }
