@@ -8,6 +8,7 @@
 //   pause    works until work/stop appears in its folder, then stops without finish; hands in when the next message
 //            tells it to
 //   wrap     works until work/stop appears in its folder, then calls finish by itself
+//   quit     stops without finish as soon as it is told it is out of time, and calls nothing after that
 // Every prompt, steer and tool result is logged to FAKE_LOG. Like gg-agent's Agent it reads this.options when a
 // prompt starts (agentrun.mjs lowers maxTurns there for the hand-in turn) and ends a prompt with max_turns once
 // that many turns are used.
@@ -65,6 +66,7 @@ export default class FakeLimitsAgent {
         } else {
           for (let i = 0; i < 5000 && !done; i++) {
             if (n >= max) break;
+            if (me.mode === 'quit' && told(/^[(]Out of time/)) { done = true; break; }
             if (me.mode !== 'ignore' && told(/^[(]Out of time/)) { yield* turn([handIn()]); done = true; break; }
             if (me.mode === 'heed' && told(/^[(]Budget:/)) { yield* turn([handIn()]); done = true; break; }
             if (me.mode === 'pause' && stopNow()) { done = true; break; }

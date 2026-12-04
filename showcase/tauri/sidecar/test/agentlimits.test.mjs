@@ -495,6 +495,19 @@ function live({ saved, route = 'api' } = {}) {
   x.mgr.stopAll();
 }
 {
+  // One that stops by itself with nothing handed in, after being told its time was up: it failed on its time, and
+  // says so (not "Ended without a result"), and what it wrote is on record.
+  const x = live({ saved: { turns: 2000, minutes: 10 } });
+  const r = await x.run('quit', 'Stops without handing in');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 10 * MIN + 1000);
+  const end = await r.end;
+  assert.deepEqual([end.type, end.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  assert.ok(x.mgr.get(r.a.id).left.files.length >= 2);
+  assert.match(r.said().filter((l) => l.prompt).at(-1).prompt, /^\(You stopped without calling finish/, 'asked once more for a finish, as any run that stops without one');
+  x.mgr.stopAll();
+}
+{
   // Out of time on a route with no mid-run steering: the message waits for the turn to end. A turn that ends inside
   // the two minutes gets it as its next message and can still hand in.
   const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
