@@ -46,6 +46,11 @@ try {
     await until(() => events('start').length === 1 && config().provider, 'the first start', s);
     assert.equal(config().provider, 'anthropic', 'the .env key signed Anthropic in');
     assert.deepEqual(events('env_keys')[0], { applied: ['ANTHROPIC_API_KEY'], unknown: [], created: false });
+    const signin = events('sign_in')[0];
+    assert.equal(signin.provider, 'anthropic');
+    assert.equal(signin.source, 'jarvis-env', 'the .env key is the sign-in source at a cold start');
+    assert.match(signin.fingerprint, /^[0-9a-f]{16}$/);
+    assert.equal(signin.changed, false, 'nothing is different before a first working fingerprint');
     assert.ok(!logText().includes('sk-gate-FAKE'), 'the key itself is never in the log');
     assert.equal(events('model_change').at(-1).why, 'auto', 'no pick to keep on a first launch');
     await s.stop();

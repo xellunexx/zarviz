@@ -6,6 +6,11 @@ const base = (p) => String(p ?? '').split(/[\\/]+/).filter(Boolean).at(-1) || 'a
 const host = (u) => { try { return new URL(String(u)).hostname.replace(/^www\./, ''); } catch { return 'a page'; } };
 const short = (s, n = 28) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
 const appOf = (t) => { t = String(t ?? '').trim(); return !t || t === 'screen' || t === 'front' || t.startsWith('window:') ? '' : short(t, 20); };
+// Only the program name from a command: never its arguments, and basename only when it was invoked by path.
+const programOf = (command) => {
+  const first = String(command ?? '').trim().match(/^"([^"]+)"|^'([^']+)'|^(\S+)/);
+  return short(base(first?.[1] ?? first?.[2] ?? first?.[3] ?? ''), 24) || 'a command';
+};
 
 // [while it runs, once it's done] for a tool call; null for the ones that aren't worth a line.
 export function describe(name, args = {}) {
@@ -20,7 +25,7 @@ export function describe(name, args = {}) {
     case 'list_files': return [`Looking in ${short(base(args.dir))}`, `Looked in ${short(base(args.dir))}`];
     case 'search_files': return ['Searching your files', 'Searched your files'];
     case 'write_file': return [`Saving ${short(base(args.path))}`, `Saved ${short(base(args.path))}`];
-    case 'run_command': return ['Running a command', 'Ran a command'];
+    case 'run_command': { const p = programOf(args.command); return [`Running ${p}`, `Ran ${p}`]; }
     case 'web_fetch': return [`Opening ${host(args.url)}`, `Read ${host(args.url)}`];
     case 'web_search': return ['Searching the web', 'Searched the web'];
     case 'remember_commitment': return ['Adding a reminder', 'Added a reminder'];

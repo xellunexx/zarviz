@@ -17,13 +17,14 @@ process.env.FAKE_CLAUDE_STATE = path.join(tmp, 'claude-signed-in');
 delete process.env.JARVIS_FAKE_AGENT; delete process.env.FAKE_CODEX_SIGNED_OUT; delete process.env.FAKE_CLAUDE_MODE;
 const fakeClaude = fileURLToPath(new URL('./cp13-fakeclaude.mjs', import.meta.url));
 const fakeCodex = fileURLToPath(new URL('./fakecodex.mjs', import.meta.url));
-const { OPENAI_CHATGPT_KEY, dualAuthProvider, signInWithClaudeCode } = await import('@kenkaiiii/gg-core');
+const { OPENAI_CHATGPT_KEY, dualAuthProvider } = await import('@kenkaiiii/gg-core');
 const { openAuth, signInCards } = await import('../providers.mjs');
 const { codexModels, probeCodex } = await import('../codex.mjs');
 const { activeCrew, findSubagent } = await import('../subagents.mjs');
 const { parseSpec } = await import('../route.mjs');
 const { agentsRoot, createAgents } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
+const { inspectClaudeSignin, signInJarvisClaude } = await import('../claudeauth.mjs');
 const side = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
 
 const store = path.join(tmp, 'gg', 'store.json');
@@ -31,10 +32,10 @@ const auth = openAuth(store);
 const oauthOn = {};
 const cards = () => signInCards(['anthropic', 'openai'], (id) => oauthOn[id]);
 const refresh = async () => { // refreshAuthNow's sign-in check, sidekick.mjs
-  oauthOn.anthropic = await auth.hasClaudeCodeLogin();
+  oauthOn.anthropic = inspectClaudeSignin().signedIn;
   oauthOn.openai = await auth.hasCredentials(dualAuthProvider('openai')?.oauthKey ?? 'openai');
 };
-assert.match(side, /p === 'anthropic' \? auth\.hasClaudeCodeLogin\(\) : auth\.hasCredentials\(dualAuthProvider\(p\)\?\.oauthKey \?\? p\)/, 'mirrors sidekick refreshAuthNow');
+assert.match(side, /p === 'anthropic' \? Promise\.resolve\(inspectClaudeSignin\(\)\.signedIn\) : auth\.hasCredentials\(dualAuthProvider\(p\)\?\.oauthKey \?\? p\)/, 'mirrors sidekick refreshAuthNow');
 const claudeOpts = (signal) => ({ signal, binary: process.execPath, binaryArgs: [fakeClaude], home: path.join(tmp, 'cc'), browserWaitMs: 2_000 });
 const callbacks = (log) => ({ onOpenUrl: (u) => log.push(['open', u]), onStatus: (m) => log.push(['status', m]), onPromptCode: async () => { log.push(['code']); return ''; } });
 
@@ -43,7 +44,7 @@ const callbacks = (log) => ({ onOpenUrl: (u) => log.push(['open', u]), onStatus:
   await refresh();
   assert.deepEqual(cards().map((c) => [c.id, c.name, c.connected]), [['anthropic', 'Claude', false], ['openai', 'ChatGPT', false]]);
   const log = [];
-  const status = await signInWithClaudeCode(auth, callbacks(log), claudeOpts(new AbortController().signal));
+  const status = await signInJarvisClaude(auth, callbacks(log), claudeOpts(new AbortController().signal));
   assert.equal(status.loggedIn, true);
   const opened = log.filter(([k]) => k === 'open').map(([, u]) => u);
   assert.equal(opened.length, 1, 'the browser opens once');
@@ -59,15 +60,15 @@ const callbacks = (log) => ({ onOpenUrl: (u) => log.push(['open', u]), onStatus:
 
 // ---- CP-13 Claude sign-in, failure: the CLI refuses, the error says why, and nothing is saved; a cancel stops it.
 {
-  await auth.clearClaudeCodeLogin(); fs.rmSync(process.env.FAKE_CLAUDE_STATE, { force: true });
+  await auth.clearClaudeCodeLogin(); fs.rmSync(process.env.FAKE_CLAUDE_STATE, { force: true }); fs.rmSync(path.join(process.env.JARVIS_DATA_DIR, 'Jarvis', 'Data', 'signin', 'claude-code'), { recursive: true, force: true });
   process.env.FAKE_CLAUDE_MODE = 'deny';
-  await assert.rejects(signInWithClaudeCode(auth, callbacks([]), claudeOpts(new AbortController().signal)), /OAuth access was denied/);
+  await assert.rejects(signInJarvisClaude(auth, callbacks([]), claudeOpts(new AbortController().signal)), /OAuth access was denied/);
   delete process.env.FAKE_CLAUDE_MODE;
   await refresh();
   assert.equal(oauthOn.anthropic, false);
   assert.equal(await auth.hasProviderAuth('anthropic'), false);
   const ac = new AbortController();
-  const p = signInWithClaudeCode(auth, callbacks([]), claudeOpts(ac.signal));
+  const p = signInJarvisClaude(auth, callbacks([]), claudeOpts(ac.signal));
   setTimeout(() => ac.abort(), 100);
   await assert.rejects(p, /cancelled/i);
   assert.equal(await auth.hasClaudeCodeLogin(), false);

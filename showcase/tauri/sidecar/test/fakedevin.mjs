@@ -12,8 +12,8 @@
 // is out of time on a later turn, it hands in that file. 'swe-deaf' writes a file and works on for good: it takes no
 // notice of a cancel and never answers its prompt.
 // The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
-// streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
-// its first prompt.
+// streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatsilent'
+// sends nothing until cancelled; 'swe-chatfail' fails its first prompt.
 // `--version`, `auth status` and `models` answer like the real one; FAKE_DEVIN_SIGNED_OUT=1 makes it signed out.
 // Everything worth checking goes to FAKE_DEVIN_LOG, one JSON object per line.
 import { spawn } from 'node:child_process';
@@ -27,14 +27,20 @@ if (argv[0] === 'auth' && argv[1] === 'status') {
   console.log('Logged in (via Devin).'); process.exit(0);
 }
 if (argv[0] === 'models') {
-  console.log(['Available models (3 families)', '', 'Adaptive (adaptive)',
+  const rows = ['Available models (3 families)', '', 'Adaptive (adaptive)',
     '  adaptive                     Adaptive  [$0.5 / 1M Input]', '',
     'SWE-2.1 (swe-2.1)',
     '  swe-2-1                      SWE-2.1  [262K context, Free]',
     '  swe-2-1-medium               SWE-2.1 Medium  [262K context, Free]',
     '  swe-2-1-high                 SWE-2.1 High  [262K context, Free]', '',
     'Claude Opus 5.5 (claude-opus-5-5)',
-    '  claude-opus-5-5-high         Claude Opus 5.5 High  [200K context, $5 / 1M Input]'].join('\n'));
+    '  claude-opus-5-5-high         Claude Opus 5.5 High  [200K context, $5 / 1M Input]'];
+  if (process.env.FAKE_DEVIN_TEST_MODELS === '1') rows[0] = 'Available models (5 families)', rows.push('',
+    'Test chat slow (swe-chatslow)',
+    '  swe-chatslow                 Test Chat Slow  [64K context, Free]', '',
+    'Test chat silent (swe-chatsilent)',
+    '  swe-chatsilent               Test Chat Silent  [64K context, Free]');
+  console.log(rows.join('\n'));
   process.exit(0);
 }
 const config = argv[argv.indexOf('--config') + 1];
@@ -87,6 +93,19 @@ async function prompt(id, params) {
   // Fails once in all (a marker beside the log), so the Devin started after the failure answers.
   const failed = `${process.env.FAKE_DEVIN_LOG}.failed`;
   if (model === 'swe-chatfail' && !fs.existsSync(failed)) { fs.writeFileSync(failed, ''); out({ id, error: { code: -32603, message: 'Internal error: upstream exploded' } }); return; }
+  if (model === 'swe-chatsilent' && !cancelled) {
+    const t = setInterval(() => {
+      if (!cancelled) return;
+      clearInterval(t);
+      out({ id, result: { stopReason: 'cancelled' } });
+    }, 50);
+    return;
+  }
+  if (text.includes('They just said:') && text.includes('"kind":"answer"|"note"|"interrupt"')) {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"kind":"answer","say":"Side lane heard you."}' } });
+    out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 8 } } });
+    return;
+  }
   if (model === 'swe-chatslow' && !cancelled) {
     const t = setInterval(() => {
       if (!cancelled) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '.' } }); return; }

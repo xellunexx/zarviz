@@ -166,6 +166,14 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
 
   // VoiceStudio: on while picked (it needs no key); local is its last check ({ ok, reason, message, engine, voices, … }).
   let localOn = false, localVoice = null, local = null, studioMode = 'short';
+  // VoiceStudio with no explicit pick for this look: the voice that last produced audio, else the first voice saved
+  // in Jarvis's settings (passed to setLocalVoice). Never the engine's own first voice, which may reorder or change.
+  let localFallback = null, localSavedFallback = null;
+  const effectiveLocalVoice = () => {
+    if (localVoice) return { voice: localVoice, fallback: false };
+    const voice = localFallback ?? localSavedFallback ?? null;
+    return { voice, fallback: !!voice };
+  };
   let lastReq = -Infinity, lastReply = -Infinity; // VoiceStudio: when its last request went out, and its last real reply
   let warmTimer = null, pinging = null; // the keep-warm schedule (null: off); the throwaway request in flight
   // Is VoiceStudio up, with a usable engine selected? Never throws; the answer is kept for the panel.
@@ -231,11 +239,12 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       end() { if (!done) v.end(); },
       abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
     };
+    const pickedVoice = effectiveLocalVoice();
     v = new LocalVoiceImpl({
-      voice: localVoice,
+      voice: pickedVoice.voice,
       onAudio: (pcm, rate) => {
         if (done) return;
-        if (!heard) { heard = true; log('speech_first_audio', { id, provider: 'voicestudio', ms: Date.now() - t0 }); if (local && !local.ok) checkLocal(); } // working again: refresh the panel's status
+        if (!heard) { heard = true; if (pickedVoice.voice) localFallback = pickedVoice.voice; log('speech_first_audio', { id, provider: 'voicestudio', voice: pickedVoice.voice, fallback: pickedVoice.fallback, ms: Date.now() - t0 }); if (local && !local.ok) checkLocal(); } // working again: refresh the panel's status
         emit({ kind: 'speech', id, rate, pcm: Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString('base64') });
       },
       onEnd: () => finish(true),
@@ -247,7 +256,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
         finish();
       },
     });
-    log('speech_start', { id, provider: 'voicestudio', voice: localVoice });
+    log('speech_start', { id, provider: 'voicestudio', voice: pickedVoice.voice, fallback: pickedVoice.fallback });
     v.open?.(); // opening costs a moment: do it while the model thinks
     current = me;
     return me;
@@ -416,9 +425,11 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     setStudioSpeak(m) { if (Object.hasOwn(STUDIO_CAPS, m)) studioMode = m; },
     get studioSpeak() { return studioMode; },
     stopWarm,
-    // The VoiceStudio voice (a saved profile id; null: the engine's default voice).
-    setLocalVoice(v) { localVoice = typeof v === 'string' && v ? v : null; },
-    get localVoice() { return localVoice; },
+    // The VoiceStudio voice (a saved profile id; null: no explicit pick). fallback is Jarvis's first saved voice,
+    // used only after the voice that last produced audio (and never the engine's own first voice).
+    setLocalVoice(v, fallback = null) { localVoice = typeof v === 'string' && v ? v : null; localSavedFallback = typeof fallback === 'string' && fallback ? fallback : null; },
+    get localVoice() { return effectiveLocalVoice().voice; },
+    get localVoiceInfo() { return effectiveLocalVoice(); },
     get local() { return local; },
     checkLocal,
     get ready() { return beats.size + beatPhrases.filter((p) => !beats.has(p) && shipped()?.has(p)).length; },

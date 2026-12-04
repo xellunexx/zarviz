@@ -6,7 +6,7 @@
 //   - an instruction for the job is noted and handed to it;
 //   - anything that would interrupt asks the operator first, and "queue it" is the answer when nobody chooses.
 // With no side model, or an answer that can't be read, the request simply waits its turn. Typed text is the other
-// lane (sidekick.mjs): a deliberate command, which may interrupt, and what it interrupts is kept (inflight.mjs).
+// lane too: typed text goes through the same decisions, and only a trusted Interrupt now press may cut a job.
 // Tested in test/sidelane.test.mjs.
 
 const KINDS = ['answer', 'note', 'interrupt'];
@@ -56,7 +56,7 @@ const QUEUED = "I'm still on the current job. I've queued that for as soon as it
  * choose({ heard, question }) → 'queue' | 'interrupt' | 'drop'. enqueue(text, { interrupt, byVoice, ...extra }).
  */
 export function createSideLane({ userName = 'the user', ask, job, tell, note, choose, enqueue, log = () => {} }) {
-  const queue = (text, extra, interrupt) => enqueue(text, { ...extra, interrupt, byVoice: true });
+  const queue = (text, extra, interrupt) => enqueue(text, { ...extra, interrupt, byVoice: extra.byVoice !== false });
   return {
     /** Something was said while a job runs. extra: what rode along (a picture, marks). → what became of it. */
     async heard(said, extra = {}) {

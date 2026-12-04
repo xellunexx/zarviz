@@ -194,7 +194,7 @@ assert.match(side, /const model = devinChatModel\(routed\?\.slot \?\? 'default'\
 assert.match(side, /devinModel: \(m, slot\) => devinVariant\(devinModels\(devinState\), m, devinLevelFor\(slot, m\)\)/, 'an agent on Devin (picked or fallen back to) runs at its slot\'s effort (agents.mjs cliRoute)');
 assert.match(side, /return setting === 'off' \? null : resolveEffort\(setting, levels, devinAuto\(devinModels\(devinState\), model\)\);/);
 assert.match(side, /if \(provider === DEVIN_PROVIDER\) return devinLevels\(devinModels\(devinState\), model\);/, 'its levels come from the list Devin gives');
-assert.match(side, /if \(p !== DEVIN_PROVIDER\) jobs\.push\(auth\.hasProviderAuth/, 'gg-core\'s sign-ins don\'t overwrite Devin\'s');
+assert.match(side, /if \(p !== DEVIN_PROVIDER\) jobs\.push\(\(p === 'anthropic' \? jarvisAnthropicAuth\(auth\) : auth\.hasProviderAuth/, 'gg-core\'s sign-ins don\'t overwrite Devin\'s, and a foreign Claude marker doesn\'t overwrite Jarvis\'s');
 assert.match(side, /signedIn\.set\(DEVIN_PROVIDER, !!devinState\.ok\)/);
 assert.match(side, /registerRuntimeModels\(devinModelInfos\(devinModels\(st\)\)\)/);
 assert.match(side, /m\.type === 'ob_devin'/);

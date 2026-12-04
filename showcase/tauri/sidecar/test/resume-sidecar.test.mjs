@@ -4,8 +4,8 @@
 //   - An answer that is not a real press (not trusted) changes nothing: the request stays on record.
 //   - "Not now" keeps it for the launch after; "Discard" takes it off the record.
 // Before this, nothing was on record: a job cut off by a crash or a close was simply gone.
-// Also: the sidecar's source no longer aborts the running request when the talk keys are pressed, and spoken text is
-// never queued as an interruption. No network, no real keys. Run: npm test
+// Also: the sidecar's source no longer aborts the running request when the talk keys are pressed, and neither spoken
+// nor typed text is queued as an interruption by itself. No network, no real keys. Run: npm test
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -103,7 +103,8 @@ try {
   assert.ok(!/state === 'listening'\) \{ interruptQuietly/.test(src), 'pressing the talk keys no longer aborts the running request');
   assert.ok(!/byVoice: true[^\n]*interrupt: true|interrupt: true[^\n]*byVoice: true/.test(src), 'spoken text is never queued as an interruption');
   assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(busy && currentJob\) return sideLane\.heard\(/, 'while a job runs, what is said goes to the side lane');
-  assert.match(src, /if \(text\?\.trim\(\)\) enqueue\(text\.trim\(\), \{ interrupt: true \}\);/, 'typed text may interrupt');
-  assert.match(src, /stoppedBy === 'new request'\) inflight\.preempt\(\); else inflight\.end\(\);/, 'what typed text interrupts is kept on record');
+  assert.match(src, /if \(busy && currentJob\) void sideLane\.heard\(clean, \{ byVoice: false \}\)/, 'while a job runs, typed text goes to the same side lane as speech');
+  assert.doesNotMatch(src, /enqueue\(clean, \{ interrupt: true/, 'typed text never aborts the running job by itself');
+  assert.match(src, /stoppedBy === 'new request'\) inflight\.preempt\(\); else inflight\.end\(\);/, 'what a trusted interrupt cuts is kept on record');
   console.log('two lanes wiring tests: passed');
 }

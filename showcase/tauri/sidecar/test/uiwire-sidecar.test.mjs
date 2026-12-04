@@ -47,7 +47,7 @@ try {
     const s = start();
     s.send({ type: 'ui_ready' });
     await until(() => s.prefs().length >= 1, 'the settings on load', s);
-    assert.deepEqual(s.prefs()[0], { kind: 'ui_prefs', opacity: 1, showThoughts: false });
+    assert.deepEqual(s.prefs()[0], { kind: 'ui_prefs', opacity: 1, showThoughts: false, showActivity: true });
 
     // The thought-process toggle in the overlay: told back at once, and saved.
     s.send({ type: 'set_thoughts', on: true });
@@ -68,7 +68,7 @@ try {
     const s = start();
     s.send({ type: 'ui_ready' });
     await until(() => s.prefs().length >= 1, 'the settings after a restart', s);
-    assert.deepEqual(s.prefs()[0], { kind: 'ui_prefs', opacity: 0.6, showThoughts: true }, 'both survive a restart');
+    assert.deepEqual(s.prefs()[0], { kind: 'ui_prefs', opacity: 0.6, showThoughts: true, showActivity: true }, 'both survive a restart');
 
     // The panel's toggle (General page) flips the same setting through the same path.
     s.send({ type: 'menu', id: 'thoughts' });

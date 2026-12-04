@@ -1,12 +1,12 @@
 // Sidekick brain: a gg-agent Agent with tools whose calls drive the sidekick's animations.
 // Talks to the Tauri shell over stdio, one JSON object per line. stdout is the protocol, so all
-// logging goes to stderr. Auth is GG Coder's ~/.gg/auth.json, shared with the app and CLI.
+// logging goes to stderr. Most auth is GG Coder's ~/.gg/auth.json; Claude's credential is Jarvis-owned (claudeauth.mjs).
 //
 // in:  {type:'menu', id} {type:'answer', id, text} {type:'ui_ready'}
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { pickMain, savedMain } from './mainmodel.mjs';
-import { applyEnvKeys, envNamesWithValue, keySlots } from './envkeys.mjs';
+import { applyEnvKeys, envName, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
@@ -20,12 +20,11 @@ import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
-import { agentEvents, stallWatch } from './agentstream.mjs';
+import { agentEvents, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
-  AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, claudeCodeEnv, dualAuthProvider, ensureClaudeCodeBinary, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
-  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, resolveClaudeCodeBinary, revokeChatGPTSignIn, signInWithClaudeCode,
-  signOutOfClaudeCode, storageKeyProvider,
+  AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
+  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, revokeChatGPTSignIn, storageKeyProvider,
 } from '@kenkaiiii/gg-core';
 import { execFile, execFileSync, fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -79,8 +78,10 @@ import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
 import { createLanes } from './lanes.mjs';
 import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
+import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
+import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
 import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
@@ -128,11 +129,11 @@ const BRAIN_NAME = brainName(accountNames({ user: (() => { try { return os.userI
 const WORKDIR = JARVIS_DIR;
 try { mkdirSync(WORKDIR, { recursive: true }); } catch (e) { console.error(`[workdir] couldn't make ${WORKDIR}: ${e.message}`); }
 // Settings, sessions, memory and logs are in ~/Jarvis/Data (datadir.mjs; JARVIS_DATA_DIR moves it for tests and
-// benchmarks); sign-in stays in ~/.gg.
+// benchmarks); Claude's sign-in is Jarvis-owned there too, other auth stays in ~/.gg.
 // The only sign-ins: Claude runs through Claude Code (downloaded once, about 140 MB; it keeps the token, auth.json
 // a marker), ChatGPT is Continue with ChatGPT. Everything else, Kimi, Grok and Gemini included, takes an API key.
 const OAUTH = {
-  anthropic: (cb, signal) => signInWithClaudeCode(auth, cb, { signal }),
+  anthropic: (cb, signal) => signInJarvisClaude(auth, cb, { signal }),
   // The current sign-in's ID token skips OpenAI's account picker.
   openai: async (cb, signal) => { const previous = await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null); return loginChatGPT(cb, { ...(previous ? { previous } : {}), signal }); },
 };
@@ -208,6 +209,7 @@ const geminiVoice = () => config.geminiVoices?.[config.look] ?? GEMINI_LOOK_VOIC
 const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_LOOK_VOICES[config.look] ?? MS_DEFAULT_VOICE;
 const elVoice = () => config.elevenlabsVoices?.[config.look] ?? EL_DEFAULT_VOICE;
 const studioVoice = () => config.studioVoices?.[config.look] ?? null;
+const firstStudioVoice = () => Object.values(config.studioVoices ?? {}).find((v) => typeof v === 'string' && v) ?? null;
 // Its name is its look's: JARVIS, GlayOS, Ultren, Sarah, Adrian or Rita X. Jarvis is the app.
 const lookName = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[1];
 // What each says when it's picked, in its own voice (Settings and the setup guide show the same words).
@@ -373,7 +375,7 @@ async function syncGeminiVoiceKey() {
 function aimSpeaker(id) {
   speech.setProvider(id);
   speech.setStudioSpeak?.(config.studioSpeak); // how much VoiceStudio says out loud
-  if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
+  if (TTS[id]?.local) speech.setLocalVoice(studioVoice(), firstStudioVoice());
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
   else if (id === 'microsoft') speech.setVoice(msVoice());
   else if (id === 'elevenlabs') { speech.setVoice(elVoice()); speech.setModel(config.elevenlabsModel); }
@@ -544,14 +546,22 @@ async function envKeys() {
     if ((r.applied.length || r.unknown.length || r.created) && sig !== envSeen) { envSeen = sig; logLine('env_keys', r); }
   } catch (e) { logLine('env_keys', { error: String(e?.message ?? e).slice(0, 160) }); }
 }
+const envMs = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const modelWaitAmberMs = () => envMs('JARVIS_MODEL_WAIT_AMBER_MS', MODEL_WAIT_AMBER_MS);
+const modelWaitSpeakMs = () => envMs('JARVIS_MODEL_WAIT_SPEAK_MS', MODEL_WAIT_SPEAK_MS);
+const modelAbortMs = () => envMs('JARVIS_MODEL_ABORT_MS', MODEL_ABORT_MS);
 async function refreshAuthNow() {
   await envKeys();
+  await repairClaudeMarker(auth);
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
-  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
+  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push((p === 'anthropic' ? jarvisAnthropicAuth(auth) : auth.hasProviderAuth(p).catch(() => false)).then(set(signedIn, p)));
   signedIn.set(DEVIN_PROVIDER, !!devinState.ok); // its own sign-in (devin auth login), checked by refreshDevin
   for (const p of Object.keys(OAUTH)) {
-    const check = p === 'anthropic' ? auth.hasClaudeCodeLogin() : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
+    const check = p === 'anthropic' ? Promise.resolve(inspectClaudeSignin().signedIn) : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
     jobs.push(check.catch(() => false).then(set(oauthOn, p)));
   }
   for (const meta of AUTH_PROVIDERS.filter((x) => x.methods?.includes('apikey'))) {
@@ -561,6 +571,52 @@ async function refreshAuthNow() {
   }
   for (const k of servers().map((x) => `local:${x.id}`)) jobs.push(auth.hasCredentials(k).catch(() => false).then((ok) => { if (ok) storedKeys.add(k); else storedKeys.delete(k); }));
   await Promise.all(jobs);
+}
+// Anthropic's effective sign-in: Jarvis's Claude store first, else an API key. Fingerprints are hashes, never values.
+async function anthropicSigninState() {
+  const cc = inspectClaudeSignin();
+  if (cc.signedIn) return cc;
+  const keys = getAuthStorageKeys('anthropic', config.model ?? undefined);
+  const storageKey = await auth.pickStorageKey(keys).catch(() => null);
+  const creds = storageKey ? await auth.getCredentials(storageKey).catch(() => null) : null;
+  if (!creds?.accessToken) return { signedIn: false, source: 'none', fingerprint: null };
+  const fingerprint = createHash('sha256').update(`api:${storageKey}:${creds.accessToken}`).digest('hex').slice(0, 16);
+  return { signedIn: true, source: envNamesWithValue(ENV_FILE).includes(envName(storageKey)) ? 'jarvis-env' : 'gg-auth', fingerprint };
+}
+const signinSourceName = (source) => source === 'jarvis-env' ? 'the Jarvis .env file' : source === 'gg-auth' ? 'the saved provider keys' : "Jarvis's Claude store";
+async function logStartupSignin() {
+  const state = await anthropicSigninState();
+  const last = lastWorkingSignin('anthropic');
+  const changed = !!last?.fingerprint && state.fingerprint !== last.fingerprint;
+  logLine('sign_in', { provider: 'anthropic', source: state.source, fingerprint: state.fingerprint, changed });
+  activityStream.signIn(state.signedIn ? 'Sign-in checked' : 'No Anthropic sign-in', !state.signedIn);
+  if (!changed) return;
+  const text = state.signedIn ? `The Anthropic sign-in from ${signinSourceName(state.source)} is different from the one that last worked.`
+    : `The Anthropic sign-in that last worked is missing; ${signinSourceName(last.source)} no longer has it.`;
+  setTimeout(() => { try { speakLine(text, 'concerned'); } catch {} }, 1800).unref?.();
+}
+async function noteClaudeSigninWorked() {
+  if (config.provider !== 'anthropic') return;
+  const state = await anthropicSigninState();
+  if (state.signedIn) markSigninWorked('anthropic', state);
+}
+const signinRefusals = new Set();
+function claudeRefusalLine(p) {
+  if (p?.code !== 'E22' || config.provider !== 'anthropic' || agentRoute !== 'claude-code') return null;
+  const state = inspectClaudeSignin();
+  const key = `${p.code}:${state.fingerprint ?? 'none'}`;
+  if (signinRefusals.has(key)) return null;
+  signinRefusals.add(key);
+  return state.signedIn ? "Claude refused the saved sign-in from Jarvis's Claude store." : "Claude's saved sign-in is missing from Jarvis's Claude store.";
+}
+// A warning that must be heard. While a turn already has its voice open it is queued on that voice (no second
+// speech stream); otherwise it gets a short voice of its own.
+function voiceOnly(text, openVoice = null) {
+  try {
+    if (openVoice) { openVoice.say(text); return; }
+    const v = speech.start();
+    if (v) { v.say(text); v.end(); }
+  } catch {}
 }
 // The local servers: Ollama, LM Studio and the ones the user added. Their models are found when they're connected:
 // those that can see and use tools. local.windows: the context Ollama really serves each model with, measured once
@@ -927,12 +983,12 @@ const skillsUsed = new Set(); // skills followed during the request being answer
 // agents manager's hooks reach nothing.
 let lanes = null;
 const agents = createAgents({
-  hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => lanes?.laneFinished(a) },
+  hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => { lanes?.laneFinished(a); agentActivityDone(a); } },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
     ready: () => startupReady,
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords,
+    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, requestTurn: () => requestNo,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
     claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
@@ -1013,7 +1069,7 @@ const trail = {
     const ok = this.steps.filter((s) => s.state === 'ok').length, bad = this.steps.filter((s) => s.state === 'bad').length;
     const head = final ? (bad ? `${ok} DONE · ${bad} SKIPPED` : ok === this.steps.length ? 'ALL DONE' : `${ok} OF ${this.steps.length} DONE`) : 'YOUR REQUEST';
     // Each step's words, then the lanes working on it (the ledger's, lanes.mjs): none wired, nothing added.
-    ui({ kind: 'agent', e: { type: 'trail', steps: this.steps.map(({ text, state, why }, i) => ({ text: `${text}${laneSuffix(i + 1)}`, state, why })), head, final } });
+    ui({ kind: 'agent', e: { type: 'trail', turn: requestNo, steps: this.steps.map(({ text, state, why }, i) => ({ text: `${text}${laneSuffix(i + 1)}`, state, why })), head, final } });
   },
   plan({ steps, now, skipped, lanes: wiring, unwire } = {}) {
     if (steps?.length) { this.steps = steps.slice(0, 8).map((t) => ({ text: String(t).slice(0, 48), state: '' })); this.open.clear(); }
@@ -1242,6 +1298,15 @@ function commitmentsText() {
 // whenever settings change, so switching model or toggling a setting never loses the conversation.
 let agent = null, controller = null, busy = false, quiet = false, running = Promise.resolve();
 const activity = createActivity();
+const activityStream = createActivityStream({
+  send: (e) => ui({ kind: 'activity', e }),
+  log: (e) => logLine('activity', { seq: e.seq, phase: e.phase, state: e.state, text: e.text, ms: e.ms }),
+});
+// send_agent's tool call ends when the lane starts; this row is the lane's real end.
+function agentActivityDone(a) {
+  if (!a || a.turn == null) return;
+  activityStream.agentDone(a.turn, a.title, a.state === 'failed' || a.state === 'stopped', Number.isFinite(a.started) ? (a.ended ?? Date.now()) - a.started : undefined);
+}
 // Rebuild the agent (same conversation) before the next message. Rarely needed now: memory and settings
 // reach the model through the live section, which is refreshed before every call.
 let agentStale = false;
@@ -1258,12 +1323,12 @@ const requestBudget = () => Math.min(config.lite ? LITE_BUDGET : BUDGET_CAP, get
 // Claude Code's session for this conversation, so a rebuilt agent continues it instead of starting over.
 let ccResume = null;
 const claudeCode = claudeCodeInstaller({
-  resolve: () => resolveClaudeCodeBinary(), ensure: () => ensureClaudeCodeBinary(), log: (r) => logLine('claude_code_install', r),
+  resolve: () => resolveJarvisClaudeBinary(), ensure: () => ensureJarvisClaudeBinary(), log: (r) => logLine('claude_code_install', r),
 });
 // The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider).
 async function claudeCodeRoute(provider = config.provider) {
-  if (provider !== 'anthropic' || !(await auth.hasClaudeCodeLogin().catch(() => false))) return null;
-  return { executable: claudeCode.binary(), env: claudeCodeEnv() };
+  if (provider !== 'anthropic' || !inspectClaudeSignin().signedIn) return null;
+  return { executable: claudeCode.binary(), env: jarvisClaudeEnv() };
 }
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
 // Never routes an agent onto the metered Anthropic API (provider=anthropic, route=api); Claude lanes require a
@@ -1651,7 +1716,10 @@ function memorySoon({ wait = false } = {}) {
   if (!n || memoryRunning) return;
   const run = (why) => {
     const before = s.memoryMark?.hash; // a pass that didn't move the mark failed
+    const started = Date.now();
+    activityStream.background('Tidying memory');
     memoryRunning = memoryPass(s, why).finally(() => {
+      activityStream.background('Tidying memory', 'done', Date.now() - started);
       memoryRunning = null;
       memoryFailures = s.memoryMark?.hash === before ? memoryFailures + 1 : 0;
       memorySoon({ wait: true });
@@ -1868,7 +1936,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
-  const retrying = retryInfo?.text === text ? retryInfo : null, retryCount = retrying?.count ?? 0;
+  const retrying = retryInfo && (retryInfo.text === text || retryInfo.requestText === text) ? retryInfo : null, retryCount = retrying?.count ?? 0;
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
@@ -1899,7 +1967,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  let stalled = false, watch = null, learnAfter = false;
+  if (voice && retrying?.requestText) voice.say(retrying.text);
+  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0, stallNotice = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -1928,6 +1997,14 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
     const turn = startRequest();
+    activityTurn = turn;
+    activityTick = setInterval(() => ui({ kind: 'activity_tick', at: Date.now(), turn }), ACTIVITY_TICK_MS);
+    activityTick.unref?.();
+    ui({ kind: 'activity_tick', at: Date.now(), turn });
+    activityStream.heard(turn);
+    activityStream.thinking(turn, modelName(config.model));
+    activityStartedAt = Date.now();
+    if (voice) { activityStream.speaking(turn); speakingOpen = true; }
     logLine('request', { turn, model: config.model, chars: text.length, image: !!image, session: session?.id });
     const use = { t: Date.now(), model: config.model, calls: 0, tools: 0, in: 0, cacheRead: 0, cacheWrite: 0, out: 0 };
     const learn = { ok: 0, bad: 0, saved: false }; // for the skill pass: tools that worked, ones that failed
@@ -1948,7 +2025,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
-    let fresh = false; // the reply that matters is the last turn's text (after any tool calls)
+    let fresh = false, answered = false, thoughtSent = false; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
     const doneWriting = () => { clearTimeout(writing); writing = null; };
     // Nothing back from the model for a long while (a hung connection, Claude Code retrying out of sight): give up
@@ -1969,10 +2046,33 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
     };
     const ctl = controller;
-    watch = stallWatch(STALL_MS, () => { stalled = true; logLine('stalled', { turn, ms: Date.now() - use.t }); ctl.abort(); });
+    watch = modelWatch({
+      amberMs: modelWaitAmberMs(),
+      speakMs: modelWaitSpeakMs(),
+      abortMs: modelAbortMs(),
+      onWaiting: (ms) => {
+        const waiting = ms === modelWaitAmberMs() ? `Still waiting for ${modelName(config.model)} (${Math.round(ms / 1000)} s)` : `No answer from ${modelName(config.model)} for ${ms === MODEL_WAIT_SPEAK_MS ? 'a minute' : `${Math.round(ms / 1000)} seconds`}`;
+        activityStream.stalled(turn, waiting, ms);
+        if (ms === modelWaitSpeakMs()) { say(waiting, 'concerned'); voiceOnly(waiting, voice); }
+      },
+      onStall: () => {
+        stalled = true;
+        const first = retryCount === 0;
+        const notice = first ? `No answer from ${modelName(config.model)} for three minutes. I'm stopping that call and trying once more.`
+          : `No answer from ${modelName(config.model)} after the retry, so I'm stopping.`;
+        logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
+        const willRetry = first && ownRequest;
+        if (willRetry) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
+        activityStream.stalled(turn, notice, Date.now() - use.t);
+        say(notice, 'concerned');
+        stallNotice = willRetry ? null : notice;
+        ctl.abort();
+      },
+    });
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
+        if (!answered) { answered = true; activityStream.answering(turn); }
         const t = echo.push(thoughts.push(e.text));
         if (launched) continue;
         if (hold != null) { hold += t; continue; }
@@ -1998,7 +2098,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
-      else if (e.type === 'thinking_delta') ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      else if (e.type === 'thinking_delta') {
+        if (config.showThoughts && !thoughtSent) { thoughtSent = true; activityStream.thought(turn, e.text); }
+        ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+      }
       // The opening line's last sentence waits for more text before it's spoken; a tool call starting means none is
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
@@ -2019,10 +2122,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
         { const did = activity.start(e.toolCallId, e.name, e.args ?? {}); if (did) { inflight.step(did); panel(); } }
+        activityStream.toolStart(turn, e.toolCallId, e.name, e.args ?? {}, e.name === 'send_agent' ? 'agent' : 'tool');
       } else if (e.type === 'tool_call_end') {
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
         activity.end(e.toolCallId, e.isError); panel();
+        activityStream.toolEnd(turn, e.toolCallId, e.isError, toolNames.get(e.toolCallId) === 'send_agent' ? 'agent' : 'tool');
         logLine(e.isError ? 'tool_error' : 'tool_done', { turn, id: e.toolCallId, ms: e.durationMs, result: String(e.result ?? '').replace(/\s+/g, ' ').slice(0, e.isError ? 1000 : 400) });
         if (e.isError && toolNames.get(e.toolCallId) !== 'plan_steps') trail.error(typeof e.result === 'string' ? e.result : '');
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -2041,7 +2146,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
     if (controller.signal.aborted && !quiet) lastFailed = true;
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
+    if (controller.signal.aborted) { voice?.abort(); if (stallNotice) voiceOnly(stallNotice); } else { spoken?.flush(); voice?.end(); if (voice) { activityStream.spoken(turn, use.t); speakingOpen = false; } }
     trail.end();
     ink.endRequest();
     // Asked by voice and answered with a question: the overlay opens the mic once the reply has been typed and said.
@@ -2051,11 +2156,13 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
     learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
+    if (!stalled && !controller.signal.aborted) { activityStream.done(turn, Date.now() - use.t, use.calls); activityClosed = true; }
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
+    await noteClaudeSigninWorked();
   } catch (err) {
     lastFailed = true;
     hatchOff();
-    if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
+    if (controller.signal.aborted) { voice?.abort(); if (stallNotice) voiceOnly(stallNotice); } else { spoken?.flush(); voice?.end(); }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.
     // The ChatGPT plan ran out while an OpenAI API key is saved too (limits.mjs planOutSwitch): the plan is marked used
@@ -2072,6 +2179,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       logLine('plan_out', { provider: config.provider, model: config.model, until: out.resetsAt ? new Date(out.resetsAt * 1000).toISOString() : 'about 15 min' });
       retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
     }
+    if (stalled && retryCount === 0 && ownRequest && !retryNext) retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
     const lim = out || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
       // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
@@ -2084,12 +2192,25 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (retryNext) ui({ kind: 'agent', e: { type: 'done' } });
     else if (controller.signal.aborted && quiet) ui({ kind: 'agent', e: { type: 'done' } });
     else {
-      const msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : aloud(problem('reply', err, { who: PROVIDER_LABELS[config.provider] }));
+      let msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : null;
+      let refusal = null;
+      if (msg == null) {
+        const p = problem('reply', err, { who: PROVIDER_LABELS[config.provider] });
+        refusal = claudeRefusalLine(p);
+        msg = refusal ?? aloud(p);
+        if (refusal || ['E22', 'E23', 'E24', 'E26'].includes(p.code)) {
+          const line = refusal ?? p.text;
+          activityStream.refused(activityTurn, line);
+          voiceOnly(line);
+        }
+      }
       console.error('prompt failed', err);
       ui({ kind: 'agent', e: { type: 'error', message: msg, speech: voice?.id ?? null } });
     }
   } finally {
     watch?.stop();
+    clearInterval(activityTick); activityTick = null;
+    if (activityTurn && !activityClosed) activityStream.close(activityTurn, { speaking: speakingOpen, ms: activityStartedAt ? Date.now() - activityStartedAt : undefined });
     busy = false; turnVoice = null; turnImage = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at
@@ -2113,8 +2234,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     enqueue(r.text, { image: r.image, note: r.note, byVoice: r.byVoice, listenAfter: r.listenAfter, news: r.news });
   }
 }
-const STALL_MS = 120_000;
-const stallMessage = () => `${PROVIDER_LABELS[config.provider] ?? 'The AI'} stopped answering for two minutes, so I gave up on that one. Ask me again?`;
+const stallMessage = () => `${PROVIDER_LABELS[config.provider] ?? 'The AI'} stopped answering for three minutes, so I gave up on that one. Ask me again?`;
 
 // ---------- asking the user (input bubble in the overlay) ----------
 let askSeq = 0;
@@ -2241,7 +2361,7 @@ async function signOut(provider) {
     if (provider === 'local') { for (const x of servers()) { await auth.removeLocalEndpoint(x.id); forgetLocal(x.id); } local.status.clear(); }
     else {
       // Claude Code here is Jarvis' own copy, so this signs only Jarvis out.
-      if (provider === 'anthropic' && await auth.hasClaudeCodeLogin()) await signOutOfClaudeCode(auth);
+      if (provider === 'anthropic') await signOutJarvisClaude(auth);
       const plan = provider === 'openai' ? await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null) : null;
       for (const k of accountKeys(provider)) await auth.clearCredentials(k);
       if (plan) revokeChatGPTSignIn(plan).catch(() => {});
@@ -2280,7 +2400,7 @@ function setLook(l) {
   else if (tts().id === 'gemini') speech.setVoice(geminiVoice());
   else if (tts().id === 'microsoft') speech.setVoice(msVoice());
   else if (tts().id === 'elevenlabs') speech.setVoice(elVoice());
-  else speech.setLocalVoice(studioVoice());
+  else speech.setLocalVoice(studioVoice(), firstStudioVoice());
   ui({ kind: 'look', look: l }); menu();
   // Spoken only: the picker shows the words. Not over a reply, and a quick run of picks only says the last one.
   if (changed && VOICE_ON() && !busy) {
@@ -2342,15 +2462,15 @@ function setStudioVoice(id) {
   else if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) || id.includes('..') || (known?.length && !known.some((v) => v.id === id))) return;
   if (id === studioVoice()) return;
   config.studioVoices = { ...config.studioVoices, [config.look]: id }; saveConfig(); // this look's
-  speech.setLocalVoice(id);
+  speech.setLocalVoice(id, firstStudioVoice());
   menu(); if (onboarding) obState();
   if (tts().local && VOICE_ON()) speakLine('This is my new voice.');
 }
 // VoiceStudio for the Voice page and the guide: checked yet, ready or why not, its engine, and the voices saved there.
 const studioState = () => {
   const l = speech.local;
-  if (!l) return { checking: true, voice: speech.localVoice };
-  return { ok: !!l.ok, reason: l.reason ?? null, message: l.message ?? null, engine: l.engineName ?? l.engine ?? null, voices: (l.voices ?? []).slice(0, 200).map((v) => ({ id: v.id, name: v.name })), voice: speech.localVoice };
+  if (!l) return { checking: true, voice: speech.localVoice, voiceMeta: speech.localVoiceInfo };
+  return { ok: !!l.ok, reason: l.reason ?? null, message: l.message ?? null, engine: l.engineName ?? l.engine ?? null, voices: (l.voices ?? []).slice(0, 200).map((v) => ({ id: v.id, name: v.name })), voice: speech.localVoice, voiceMeta: speech.localVoiceInfo };
 };
 
 // A Microsoft voice: one from the resource's list (read by the key check), else one in Microsoft's naming.
@@ -2831,7 +2951,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, selfEditSession: selfEditGate.status().session, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null, gameModeNow: gameModeNow({ supported: HANDS_OK, enabled: config.gameSidebar !== false, active: sidebarOn }), thoughts: config.showThoughts === true, opacity: cleanOpacity(config.opacity),
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, selfEditSession: selfEditGate.status().session, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null, gameModeNow: gameModeNow({ supported: HANDS_OK, enabled: config.gameSidebar !== false, active: sidebarOn }), thoughts: config.showThoughts === true, activity: config.showActivity !== false, opacity: cleanOpacity(config.opacity),
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -2979,10 +3099,14 @@ async function typeToAsk({ interrupt = false, value = '' } = {}) {
   const ctl = barAsk = new AbortController();
   const text = await ask({ placeholder: 'Ask me anything…', bar: true, ...(value ? { value } : {}) }, ctl.signal);
   if (barAsk === ctl) barAsk = null;
-  // Typed text is the command lane: sending it is a deliberate act, so it may interrupt what is running, however the
-  // bar was opened. What it interrupts is kept on record and offered back (inflight.mjs, offerResume).
+  // Typed text is the same lane as speech: while a job runs it is answered alongside, noted or queued,
+  // and only a trusted Interrupt now press may cut the job (sidelane.mjs).
   void interrupt;
-  if (text?.trim()) enqueue(text.trim(), { interrupt: true });
+  if (text?.trim()) {
+    const clean = text.trim();
+    if (busy && currentJob) void sideLane.heard(clean, { byVoice: false }).catch((e) => { console.error('side lane', e); enqueue(clean, { interrupt: false, byVoice: false }); });
+    else enqueue(clean, { interrupt: false, byVoice: false });
+  }
 }
 function onWriteTap() {
   if (onboarding) return;
@@ -3343,6 +3467,7 @@ const sideLane = createSideLane({
 // operator is asked, and only they can answer. It is a trusted question (a real press), so Skip Allow prompts never
 // answers it and the model can't; "Not now" keeps everything on record for the next launch.
 let resumeAsking = false, windowsWatched = false;
+const resumeAsked = new Set(); // each cut-off job is offered once per Jarvis process
 async function offerResume(why) {
   if (resumeAsking || onboarding) return;
   // Wait for startup auth & CLI probes (Devin/Codex) so a resumed lane never launches before its CLI is ready.
@@ -3355,6 +3480,9 @@ async function offerResume(why) {
     logLine('resume_ask', { why, turns: turns.length, agents: cut.length });
     // One question per job, so each is decided on its own (one may be worth resuming and another long stale).
     for (const item of [...turns.map((t) => ({ t })), ...cut.map((a) => ({ a }))]) {
+      const key = item.t?.id ?? item.a?.id;
+      if (resumeAsked.has(key)) continue;
+      resumeAsked.add(key);
       const r = await ask({ placeholder: resumeQuestion(item.t ? [item.t] : [], item.a ? [item.a] : []), choices: ['Resume', 'Not now', 'Discard'], choiceValues: ['resume', 'later', 'discard'], trustedOnly: true });
       const pick = r?.trusted === true && ['resume', 'later', 'discard'].includes(r.text) ? r.text : 'later';
       logLine('resume_answer', { why, pick });
@@ -3663,7 +3791,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Game mode as it is right now (the overlay says when its sidebar goes on or off), for the General page.
   else if (m.type === 'sidebar_state') { sidebarOn = m.on === true; if (panelOpen) panel(); }
   // An output box's Cancel and Copy, and the opacity and thought-process settings (uiwire.mjs).
-  else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
+  else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'set_activity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
   else if (m.type === 'agent_stop') {
     const id = String(m.id ?? '');
@@ -3722,6 +3850,7 @@ let retired = (async () => {
 try {
   await retired;
   await refreshAuth();
+  await logStartupSignin();
   // Signed in with Claude, but this version's Claude Code isn't there yet (#101): fetched before the first request.
   if (oauthOn.get('anthropic')) claudeCode.start();
   // Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).
