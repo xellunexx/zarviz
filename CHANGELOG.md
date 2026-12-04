@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Errors: a usage limit is worded as one, with when it resets (after 6978012)
+Measured by the sidecar's tests and by the two real errors from the log run through the old and the new
+`errors.mjs`. Every test file run on its own (Node 26.8.1, from Git Bash): 136 of 137 on the final code; the one that
+fails, `brainsetup-sidecar.test.mjs`, fails the same way on the clean commit. Not yet seen in the real app at the time
+of writing.
+
+#### Fixed
+- **A usage limit put in words Jarvis's message table did not know was "Something went wrong (E20). Ask me
+  again."** Live, 3 and 4 Dec: Claude Code answered "You've hit your weekly limit · resets 7pm (Europe/Sofia)" and
+  Jarvis showed E20 for it 24 times (and the overlay "Couldn't finish"), which says to try again when trying again
+  cannot work until 7 pm. `limits.mjs` took the same text for a limit until 7 pm; `errors.mjs` went by a shorter
+  list of its own (`usage.?limit|quota|rate.?limit|429|too many requests`). Out of credit and a usage limit are now
+  told apart by `limits.mjs`'s lists in both places (`isCreditText`, `isLimitText`, ported from 7f2f3eb on
+  `claude/devin-jarvis-integration-05949a`, which is not merged). A chat that got too long is still worded as that.
+- **The line says when the limit resets, when the error says so.** "Limit reached until 7:00 pm. Pick another
+  model." (or "until tomorrow 3:00 am"), read by `limits.mjs`'s `resetAt` from "resets 7pm", "try again in 20
+  minutes" or a retry-after header. Only today or tomorrow is said (`untilWords` calls every later day "tomorrow");
+  otherwise, and when the error gives no time, the line is the one without a time. Only a well-formed time reaches
+  the line. Before → after on the real text: `E20 Something went wrong (E20). Ask me again.` →
+  `E24 Limit reached until 7:00 pm. Pick another model.`
+- **Claude Code's "There's an issue with the selected model (claude-fable-5-2-fast). It may not exist or you may not
+  have access to it." was E20 too** (3 times on 3 Dec). "may not exist" is now in both lists: worded "That model
+  isn't available. Pick another one." (E26), and taken by `limits.mjs` for a model gone from the account.
+
+#### Tests
+- `errors.test.mjs`: the real lines with a fixed clock; every wording `limits.mjs` takes for the user's quota is
+  worded as a limit or as out of credit (never E20); every line with and without a reset time (including the longest,
+  "tomorrow 12:00 pm") fits in 60 characters; a time from the caller is not taken. `limits.test.mjs`: Claude Code's
+  missing-model line. Seven deliberate breakages of the new code (one per new piece) each fail a test.
+
+#### Not done
+- Jarvis still sends every request to the limited model, and its chat-compaction and memory calls with it, while
+  no backup model is set: `sidekick.mjs` checks for a limit only when backups are on. Measured: 24 failed replies,
+  30 compaction and 27 memory calls that hit the same weekly limit between 3 Dec 23:24 and 4 Dec 13:16 UTC.
+- `live.mjs` (Gemini Live voice) keeps a third, Gemini-only list of its own; not touched.
+
 ### Capsule: upright at the side edges, and it remembers where it was left (after f12bcb6)
 Measured on an offline copy of the overlay page driven in a browser (1024 x 768), before and after, and by the
 sidecar's tests: `capsule-dock.test.mjs` (new) and `notch.test.mjs` pass on the final code; every test file run on its

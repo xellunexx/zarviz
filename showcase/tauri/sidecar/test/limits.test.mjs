@@ -21,6 +21,8 @@ assert.equal(limitFrom(err('Request failed', { status: 401 }), now).kind, 'auth'
 assert.equal(limitFrom(err('Invalid API key provided'), now).kind, 'auth');
 assert.equal(limitFrom(err('The token has expired, sign in again'), now).kind, 'auth');
 assert.equal(limitFrom(err('model_not_found: no such model'), now).kind, 'missing');
+// Claude Code's own words for a model it won't run (live, 3 Dec 2026).
+assert.equal(limitFrom(err("There's an issue with the selected model (claude-fable-5-2-fast). It may not exist or you may not have access to it."), now).kind, 'missing');
 assert.equal(limitFrom(err('Request failed', { status: 404 }), now).kind, 'missing');
 assert.equal(limitFrom(err('connect ECONNREFUSED 127.0.0.1:11434'), now).kind, 'down');
 assert.equal(limitFrom(err('fetch failed', { cause: err('getaddrinfo ENOTFOUND api.example.com') }), now).kind, 'down');

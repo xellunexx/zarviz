@@ -2,6 +2,7 @@
 // what happened and what to do. The raw error never reaches the screen: it goes to the activity log and to Copy
 // details. Causes Jarvis doesn't recognise keep their area's code in the line, so a report can be traced.
 import { redact } from './diagnostics.mjs';
+import { isCreditText, isLimitText, resetAt, untilWords } from './limits.mjs';
 
 /** The longest a line may be. */
 export const MAX_LINE = 60;
@@ -12,6 +13,9 @@ export const GUIDE_LINKED = 41;
 
 const NET = /fetch failed|network|ENOTFOUND|EAI_AGAIN|ECONNRE(?:SET|FUSED)|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR|socket hang up|timed? ?out|error sending request|dns error|connection (?:refused|reset|closed)/i;
 const DISK_FULL = /ENOSPC|no space left|os error 28|disk full|not enough (?:disk )?space/i;
+// A chat that got too long. And what this table always took for a usage limit, whatever else the text says.
+const TOO_LONG = /context.{0,20}(?:length|window)|prompt is too long|too many tokens|maximum context|exceeds the available context/i;
+const OWN_LIMIT = /usage.?limit|quota|rate.?limit|\b429\b|too many requests/i;
 const NO_ACCESS = /EACCES|EPERM|EROFS|permission denied|operation not permitted|read-only|os error (?:13|30)\b/i;
 
 // Each cause: [code, how to spot it (in the error's summary, or from the error itself), the line, offer Copy details].
@@ -40,10 +44,17 @@ const AREAS = {
     known: [
       ['E21', /Claude Code is updating/i, () => 'Claude Code is updating. Ask me again in a minute.'],
       ['E22', /not logged in|NotLoggedIn|\b401\b|unauthori[sz]ed|invalid_grant|token refresh failed|authentication_error|(?:invalid|incorrect).{0,6}api.?key/i, (c) => `My ${c.who} login stopped working. Sign in again.`, false, 'model'],
-      ['E23', /insufficient_quota|credit balance|billing|payment required|\b402\b/i, () => 'This account is out of credit. Top up or switch model.', false, 'model'],
-      ['E24', /usage.?limit|quota|rate.?limit|\b429\b|too many requests/i, () => "I've hit this model's usage limit. Pick another model.", false, 'model'],
-      ['E25', /context.{0,20}(?:length|window)|prompt is too long|too many tokens|maximum context|exceeds the available context/i, () => 'This chat got too long. Start a new one.'],
-      ['E26', /model_not_found|model.{0,40}(?:not found|does not exist|not available|not supported)/i, () => "That model isn't available. Pick another one.", false, 'model'],
+      // Out of credit and a usage limit are told apart by limits.mjs's own lists (isCreditText, isLimitText): the same
+      // ones that decide whether a model is left alone for a while. Before, this table had shorter lists of its own,
+      // and a limit put another way ("You've hit your weekly limit", Claude Code) was "Something went wrong (E20). Ask
+      // me again", which cannot work until the limit resets. A chat that got too long is not a usage limit, however
+      // it is put. When the error says when the limit resets, the line says it too.
+      ['E23', (e, s) => isCreditText(s), () => 'This account is out of credit. Top up or switch model.', false, 'model'],
+      ['E24', (e, s) => OWN_LIMIT.test(s) || (isLimitText(s) && !TOO_LONG.test(s)), (c) => (c.until ? `Limit reached until ${c.until}. Pick another model.` : "I've hit this model's usage limit. Pick another model."), false, 'model'],
+      ['E25', TOO_LONG, () => 'This chat got too long. Start a new one.'],
+      // "may not exist": Claude Code's "There's an issue with the selected model (…). It may not exist or you may not
+      // have access to it." (live, 3 Dec 2026, three times E20).
+      ['E26', /model_not_found|model.{0,40}(?:not found|(?:does|may|might) not exist|not available|not supported)/i, () => "That model isn't available. Pick another one.", false, 'model'],
       // A model on this computer (Ollama, LM Studio) that didn't load or ran out of memory (#107). Before E28: Ollama's
       // "timed out waiting for llama runner to start" isn't the internet.
       ['E2A', /failed to load model|error loading model|model (?:is )?unloaded|no models? (?:are )?loaded|llama runner|requires more system memory|out of (?:video |device )?memory|insufficient memory/i, () => "The model didn't load. Check its app or pick a smaller one.", false, 'model'],
@@ -110,10 +121,20 @@ const upper = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 // A long name would wrap the row: say the line without one.
 const limit = (a, copy) => (!a.guide ? MAX_LINE : copy ? GUIDE_LINKED : GUIDE_LINE);
+// When a limit resets, as untilWords says it ("7:00 pm", "tomorrow 7:00 am"): nothing else reaches a line.
+const WHEN = /^(?:tomorrow )?\d{1,2}:\d{2} [ap]m$/;
 const fitter = (ctx) => {
-  const c = { who: name(ctx.who, 'the AI'), store: name(ctx.store, '') };
-  return (line, max) => { const t = line(c); return upper(t.length <= max ? t : line({ who: 'the AI', store: '' })); };
+  const c = { who: name(ctx.who, 'the AI'), store: name(ctx.store, ''), until: typeof ctx.until === 'string' && WHEN.test(ctx.until) ? ctx.until : '' };
+  return (line, max) => { const t = line(c); return upper(t.length <= max ? t : line({ who: 'the AI', store: '', until: '' })); };
 };
+// When the error says the limit resets ("resets 7pm", "try again in 20 minutes", a retry-after header), in words, or
+// ''. Only today or tomorrow: untilWords calls every later day "tomorrow".
+function untilFrom(err, summary, now) {
+  const at = resetAt(err, summary, now);
+  if (at == null || !(at > now)) return '';
+  const last = new Date(now); last.setDate(last.getDate() + 1); last.setHours(23, 59, 59, 999);
+  return at <= last.getTime() ? untilWords(at, now) : '';
+}
 
 const FIELDS = ['code', 'reason', 'status', 'detail', 'returning', 'retried', 'callbackToExchangeMs'];
 // What went wrong, in full: each error in the chain as "Name: message [fields]", then the stack. Patterns read the
@@ -133,14 +154,15 @@ function describe(err) {
 }
 
 /**
- * The line to show for an error. area: one of AREA_NAMES. ctx: { who: the provider's name, store: where keys are kept }.
+ * The line to show for an error. area: one of AREA_NAMES. ctx: { who: the provider's name, store: where keys are kept,
+ * now: epoch ms (tests) }.
  * Returns { code, text, known, copy, where, raw }: text is one line of at most MAX_LINE characters (fewer where the
- * setup guide shows it) built only from the table above; copy says whether to offer Copy details; raw is the full error, for the log and Copy details.
+ * setup guide shows it) built only from the table above (and a reset time the error gives); copy says whether to offer Copy details; raw is the full error, for the log and Copy details.
  */
 export function explain(area, err, ctx = {}) {
   const a = AREAS[area] ?? AREAS.reply;
   const { summary, raw } = describe(err);
-  const fit = fitter(ctx);
+  const fit = fitter({ ...ctx, until: untilFrom(err, summary, ctx.now ?? Date.now()) });
   for (const [code, spot, line, copy = false, where = null] of a.known) {
     if (typeof spot === 'function' ? spot(err, summary) : spot.test(summary)) return { code, text: fit(line, limit(a, copy)), known: true, copy, where, raw };
   }

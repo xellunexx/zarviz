@@ -5,9 +5,11 @@ import { AREA_NAMES, GUIDE_LINE, GUIDE_LINKED, MAX_LINE, detailsText, everyLine,
 // ---- every line, under every name it might carry: short, one line, plain words
 const NAMES = [undefined, 'ChatGPT', 'Claude', 'OpenAI', 'Anthropic', 'Kimi (Moonshot)', 'Xiaomi (MiMo)', 'Hugging Face', 'A Provider With A Very Long Name Indeed', '{"x":1}\n<b>"hi"</b> 500'];
 const STORES = [undefined, 'Keychain', 'keyring'];
+// When a limit resets, as a line may say it: none, the shortest, the longest untilWords gives, and things that are not one.
+const UNTILS = [undefined, '7:00 pm', 'tomorrow 12:00 pm', 'next week', '{"x":1}', '1:00 pm 500'];
 const allowed = new Set();
-for (const who of NAMES) for (const store of STORES) {
-  for (const { area, code, text, copy, max } of everyLine({ who, store })) {
+for (const who of NAMES) for (const store of STORES) for (const until of UNTILS) {
+  for (const { area, code, text, copy, max } of everyLine({ who, store, until })) {
     const at = `${area} ${code} "${text}"`;
     // The setup guide shows sign-in and key errors on one row, with Copy details beside the ones that have it.
     assert.equal(max, !['sign-in', 'key'].includes(area) ? MAX_LINE : copy ? GUIDE_LINKED : GUIDE_LINE);
@@ -104,6 +106,14 @@ const CASES = [
   ['reply', new Error('500 timed out waiting for llama runner to start - progress 0.00'), 'Local', "The model didn't load. Check its app or pick a smaller one."],
   ['reply', new Error('CUDA error: out of memory'), 'Local', "The model didn't load. Check its app or pick a smaller one."],
   ['reply', new Error('400 the request exceeds the available context size, try increasing it'), 'Local', 'This chat got too long. Start a new one.'],
+  // A usage limit put in words this table's own list did not know (limits.mjs's list did): no reset time in them.
+  ['reply', new Error('Usage limit has been reached for this workspace'), 'OpenAI', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error('RESOURCE_EXHAUSTED: requests per minute'), 'Gemini', "I've hit this model's usage limit. Pick another model."],
+  ['reply', new Error('You are out of credits.'), 'OpenAI', 'This account is out of credit. Top up or switch model.'],
+  // A chat that is too long is still that, however it is put.
+  ['reply', new Error("You've reached the maximum context length for this model"), 'OpenAI', 'This chat got too long. Start a new one.'],
+  // Live, 3 Dec 2026: Claude Code with a "-fast" model it did not take, three times "Something went wrong (E20)".
+  ['reply', new Error("There's an issue with the selected model (claude-fable-5-2-fast). It may not exist or you may not have access to it."), 'Claude', "That model isn't available. Pick another one."],
   ['key', new Error('keychain unavailable'), 'x', "Keychain didn't save the key. Try again.", 'Keychain'],
   ['key', new Error("the keyring didn't answer (Cannot autolaunch D-Bus); a keyring app such as GNOME Keyring or KWallet needs to be running"), 'x', "Keyring didn't save the key. Try again.", 'keyring'],
   ['key', new Error('Windows could not protect the key'), 'x', "The key didn't save safely. Try again."],
@@ -153,6 +163,59 @@ assert.match(detailsText(undefined), /^Jarvis error \? \(\?\)/, 'nothing to repo
 {
   const side = (await import('node:fs')).readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
   assert.deepEqual(side.split('\n').flatMap((l, i) => (/\b(const|let|var)\s+problem\b/.test(l) ? [i + 1] : [])), [], 'nothing in sidekick.mjs hides problem()');
+}
+
+// ---- a usage limit, worded as one, with when it resets when the error says so
+// Live, 3 and 4 Dec 2026: a Claude subscription's weekly limit was "Something went wrong (E20). Ask me again." 24 times
+// in a row; asking again could not work until 7 pm. limits.mjs knew it for a limit (until 7 pm); the words for it here
+// went by a shorter list of their own.
+{
+  const now = new Date(2026, 11, 4, 15, 16).getTime(); // local time, as limits.mjs reads "resets 7pm"
+  const WHEN = [
+    ["You've hit your weekly limit · resets 7pm (Europe/Sofia)", 'Limit reached until 7:00 pm. Pick another model.'],
+    ["You've hit your limit · resets 3am", 'Limit reached until tomorrow 3:00 am. Pick another model.'],
+    ['usage limit reached: try again in 20 minutes', 'Limit reached until 3:36 pm. Pick another model.'],
+    ["You've hit your limit · resets 12pm", 'Limit reached until tomorrow 12:00 pm. Pick another model.'], // the longest
+    // No time in it: the line without one.
+    ['429 Too Many Requests', "I've hit this model's usage limit. Pick another model."],
+    ['Rate limit exceeded', "I've hit this model's usage limit. Pick another model."],
+  ];
+  for (const [said, line] of WHEN) {
+    const p = explain('reply', new Error(said), { who: 'Claude', now });
+    assert.deepEqual([p.code, p.text, p.known, p.where], ['E24', line, true, 'model'], said);
+    assert.ok(p.text.length <= MAX_LINE, `"${p.text}" fits`);
+  }
+  // A retry-after header: the same; and one further off than tomorrow is not called "tomorrow".
+  const hdr = (s) => Object.assign(new Error('429 Too Many Requests'), { headers: { 'retry-after': String(s) } });
+  assert.equal(explain('reply', hdr(600), { now }).text, 'Limit reached until 3:26 pm. Pick another model.');
+  assert.equal(explain('reply', hdr(3 * 86400), { now }).text, "I've hit this model's usage limit. Pick another model.");
+  // A time already past says nothing about when.
+  assert.equal(explain('reply', hdr(-60), { now }).text, "I've hit this model's usage limit. Pick another model.");
+  // Only a usage limit's line carries a time: a reset time in another error changes nothing.
+  assert.equal(explain('reply', new Error('Overloaded, try again in 20 minutes'), { who: 'Claude', now }).text, 'Claude is having trouble right now. Try again soon.');
+  assert.equal(explain('reply', new Error('zxqv, resets 7pm'), { now }).code, 'E20');
+  // The caller cannot put words of its own where the time goes.
+  assert.equal(explain('reply', new Error('Rate limit exceeded'), { now, until: '<b>hi</b>' }).text, "I've hit this model's usage limit. Pick another model.");
+}
+
+// What limits.mjs takes for the user's quota (a limit, or out of credit) is worded as that here, never as "something
+// went wrong": the two go by one list. Each way a platform puts it that limits.mjs is tested with, and a few more.
+// And a model limits.mjs takes for gone from the account is worded as that.
+{
+  const { limitFrom } = await import('../limits.mjs');
+  const SAID = [
+    "You've hit your weekly limit · resets 7pm (Europe/Sofia)", "You've hit your limit · resets 3am", 'usage limit reached: try again in 20 minutes', 'Rate limit exceeded',
+    '429 Too Many Requests', 'You have reached your usage limit', 'Limit has been reached', 'You exceeded your current quota', 'RESOURCE_EXHAUSTED', 'tokens per minute',
+    'Your credit balance is too low to access the Anthropic API', 'insufficient_quota', '402 Payment Required', 'out of credits',
+  ];
+  for (const text of SAID) {
+    const kind = limitFrom(new Error(text))?.kind;
+    assert.ok(kind === 'limit' || kind === 'credit', `limits.mjs takes "${text}" for the user's quota`);
+    assert.equal(explain('reply', new Error(text), { who: 'Claude' }).code, kind === 'credit' ? 'E23' : 'E24', `"${text}" is worded as ${kind === 'credit' ? 'out of credit' : 'a usage limit'}`);
+  }
+  const gone = "There's an issue with the selected model (claude-fable-5-2-fast). It may not exist or you may not have access to it.";
+  assert.equal(limitFrom(new Error(gone))?.kind, 'missing', 'limits.mjs takes it for a model gone from the account');
+  assert.equal(explain('reply', new Error(gone)).code, 'E26');
 }
 
 console.log('errors tests: passed');
