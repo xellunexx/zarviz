@@ -20,7 +20,7 @@ import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
-import { agentEvents, stallWatch } from './agentstream.mjs';
+import { agentEvents, modelWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
   AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
@@ -78,7 +78,7 @@ import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
 import { createLanes } from './lanes.mjs';
 import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
-import { createActivityStream } from './activitystream.mjs';
+import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
 import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
@@ -1948,7 +1948,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  let stalled = false, watch = null, learnAfter = false;
+  let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -1977,6 +1977,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
     const turn = startRequest();
+    activityTurn = turn;
+    activityTick = setInterval(() => ui({ kind: 'activity_tick', at: Date.now(), turn }), ACTIVITY_TICK_MS);
+    activityTick.unref?.();
+    ui({ kind: 'activity_tick', at: Date.now(), turn });
     activityStream.heard(turn);
     activityStream.thinking(turn, modelName(config.model));
     if (voice) activityStream.speaking(turn);
@@ -2021,7 +2025,27 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
     };
     const ctl = controller;
-    watch = stallWatch(STALL_MS, () => { stalled = true; logLine('stalled', { turn, ms: Date.now() - use.t }); ctl.abort(); });
+    watch = modelWatch({
+      amberMs: MODEL_WAIT_AMBER_MS,
+      speakMs: MODEL_WAIT_SPEAK_MS,
+      abortMs: MODEL_ABORT_MS,
+      onWaiting: (ms) => {
+        const waiting = ms === MODEL_WAIT_AMBER_MS ? `Still waiting for ${modelName(config.model)} (20 s)` : `No answer from ${modelName(config.model)} for a minute`;
+        activityStream.stalled(turn, waiting, ms);
+        if (ms === MODEL_WAIT_SPEAK_MS) { say(waiting, 'concerned'); voiceOnly(waiting); }
+      },
+      onStall: () => {
+        stalled = true;
+        const first = retryCount === 0;
+        const text = first ? `No answer from ${modelName(config.model)} for three minutes. I'm stopping that call and trying once more.`
+          : `No answer from ${modelName(config.model)} after the retry, so I'm stopping.`;
+        logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
+        if (first && ownRequest) retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
+        activityStream.stalled(turn, text, Date.now() - use.t);
+        say(text, 'concerned'); voiceOnly(text);
+        ctl.abort();
+      },
+    });
     for await (const e of agentEvents(agent.prompt(content))) {
       watch.event(e);
       if (e.type === 'text_delta') {
@@ -2132,6 +2156,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       logLine('plan_out', { provider: config.provider, model: config.model, until: out.resetsAt ? new Date(out.resetsAt * 1000).toISOString() : 'about 15 min' });
       retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
     }
+    if (stalled && retryCount === 0 && ownRequest && !retryNext) retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
     const lim = out || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
       // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
@@ -2150,13 +2175,18 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         const p = problem('reply', err, { who: PROVIDER_LABELS[config.provider] });
         refusal = claudeRefusalLine(p);
         msg = refusal ?? aloud(p);
+        if (refusal || ['E22', 'E23', 'E24', 'E26'].includes(p.code)) {
+          const line = refusal ?? p.text;
+          activityStream.refused(activityTurn, line);
+          voiceOnly(line);
+        }
       }
       console.error('prompt failed', err);
       ui({ kind: 'agent', e: { type: 'error', message: msg, speech: voice?.id ?? null } });
-      if (refusal) voiceOnly(refusal);
     }
   } finally {
     watch?.stop();
+    clearInterval(activityTick); activityTick = null;
     busy = false; turnVoice = null; turnImage = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at
@@ -2180,8 +2210,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     enqueue(r.text, { image: r.image, note: r.note, byVoice: r.byVoice, listenAfter: r.listenAfter, news: r.news });
   }
 }
-const STALL_MS = 120_000;
-const stallMessage = () => `${PROVIDER_LABELS[config.provider] ?? 'The AI'} stopped answering for two minutes, so I gave up on that one. Ask me again?`;
+const stallMessage = () => `${PROVIDER_LABELS[config.provider] ?? 'The AI'} stopped answering for three minutes, so I gave up on that one. Ask me again?`;
 
 // ---------- asking the user (input bubble in the overlay) ----------
 let askSeq = 0;
