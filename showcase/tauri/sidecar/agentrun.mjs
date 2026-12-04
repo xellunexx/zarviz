@@ -45,11 +45,22 @@ function steer(text) {
   if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: t });
   else queued.push(t);
 }
+// What the manager says about the run's budget (agents.mjs budgetText: "nearly used"): its words, not the user's.
+// It goes the way a steer goes. The API route takes it mid-run. Claude Code, Codex and Devin have no mid-run
+// steering, so there it waits until their current turn ends (run() below), which can be too late for a warning.
+const notes = [];
+function budget(m) {
+  const text = String(m.text ?? '').slice(0, 1000);
+  if (!text) return;
+  if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: text });
+  else notes.push(text);
+}
 
 process.on('message', (m) => {
   if (m?.t === 'start' && !started) { started = true; run(m).catch((e) => end(false, String(e?.message ?? e).slice(0, 300))); }
   else if (m?.t === 'reply') { const r = waiting.get(m.id); waiting.delete(m.id); r?.(m.value ?? null); }
   else if (m?.t === 'steer' && typeof m.text === 'string') steer(m.text.slice(0, 4000));
+  else if (m?.t === 'budget') budget(m);
   else if (m?.t === 'allow') allow = !!m.on;
 });
 
@@ -197,8 +208,10 @@ async function run({ agent: a, model: md, content }) {
     }
   };
   await once(content);
-  // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn.
-  while (queued.length && !outOfTurns) await once(queued.splice(0).join('\n'));
+  // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn. A budget note that
+  // waited is said with it, unless the result is already in: then there is nothing left to hand in, and it is dropped.
+  const waitingWords = () => { const w = queued.splice(0), n = notes.splice(0); return result ? w : [...w, ...n]; };
+  for (let w; !outOfTurns && (w = waitingWords()).length;) await once(w.join('\n'));
   // Claude Code that ended without finish: its last words are the result, rather than another (billed) turn.
   if (!result && route === 'claude-own') {
     const r = textResult(lastText(agent.getMessages?.() ?? []));

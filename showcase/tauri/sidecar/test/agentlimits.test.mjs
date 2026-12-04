@@ -17,7 +17,7 @@ process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
 process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
 process.env.FAKE_STEP_MS = '15';
-const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, createAgents } = await import('../agents.mjs');
+const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, budgetText, createAgents } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const MIN = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -124,6 +124,49 @@ for (const [saved, turns, mins, said] of [[{ turns: 40, minutes: 90 }, 40, 90, '
   assert.deepEqual(c.signals, ['SIGTERM']);
   await d.closed(a);
   assert.equal(d.mgr.get(a.id).reason, 'Took longer than 2 hours');
+  assert.deepEqual(d.budgets(c), [], 'and no word about a budget before it: a Claude Code run is as it was');
+  d.mgr.stopAll();
+}
+
+// ---- 3. A warning before the limit: once at 85 percent of the turns, once 5 minutes before the time is up
+for (const [saved, turns, at] of [[undefined, 250, 213], [{ turns: 40 }, 40, 34], [{ turns: 10 }, 10, 9], [{ turns: 60 }, 60, 51]]) {
+  const d = manager({ saved });
+  const a = await d.mgr.start({ type: 'researcher', title: 'Warned', brief: 'x' });
+  const c = d.children[0];
+  d.turns(c, at - 1);
+  assert.deepEqual(d.budgets(c), [], `${at - 1} of ${turns} turns: nothing is said yet`);
+  d.turns(c, 1);
+  assert.deepEqual(d.budgets(c), [{ t: 'budget', text: budgetText('warn-turns', { used: at, turns }) }], `said at turn ${at} of ${turns}`);
+  assert.equal(d.budgets(c)[0].text, `(Budget: you have used ${at} of this run's ${turns} turns. Start no new work: write down what you have in your files and call finish in the next few turns.)`);
+  d.turns(c, turns - at);
+  assert.equal(d.budgets(c).length, 1, 'said once');
+  assert.deepEqual(d.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => [v.id, v.kind, v.turns]), [[a.id, 'warn-turns', at]], 'and logged');
+  d.mgr.stopAll();
+}
+for (const [saved, mins, said] of [[undefined, 120, '2 hours'], [{ minutes: 90 }, 90, '90 minutes'], [{ minutes: 10 }, 10, '10 minutes']]) {
+  const d = manager({ saved });
+  const a = await d.mgr.start({ type: 'maker', title: 'Warned', brief: 'x' });
+  const c = d.children[0];
+  d.work(c, (mins - 5) * MIN - 1000);
+  assert.deepEqual(d.budgets(c), [], 'more than 5 minutes left: nothing is said yet');
+  d.work(c, 1000);
+  assert.deepEqual(d.budgets(c), [{ t: 'budget', text: budgetText('warn-time', { left: 5, limit: said }) }], `said 5 minutes before the ${mins}`);
+  assert.equal(d.budgets(c)[0].text, `(Budget: about 5 minutes of this run's ${said} are left. Start no new work: write down what you have in your files and call finish now.)`);
+  d.work(c, MIN); d.work(c, MIN);
+  assert.equal(d.budgets(c).length, 1, 'said once');
+  assert.deepEqual(d.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => [v.id, v.kind]), [[a.id, 'warn-time']]);
+  assert.deepEqual(c.signals, [], 'a warning stops nothing');
+  d.mgr.stopAll();
+}
+{
+  // Waiting for a yes is not work time: a long wait brings no warning.
+  const d = manager();
+  await d.mgr.start({ type: 'maker', title: 'Waiting', brief: 'x' });
+  const c = d.children[0];
+  d.work(c, 100 * MIN);
+  c.emit('message', { t: 'ask', id: 1, question: 'Run it?' });
+  d.work(c, 3 * 60 * MIN);
+  assert.deepEqual([d.budgets(c), c.signals], [[], []]);
   d.mgr.stopAll();
 }
 
@@ -195,6 +238,50 @@ function live({ saved, route = 'api' } = {}) {
   fs.writeFileSync(path.join(r.a.dir, 'work', 'stop'), '');
   assert.equal((await r.end).type, 'done');
   assert.ok(r.said()[0].system.includes('This run has a budget: 250 turns (each reply of yours is one turn) and 120 minutes of work.'));
+  x.mgr.stopAll();
+}
+{
+  // The warning reaches a working model mid-run (the API route's steering), in the manager's words, and one that
+  // heeds it hands in with turns to spare: done, where it used to run into the cap.
+  const x = live({ saved: { turns: 20, minutes: 10 } });
+  const r = await x.run('heed', 'Heeds the warning');
+  const end = await r.end;
+  assert.deepEqual(r.said().filter((l) => l.steer).map((l) => l.steer), [budgetText('warn-turns', { used: 17, turns: 20 })], 'steered once, at turn 17 of 20');
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.match(end.agent.result.outcome, /^Handed in \d+ parts; the rest is not done\.$/);
+  assert.ok(end.agent.result.files.length >= 16, 'what it wrote is handed in');
+  assert.equal(r.said().filter((l) => l.prompt).length, 1, 'one prompt: the warning came in while it worked');
+  x.mgr.stopAll();
+}
+{
+  // Routes with no mid-run steering (Claude Code, Codex, Devin): the warning waits for the current turn to end and is
+  // said then, as the next message. Here the time warning, to a model that stops without finish.
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const r = await x.run('pause', 'Told between turns');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 5 * MIN + 1000);
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['warn-time']);
+  await sleep(200); // the note has reached the worker
+  fs.writeFileSync(path.join(r.a.dir, 'work', 'stop'), '');
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.deepEqual(r.said().filter((l) => l.steer), [], 'nothing could be said mid-run');
+  assert.deepEqual(r.said().filter((l) => l.prompt).map((l) => l.prompt).slice(1), [budgetText('warn-time', { left: 5, limit: '10 minutes' })], 'said when its turn ended');
+  x.mgr.stopAll();
+}
+{
+  // The same wait, but the model hands in by itself before the note can be said: the note is dropped, not sent as
+  // one more prompt to an agent that is done.
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  const r = await x.run('wrap', 'Done before the note');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  await x.work(r.a, 5 * MIN + 1000);
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['warn-time']);
+  await sleep(200);
+  fs.writeFileSync(path.join(r.a.dir, 'work', 'stop'), '');
+  const end = await r.end;
+  assert.equal(end.type, 'done', end.agent.reason);
+  assert.equal(r.said().filter((l) => l.prompt).length, 1, 'no second prompt');
   x.mgr.stopAll();
 }
 

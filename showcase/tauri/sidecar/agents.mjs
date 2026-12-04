@@ -346,7 +346,24 @@ export function agentBudget(saved) {
   return out;
 }
 
-const LIMITS = { running: 3, local: 1, workMs: AGENT_BUDGET.minutes * 60_000, turns: AGENT_BUDGET.turns, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000 };
+const LIMITS = {
+  running: 3, local: 1, workMs: AGENT_BUDGET.minutes * 60_000, turns: AGENT_BUDGET.turns, beatMs: 60_000, stuckMs: 3 * 60_000, killMs: 3000,
+  // One of Jarvis's own agents is warned once when this share of its turns is used, and once this long before its
+  // time is up, while it can still act on it.
+  warnPct: 85, warnMs: 5 * 60_000,
+};
+// The warning is for Jarvis's own agents. A Claude Code run keeps what it had: its limits, and no word before them.
+const budgeted = (a) => a?.type !== 'claude_code';
+/**
+ * What an agent is told about its budget while it works. The manager sends it and the worker passes it on
+ * (agentrun.mjs), in the manager's words, not the user's. warn-turns { used, turns }; warn-time { left: minutes,
+ * limit: the whole time in words }.
+ */
+export function budgetText(kind, { used, turns, left, limit } = {}) {
+  if (kind === 'warn-turns') return `(Budget: you have used ${used} of this run's ${turns} turns. Start no new work: write down what you have in your files and call finish in the next few turns.)`;
+  if (kind === 'warn-time') return `(Budget: about ${left} minutes of this run's ${limit} are left. Start no new work: write down what you have in your files and call finish now.)`;
+  return '';
+}
 // A Claude Code run: its own turns (no cap of ours), a build or test reports only when it ends, and coding takes longer.
 const CLAUDE_CODE_LIMITS = { ...LIMITS, workMs: 2 * 3600_000, turns: Infinity, stuckMs: 15 * 60_000 };
 // A run's own limits: the budget it was started with (a.budget), so a change of the setting never moves a run that
@@ -605,7 +622,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function spawn(a, startMsg) {
     const child = fork(runner, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced', env: { ...process.env, JARVIS_AGENT: a.id } });
-    const p = { child, beat: now(), event: now(), end: null, stopping: null, kill: null };
+    const p = { child, beat: now(), event: now(), end: null, stopping: null, kill: null, warned: { turns: false, time: false } };
     procs.set(a.id, p);
     for (const s of [child.stdout, child.stderr]) s?.on('data', (d) => process.stderr.write(`[agent ${a.id}] ${d}`));
     child.on('message', (m) => onMessage(a, p, m));
@@ -614,6 +631,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     child.on('close', (code, signal) => finish(a, p, code, signal));
     child.send(startMsg);
   }
+
+  // A word to a working agent about its budget (budgetText above); logged, so how often it is said can be measured.
+  const tellBudget = (a, p, kind, facts, extra = {}) => {
+    try { if (p.child.connected) p.child.send({ t: 'budget', text: budgetText(kind, facts), ...extra }); } catch {}
+    log('agent_budget', { id: a.id, kind, turns: a.turns, ms: pub(a).workMs });
+  };
 
   function onMessage(a, p, m) {
     if (!m || typeof m !== 'object') return;
@@ -628,7 +651,10 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     }
     else if (m.t === 'turn') {
       p.event = now(); a.lastEventAt = p.event; a.turns++; a.tokens.in += m.usage?.in ?? 0; a.tokens.out += m.usage?.out ?? 0;
-      if (a.turns > limitsOf(a).turns) stop(a.id, { state: 'failed', reason: `Used all its ${limitsOf(a).turns} turns` });
+      const L = limitsOf(a);
+      if (a.turns > L.turns) stop(a.id, { state: 'failed', reason: `Used all its ${L.turns} turns` });
+      // Nearly out of turns: said once, while there are turns left to act on it.
+      else if (budgeted(a) && !p.warned.turns && a.turns >= Math.ceil((L.turns * L.warnPct) / 100) && a.turns < L.turns) { p.warned.turns = true; tellBudget(a, p, 'warn-turns', { used: a.turns, turns: L.turns }); }
     } else if (m.t === 'plan') { p.event = now(); a.lastEventAt = p.event; a.step = one(m.text, 60); update(a); }
     else if (m.t === 'ask' && config.skipAllow?.()) {
       // "Skip Allow prompts": the agent's yes/no is answered yes here, and nothing else changes (BLOCK verdicts never ask).
@@ -715,10 +741,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     for (const a of running()) {
       const p = procs.get(a.id);
       if (!p || p.stopping) continue;
-      const L = limitsOf(a);
-      if (pub(a).workMs > L.workMs) stop(a.id, { state: 'failed', reason: `Took longer than ${minutes(L.workMs)}` });
+      const L = limitsOf(a), work = pub(a).workMs;
+      if (work > L.workMs) stop(a.id, { state: 'failed', reason: `Took longer than ${minutes(L.workMs)}` });
       else if (t - p.beat > LIMITS.beatMs) stop(a.id, { state: 'failed', reason: 'Froze (no heartbeat for a minute)' });
       else if (a.state === 'working' && t - p.event > L.stuckMs) stop(a.id, { state: 'failed', reason: `Got stuck (nothing happened for ${minutes(L.stuckMs)})` });
+      // Nearly out of time: said once, five minutes before.
+      else if (budgeted(a) && !p.warned.time && work >= L.workMs - L.warnMs) { p.warned.time = true; tellBudget(a, p, 'warn-time', { left: Math.round(L.warnMs / 60_000), limit: minutes(L.workMs) }); }
     }
   }
   // checkEvery: 0 leaves the checking to the caller (tests, which move their own clock).
