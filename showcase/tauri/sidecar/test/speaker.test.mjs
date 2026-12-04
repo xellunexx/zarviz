@@ -313,14 +313,22 @@ console.log('bundled beats: passed');
 
 { // VoiceStudio (local) as the provider: no Fish key needed, its PCM goes out at its own rate, cues aren't counted.
   made.length = 0;
-  const local = [], out = [], problems = [];
+  const local = [], out = [], problems = [], logs = [];
   class FakeLocal { constructor(o) { Object.assign(this, o); this.said = []; this.ended = false; this.aborted = false; local.push(this); } open() { this.opened = true; return this; } say(s) { this.said.push(s); } end() { this.ended = true; } abort() { this.aborted = true; } }
-  const sp = createSpeaker({ emit: (m) => out.push(m), onProblem: (p) => problems.push(p), FishVoiceImpl: FakeVoice, account: async () => ({ ok: true, credit: 5 }), beatPhrases: [], bundled: () => null,
+  const sp = createSpeaker({ emit: (m) => out.push(m), onProblem: (p) => problems.push(p), log: (k, d) => logs.push([k, d]), FishVoiceImpl: FakeVoice, account: async () => ({ ok: true, credit: 5 }), beatPhrases: [], bundled: () => null,
     LocalVoiceImpl: FakeLocal, localStatus: async () => ({ ok: true, engine: 'omnivoice', voices: [{ id: 'en-Alice_woman', name: 'Alice' }] }) });
   assert.equal(sp.provider, 'fish'); assert.equal(sp.on, false, 'Fish without a key is off');
   sp.setProvider('voicestudio'); await tick();
   assert.equal(sp.provider, 'voicestudio'); assert.equal(sp.on, true, 'VoiceStudio needs no key');
   assert.equal(sp.local.ok, true);
+  const rf = sp.start();
+  assert.equal(local.at(-1).voice, 'en-Alice_woman', 'with no look pick it uses one saved voice, never the changing engine default');
+  assert.equal(sp.localVoice, 'en-Alice_woman', 'the panel shows the effective voice');
+  rf.end();
+  const rf2 = sp.start();
+  assert.equal(local.at(-1).voice, 'en-Alice_woman', 'the fallback is stable for the session');
+  rf2.end();
+  assert.equal(logs.filter(([k, d]) => k === 'speech_start' && d?.fallback === true).length, 2, 'fallback speech starts are marked');
   sp.setLocalVoice('en-Alice_woman');
   const r = sp.start();
   assert.equal(local.at(-1).voice, 'en-Alice_woman'); assert.ok(local.at(-1).opened, 'its socket opens as the reply starts');

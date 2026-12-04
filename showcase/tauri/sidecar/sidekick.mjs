@@ -3075,10 +3075,14 @@ async function typeToAsk({ interrupt = false, value = '' } = {}) {
   const ctl = barAsk = new AbortController();
   const text = await ask({ placeholder: 'Ask me anything…', bar: true, ...(value ? { value } : {}) }, ctl.signal);
   if (barAsk === ctl) barAsk = null;
-  // Typed text is the command lane: sending it is a deliberate act, so it may interrupt what is running, however the
-  // bar was opened. What it interrupts is kept on record and offered back (inflight.mjs, offerResume).
+  // Typed text is the same lane as speech: while a job runs it is answered alongside, noted or queued,
+  // and only a trusted Interrupt now press may cut the job (sidelane.mjs).
   void interrupt;
-  if (text?.trim()) enqueue(text.trim(), { interrupt: true });
+  if (text?.trim()) {
+    const clean = text.trim();
+    if (busy && currentJob) void sideLane.heard(clean, { byVoice: false }).catch((e) => { console.error('side lane', e); enqueue(clean, { interrupt: false, byVoice: false }); });
+    else enqueue(clean, { interrupt: false, byVoice: false });
+  }
 }
 function onWriteTap() {
   if (onboarding) return;
@@ -3439,6 +3443,7 @@ const sideLane = createSideLane({
 // operator is asked, and only they can answer. It is a trusted question (a real press), so Skip Allow prompts never
 // answers it and the model can't; "Not now" keeps everything on record for the next launch.
 let resumeAsking = false, windowsWatched = false;
+const resumeAsked = new Set(); // each cut-off job is offered once per Jarvis process
 async function offerResume(why) {
   if (resumeAsking || onboarding) return;
   // Wait for startup auth & CLI probes (Devin/Codex) so a resumed lane never launches before its CLI is ready.
@@ -3451,6 +3456,9 @@ async function offerResume(why) {
     logLine('resume_ask', { why, turns: turns.length, agents: cut.length });
     // One question per job, so each is decided on its own (one may be worth resuming and another long stale).
     for (const item of [...turns.map((t) => ({ t })), ...cut.map((a) => ({ a }))]) {
+      const key = item.t?.id ?? item.a?.id;
+      if (resumeAsked.has(key)) continue;
+      resumeAsked.add(key);
       const r = await ask({ placeholder: resumeQuestion(item.t ? [item.t] : [], item.a ? [item.a] : []), choices: ['Resume', 'Not now', 'Discard'], choiceValues: ['resume', 'later', 'discard'], trustedOnly: true });
       const pick = r?.trusted === true && ['resume', 'later', 'discard'].includes(r.text) ? r.text : 'later';
       logLine('resume_answer', { why, pick });

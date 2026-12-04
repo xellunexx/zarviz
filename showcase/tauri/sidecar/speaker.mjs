@@ -166,6 +166,12 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
 
   // VoiceStudio: on while picked (it needs no key); local is its last check ({ ok, reason, message, engine, voices, … }).
   let localOn = false, localVoice = null, local = null, studioMode = 'short';
+  let localFallback = null; // this session's stable VoiceStudio voice when the look has no explicit pick
+  const effectiveLocalVoice = () => {
+    if (localVoice) return { voice: localVoice, fallback: false };
+    const voice = localFallback ?? local?.voices?.[0]?.id ?? null;
+    return { voice, fallback: !!voice };
+  };
   let lastReq = -Infinity, lastReply = -Infinity; // VoiceStudio: when its last request went out, and its last real reply
   let warmTimer = null, pinging = null; // the keep-warm schedule (null: off); the throwaway request in flight
   // Is VoiceStudio up, with a usable engine selected? Never throws; the answer is kept for the panel.
@@ -231,11 +237,13 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       end() { if (!done) v.end(); },
       abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
     };
+    const pickedVoice = effectiveLocalVoice();
+    if (pickedVoice.voice) localFallback = pickedVoice.voice;
     v = new LocalVoiceImpl({
-      voice: localVoice,
+      voice: pickedVoice.voice,
       onAudio: (pcm, rate) => {
         if (done) return;
-        if (!heard) { heard = true; log('speech_first_audio', { id, provider: 'voicestudio', ms: Date.now() - t0 }); if (local && !local.ok) checkLocal(); } // working again: refresh the panel's status
+        if (!heard) { heard = true; if (pickedVoice.voice) localFallback = pickedVoice.voice; log('speech_first_audio', { id, provider: 'voicestudio', ms: Date.now() - t0 }); if (local && !local.ok) checkLocal(); } // working again: refresh the panel's status
         emit({ kind: 'speech', id, rate, pcm: Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString('base64') });
       },
       onEnd: () => finish(true),
@@ -247,7 +255,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
         finish();
       },
     });
-    log('speech_start', { id, provider: 'voicestudio', voice: localVoice });
+    log('speech_start', { id, provider: 'voicestudio', voice: pickedVoice.voice, fallback: pickedVoice.fallback });
     v.open?.(); // opening costs a moment: do it while the model thinks
     current = me;
     return me;
@@ -418,7 +426,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     stopWarm,
     // The VoiceStudio voice (a saved profile id; null: the engine's default voice).
     setLocalVoice(v) { localVoice = typeof v === 'string' && v ? v : null; },
-    get localVoice() { return localVoice; },
+    get localVoice() { return effectiveLocalVoice().voice; },
     get local() { return local; },
     checkLocal,
     get ready() { return beats.size + beatPhrases.filter((p) => !beats.has(p) && shipped()?.has(p)).length; },

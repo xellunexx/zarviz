@@ -66,9 +66,13 @@ export function resumeNote(item) {
 export const resumeText = (item) => `${resumeNote(item)}\n${item.text}`;
 
 /** The one question asked at launch (and after an interruption). turns: pending(). agents: [{ id, title }]. '' when nothing was cut off. */
-export function resumeQuestion(turns, agents) {
+export function resumeQuestion(turns, agents, now = Date.now()) {
   const parts = [];
-  for (const t of turns) parts.push(`"${one(t.text, 90)}" (${t.why === 'interrupted' ? 'interrupted by another request' : 'cut off when Jarvis stopped'}${t.steps?.length ? `, after: ${one(t.steps.at(-1), 50)}` : ''})`);
+  const age = (t) => {
+    const ms = Math.max(0, now - (t.cutAt ?? t.at ?? now));
+    return ms < 60_000 ? 'less than a minute ago' : ms < 3_600_000 ? `${Math.floor(ms / 60_000)} min ago` : `${Math.floor(ms / 3_600_000)} h ago`;
+  };
+  for (const t of turns) parts.push(`"${one(t.text, 90)}" (${t.why === 'interrupted' ? 'interrupted by another request' : 'cut off when Jarvis stopped'}, started ${age(t)}${t.steps?.length ? `, after: ${one(t.steps.at(-1), 50)}` : ''})`);
   for (const a of agents) parts.push(`agent "${one(a.title, 60)}" (cut off when Jarvis stopped)`);
   if (!parts.length) return '';
   return `${parts.length === 1 ? 'A job was' : `${parts.length} jobs were`} not finished: ${parts.join('; ')}. Resume ${parts.length === 1 ? 'it' : 'them'}?`;

@@ -104,6 +104,12 @@ for (const o of [{ fail: true }, { reply: 'I am not JSON' }]) {
   await l.heard('what is this', { image: 'IMG' });
   assert.deepEqual(calls.queued, [['what is this', { image: 'IMG', interrupt: false, byVoice: true }]]);
 }
+// Typed text goes through the same lane and stays marked as typed when queued.
+{
+  const { l, calls } = lane({ fail: true });
+  await l.heard('what time is it', { byVoice: false });
+  assert.deepEqual(calls.queued, [['what time is it', { byVoice: false, interrupt: false }]]);
+}
 console.log('side lane tests: passed');
 
 // ---------- what was running when Jarvis stopped ----------
@@ -131,7 +137,8 @@ try {
   assert.deepEqual(found[0].steps, ['Read the brief', 'Writing index.html']);
   assert.match(resumeText(found[0]), /Build the landing page/);
   assert.match(resumeText(found[0]), /Writing index\.html/, 'a resumed job is told what had been done');
-  assert.match(resumeQuestion(found, []), /Build the landing page/);
+  assert.match(resumeQuestion(found, [], t), /Build the landing page/);
+  assert.match(resumeQuestion(found, [], t), /started 1 min ago/, 'the question says how long ago it started');
 
   // "Not now" keeps it: it is offered again at the launch after.
   assert.equal(mk().pending().length, 1, 'still there until the operator decides');
