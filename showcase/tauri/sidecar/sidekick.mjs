@@ -1324,7 +1324,7 @@ const claudeCode = claudeCodeInstaller({
 });
 // The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider).
 async function claudeCodeRoute(provider = config.provider) {
-  if (provider !== 'anthropic' || !(await auth.hasClaudeCodeLogin().catch(() => false))) return null;
+  if (provider !== 'anthropic' || !inspectClaudeSignin().signedIn) return null;
   return { executable: claudeCode.binary(), env: jarvisClaudeEnv() };
 }
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
