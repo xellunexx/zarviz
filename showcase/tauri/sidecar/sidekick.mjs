@@ -6,7 +6,7 @@
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { pickMain, savedMain } from './mainmodel.mjs';
-import { applyEnvKeys, envNamesWithValue, keySlots } from './envkeys.mjs';
+import { applyEnvKeys, envName, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
@@ -80,7 +80,7 @@ import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
-import { ensureJarvisClaudeBinary, jarvisClaudeEnv, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
+import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
 import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
@@ -562,6 +562,48 @@ async function refreshAuthNow() {
   }
   for (const k of servers().map((x) => `local:${x.id}`)) jobs.push(auth.hasCredentials(k).catch(() => false).then((ok) => { if (ok) storedKeys.add(k); else storedKeys.delete(k); }));
   await Promise.all(jobs);
+}
+// Anthropic's effective sign-in: Jarvis's Claude store first, else an API key. Fingerprints are hashes, never values.
+async function anthropicSigninState() {
+  const cc = inspectClaudeSignin();
+  if (cc.signedIn) return cc;
+  const keys = getAuthStorageKeys('anthropic', config.model ?? undefined);
+  const storageKey = await auth.pickStorageKey(keys).catch(() => null);
+  const creds = storageKey ? await auth.getCredentials(storageKey).catch(() => null) : null;
+  if (!creds?.accessToken) return { signedIn: false, source: 'none', fingerprint: null };
+  const fingerprint = createHash('sha256').update(`api:${storageKey}:${creds.accessToken}`).digest('hex').slice(0, 16);
+  return { signedIn: true, source: envNamesWithValue(ENV_FILE).includes(envName(storageKey)) ? 'jarvis-env' : 'gg-auth', fingerprint };
+}
+const signinSourceName = (source) => source === 'jarvis-env' ? 'the Jarvis .env file' : source === 'gg-auth' ? 'the saved provider keys' : "Jarvis's Claude store";
+async function logStartupSignin() {
+  const state = await anthropicSigninState();
+  const last = lastWorkingSignin('anthropic');
+  const changed = !!last?.fingerprint && state.fingerprint !== last.fingerprint;
+  logLine('sign_in', { provider: 'anthropic', source: state.source, fingerprint: state.fingerprint, changed });
+  if (!changed) return;
+  const text = state.signedIn ? `The Anthropic sign-in from ${signinSourceName(state.source)} is different from the one that last worked.`
+    : `The Anthropic sign-in that last worked is missing; ${signinSourceName(last.source)} no longer has it.`;
+  setTimeout(() => { try { speakLine(text, 'concerned'); } catch {} }, 1800).unref?.();
+}
+async function noteClaudeSigninWorked() {
+  if (config.provider !== 'anthropic') return;
+  const state = await anthropicSigninState();
+  if (state.signedIn) markSigninWorked('anthropic', state);
+}
+const signinRefusals = new Set();
+function claudeRefusalLine(p) {
+  if (p?.code !== 'E22' || config.provider !== 'anthropic' || agentRoute !== 'claude-code') return null;
+  const state = inspectClaudeSignin();
+  const key = `${p.code}:${state.fingerprint ?? 'none'}`;
+  if (signinRefusals.has(key)) return null;
+  signinRefusals.add(key);
+  return state.signedIn ? "Claude refused the saved sign-in from Jarvis's Claude store." : "Claude's saved sign-in is missing from Jarvis's Claude store.";
+}
+function voiceOnly(text) {
+  try {
+    const v = speech.start();
+    if (v) { v.say(text); v.end(); }
+  } catch {}
 }
 // The local servers: Ollama, LM Studio and the ones the user added. Their models are found when they're connected:
 // those that can see and use tools. local.windows: the context Ollama really serves each model with, measured once
@@ -2050,6 +2092,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     logUsage({ ...use, ms: Date.now() - use.t });
     learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
+    await noteClaudeSigninWorked();
   } catch (err) {
     lastFailed = true;
     hatchOff();
@@ -2082,9 +2125,16 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (retryNext) ui({ kind: 'agent', e: { type: 'done' } });
     else if (controller.signal.aborted && quiet) ui({ kind: 'agent', e: { type: 'done' } });
     else {
-      const msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : aloud(problem('reply', err, { who: PROVIDER_LABELS[config.provider] }));
+      let msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : null;
+      let refusal = null;
+      if (msg == null) {
+        const p = problem('reply', err, { who: PROVIDER_LABELS[config.provider] });
+        refusal = claudeRefusalLine(p);
+        msg = refusal ?? aloud(p);
+      }
       console.error('prompt failed', err);
       ui({ kind: 'agent', e: { type: 'error', message: msg, speech: voice?.id ?? null } });
+      if (refusal) voiceOnly(refusal);
     }
   } finally {
     watch?.stop();
@@ -3720,6 +3770,7 @@ let retired = (async () => {
 try {
   await retired;
   await refreshAuth();
+  await logStartupSignin();
   // Signed in with Claude, but this version's Claude Code isn't there yet (#101): fetched before the first request.
   if (oauthOn.get('anthropic')) claudeCode.start();
   // Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).

@@ -3,7 +3,7 @@
 // Jarvis uses. Nothing here returns or logs a credential value.
 import { claudeCodeBinaryPath, claudeCodeEnv, ensureClaudeCodeBinary, resolveClaudeCodeBinary, signInWithClaudeCode, signOutOfClaudeCode } from '@kenkaiiii/gg-core';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, linkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, linkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './datadir.mjs';
 
@@ -12,6 +12,7 @@ export const CLAUDE_CODE_HOME = path.join(SIGNIN_DIR, 'claude-code');
 export const CLAUDE_CONFIG_DIR = path.join(CLAUDE_CODE_HOME, 'config');
 export const CLAUDE_CREDENTIALS_FILE = path.join(CLAUDE_CONFIG_DIR, '.credentials.json');
 export const CLAUDE_SOURCE = 'jarvis-claude-code-config';
+export const SIGNIN_STATE_FILE = path.join(SIGNIN_DIR, 'state.json');
 
 const sha = (value) => createHash('sha256').update(String(value)).digest('hex');
 const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
@@ -38,6 +39,30 @@ export function inspectClaudeSignin(configDir = CLAUDE_CONFIG_DIR) {
     ...(typeof oauth.expiresAt === 'number' ? { accessTokenExpiresAt: oauth.expiresAt } : {}),
     ...(typeof oauth.refreshTokenExpiresAt === 'number' ? { refreshTokenExpiresAt: oauth.refreshTokenExpiresAt } : {}),
   };
+}
+
+const readState = () => readJson(SIGNIN_STATE_FILE) ?? {};
+
+/** The non-secret fingerprint of the provider sign-in that last completed a request. */
+export function lastWorkingSignin(provider) {
+  const row = readState()?.providers?.[provider];
+  return row?.fingerprint ? { ...row } : null;
+}
+
+/** Records only source, fingerprint and time after a real request succeeds; never a credential. */
+export function markSigninWorked(provider, { source, fingerprint }, now = Date.now()) {
+  if (!fingerprint) return null;
+  const state = readState();
+  const next = { ...state, providers: { ...(state.providers ?? {}), [provider]: { source, fingerprint, workedAt: now } } };
+  try {
+    mkdirSync(SIGNIN_DIR, { recursive: true, mode: 0o700 });
+    const tmp = `${SIGNIN_STATE_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    renameSync(tmp, SIGNIN_STATE_FILE);
+    return next.providers[provider];
+  } catch {
+    return null;
+  }
 }
 
 /** Keeps gg-core's shared, non-secret marker in step with Jarvis's own credential. External edits do not win. */

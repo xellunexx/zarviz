@@ -13,8 +13,8 @@ process.env.FAKE_CLAUDE_STATE = path.join(tmp, 'claude-state');
 const fakeClaude = fileURLToPath(new URL('./cp13-fakeclaude.mjs', import.meta.url));
 
 const {
-  CLAUDE_CODE_HOME, CLAUDE_CONFIG_DIR, CLAUDE_CREDENTIALS_FILE, CLAUDE_SOURCE,
-  inspectClaudeSignin, jarvisClaudeEnv, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
+  CLAUDE_CODE_HOME, CLAUDE_CONFIG_DIR, CLAUDE_CREDENTIALS_FILE, CLAUDE_SOURCE, SIGNIN_STATE_FILE,
+  inspectClaudeSignin, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
 } = await import('../claudeauth.mjs');
 const { openAuth } = await import('../providers.mjs');
 const { ownSdkOptions } = await import('../claudecode.mjs');
@@ -57,6 +57,10 @@ const callbacks = {
 };
 try {
   assert.deepEqual(inspectClaudeSignin(), { signedIn: false, source: 'none', fingerprint: null });
+  assert.equal(lastWorkingSignin('anthropic'), null);
+  markSigninWorked('anthropic', { source: CLAUDE_SOURCE, fingerprint: '0123456789abcdef' }, 1234);
+  assert.deepEqual(lastWorkingSignin('anthropic'), { source: CLAUDE_SOURCE, fingerprint: '0123456789abcdef', workedAt: 1234 });
+  assert.ok(!fs.readFileSync(SIGNIN_STATE_FILE, 'utf8').includes('fake-access'), 'the sign-in state never carries a credential');
 
   await signInJarvisClaude(auth, callbacks, {
     signal: new AbortController().signal,
