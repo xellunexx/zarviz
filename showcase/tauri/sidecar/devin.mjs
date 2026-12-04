@@ -371,7 +371,8 @@ export class DevinLink {
 }
 
 // A turn on a link as a stream of events: the link's events while it runs, then turn_end, or an error.
-// onAbort: what stopping does to the link (a subagent closes it; the chat only cancels the turn).
+// onAbort: what stopping does to the link (a subagent that was stopped closes it; the chat's Stop, and a subagent's
+// cancelTurn, only cancel the turn).
 async function* turnOn(link, blocks, signal, onAbort) {
   const q = eventQueue();
   let failure = null, end = null;
@@ -394,9 +395,19 @@ async function* turnOn(link, blocks, signal, onAbort) {
 export class DevinAgent {
   #running = false;
   #link = null;
+  #turn = null; // the turn in progress: { stop (cancelTurn's), signal (what the turn and its tools run under) }
   constructor(options) { this.options = options; }
   get running() { return this.#running; }
   steer() {} // no mid-run steering: agentrun queues it as the next turn
+  /** Stops the turn in progress and keeps the session, as the chat's Stop does: the turn's stream ends with no error
+   *  and no turn_end, tool calls it had running are cut off, and the next prompt goes on from there. A Devin run is
+   *  one long turn that takes no message meanwhile, so this is how something is said to it before the turn ends by
+   *  itself (agentrun.mjs: the hand-in when its time is up). → whether a turn was running. */
+  cancelTurn() {
+    if (!this.#turn) return false;
+    this.#turn.stop.abort();
+    return true;
+  }
   prompt(content) {
     if (this.#running) throw new Error('Agent is already running');
     this.#running = true;
@@ -406,12 +417,19 @@ export class DevinAgent {
   async *#run(content) {
     const o = this.options;
     const first = !this.#link;
-    this.#link ??= new DevinLink({ model: o.model, tools: o.tools, signal: () => o.signal, cwd: o.cwd, devin: o.devin });
+    this.#link ??= new DevinLink({ model: o.model, tools: o.tools, signal: () => this.#turn?.signal ?? o.signal, cwd: o.cwd, devin: o.devin });
     const text = typeof content === 'string' ? content : (content ?? []).map((p) => p?.text ?? '').filter(Boolean).join('\n');
     const input = first ? [DEVIN_TOOL_NOTE, o.system, text].filter(Boolean).join('\n\n') : text;
     const link = this.#link;
-    const r = yield* turnOn(link, [{ type: 'text', text: input }], o.signal, () => { link.cancel(); link.close(); });
-    if (r.failure) { link.close(); yield { type: 'error', error: new Error(r.failure) }; }
+    // The turn ends on the run's own signal (the run was stopped: Devin goes with it) or on cancelTurn (the session stays).
+    const stop = new AbortController();
+    const turn = this.#turn = { stop, signal: o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal };
+    try {
+      const r = yield* turnOn(link, [{ type: 'text', text: input }], turn.signal, () => { link.cancel(); if (o.signal?.aborted) link.close(); });
+      if (r.failure) { link.close(); yield { type: 'error', error: new Error(r.failure) }; }
+    } finally {
+      if (this.#turn === turn) this.#turn = null;
+    }
     return {};
   }
 }

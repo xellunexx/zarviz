@@ -1,7 +1,8 @@
 // The turn and time budgets of Jarvis's own background agents (send_agent): the settings behind them, what an agent
 // is told, the warning before a limit, the hand-in at it, and what is kept when a run still fails on one.
 // Part A drives the manager (agents.mjs) with a fake fork and a fake clock. Part B runs the real worker
-// (agentrun.mjs) in its own process with a stand-in model (test/fakelimits.mjs). No real model is called.
+// (agentrun.mjs) in its own process with a stand-in model (test/fakelimits.mjs), and at its end with the real Devin
+// engine (devin.mjs) on a stand-in for the Devin CLI (test/fakedevin.mjs). No real model is called.
 // Run: npm test
 import assert from 'node:assert/strict';
 import { fork as realFork } from 'node:child_process';
@@ -10,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-agentlimits-')));
 // The worker's home is the temp folder too, so nothing it does can reach the real one.
@@ -328,13 +330,13 @@ for (const type of ['maker', 'researcher', 'organizer', 'operator']) {
 // ---------- part B: the real worker in its own process, with a stand-in model ----------
 // live(): a manager that forks agentrun.mjs for real. Its clock is the test's (it only moves when the test says), and
 // the test asks it to look (check) itself, so nothing here depends on how fast the machine is.
-function live({ saved, route = 'api' } = {}) {
+function live({ saved, route = 'api', model = { provider: 'openai', model: 'fake', route } } = {}) {
   let T = Date.now(), onEnd = null;
   const events = [], logs = [];
   const mgr = createAgents({
     fork: realFork, root: agentsRoot(), userName: 'Ken', home: tmp, runner: fileURLToPath(new URL('../agentrun.mjs', import.meta.url)), now: () => T, checkEvery: 0,
     log: (kind, data) => logs.push([kind, data]), safety: { checkRead, checkWrite, checkOpen },
-    config: { model: async () => ({ provider: 'openai', model: 'fake', route }), creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {}, agentLimits: () => saved },
+    config: { model: async () => model, creds: async () => ({}), allowActions: () => true, image: () => null, open: async () => {}, reveal: async () => {}, agentLimits: () => saved },
     ui: (m) => {
       if (m.kind !== 'agents') return;
       events.push(m.e);
@@ -358,6 +360,8 @@ function live({ saved, route = 'api' } = {}) {
     },
     // Work time passes: the clock moves, then the worker is heard from again (so it counts as alive), then the manager looks.
     async work(a, ms) { T += ms; const at = mgr.get(a.id).turns; await until(() => mgr.get(a.id).turns > at || mgr.get(a.id).state !== 'working', 10_000, 'the next turn'); mgr.check(); },
+    // The same for a run that is one long turn (Devin): heard from again through a tool call or a plan line.
+    async workInTurn(a, ms) { T += ms; await until(() => (mgr.get(a.id).lastEventAt ?? 0) >= T || mgr.get(a.id).state !== 'working', 10_000, 'word from the worker'); mgr.check(); },
   };
 }
 {
@@ -508,9 +512,10 @@ function live({ saved, route = 'api' } = {}) {
   x.mgr.stopAll();
 }
 {
-  // Out of time on a route with no mid-run steering: the message waits for the turn to end. A turn that ends inside
-  // the two minutes gets it as its next message and can still hand in.
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  // Out of time on a route with no mid-run steering and no way to cut a turn short (Codex, Claude Code): the message
+  // waits for the turn to end. A turn that ends inside the two minutes gets it as its next message and can still
+  // hand in.
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'codex' });
   const r = await x.run('pause', 'Told when its turn ends');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -524,8 +529,8 @@ function live({ saved, route = 'api' } = {}) {
 }
 {
   // The same route, and the turn does not end in time: nothing reaches the model, and it is stopped after the grace.
-  // (Measured 29 Nov to 4 Dec 2026: all 15 "took longer than 30 minutes" runs were on the Devin route.)
-  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'devin' });
+  // (The Devin route ended this way too, until its turn could be cancelled: below.)
+  const x = live({ saved: { turns: 2000, minutes: 10 }, route: 'codex' });
   const r = await x.run('pause', 'Turn outlasts the grace');
   await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
   await x.work(r.a, 10 * MIN + 1000);
@@ -534,6 +539,121 @@ function live({ saved, route = 'api' } = {}) {
   assert.deepEqual([end.type, end.agent.reason], ['fail', 'Took longer than 10 minutes']);
   assert.equal(r.said().filter((l) => l.prompt).length, 1, 'the message never reached it');
   x.mgr.stopAll();
+}
+
+// ---- 4, on the Devin route: the hand-in reaches a turn that would not end by itself
+// A Devin run is one long turn, and Devin takes no message while a turn runs. (Measured 29 Nov to 4 Dec 2026: all 15
+// "took longer than 30 minutes" runs were on this route, each stopped mid-turn having heard nothing.) So at the time
+// limit the turn is cancelled on its session, the way the chat's Stop does it (the session stays), and the hand-in
+// message is the session's next turn. These runs use the real Devin engine (devin.mjs) on a stand-in for the Devin
+// CLI (test/fakedevin.mjs): still no real model.
+const devinCli = fileURLToPath(new URL('./fakedevin.mjs', import.meta.url));
+async function devinRun(model, title) {
+  const x = live({ saved: { turns: 2000, minutes: 10 }, model: { provider: 'devin', model, route: 'devin', devin: { bin: process.execPath, args: [devinCli] } } });
+  const file = path.join(tmp, `devin-${++seq}.log`), standIn = process.env.JARVIS_FAKE_AGENT;
+  delete process.env.JARVIS_FAKE_AGENT; // this worker runs the real engine
+  process.env.FAKE_DEVIN_LOG = file;
+  let r;
+  try { r = await x.run('', title); } finally { process.env.JARVIS_FAKE_AGENT = standIn; delete process.env.FAKE_DEVIN_LOG; }
+  await until(() => /^Working, step/.test(x.mgr.get(r.a.id).step ?? ''), 20_000, 'Devin to be at work, its file written');
+  return { x, a: r.a, end: r.end, devin: () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []) };
+}
+{
+  // A turn that outlasts the time limit is cancelled, hears the hand-in message, and ends done with its files.
+  // (Before: nothing reached it, and it was stopped two minutes later: "failed: Took longer than 10 minutes".)
+  const { x, a, end, devin } = await devinRun('swe-overtime', 'Devin hands in when time is up');
+  // Five minutes before: the warning. It does not cut the turn short; it waits for the turn to end, as it did.
+  await x.workInTurn(a, 5 * MIN + 1000);
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['warn-time']);
+  await sleep(300); // the warning has reached the worker
+  assert.equal(devin().filter((l) => l.cancel).length, 0, 'a warning cancels nothing');
+  await x.workInTurn(a, 5 * MIN);
+  assert.deepEqual(x.logs.filter(([k]) => k === 'agent_budget').map(([, v]) => v.kind), ['warn-time', 'out-of-time'], 'the manager says its time is up');
+  await until(() => devin().some((l) => l.cancel), 10_000, 'the running turn to be cancelled');
+  const e = await end;
+  assert.equal(e.type, 'done', e.agent.reason);
+  assert.equal(e.agent.result.outcome, 'Handed in 1 part; the rest is not done.');
+  assert.deepEqual(e.agent.result.files.map((f) => f.rel), ['files/part-1.md'], 'the file it had already written is the result');
+  assert.equal(fs.readFileSync(path.join(a.dir, 'files', 'part-1.md'), 'utf8'), 'part 1');
+  const log = devin(), prompts = log.filter((l) => l.prompt);
+  assert.equal(log.filter((l) => l.cancel).length, 1, 'cancelled once');
+  assert.equal(log.filter((l) => l.argv).length, 1, 'one Devin process: the cancel did not end it');
+  assert.equal(log.filter((l) => l.sessionNew).length, 1, 'one session: the next turn goes on from there');
+  assert.deepEqual(prompts.map((p) => [p.turn, p.pid]), [[1, prompts[0].pid], [2, prompts[0].pid]], 'two turns, on the same Devin');
+  assert.equal(prompts[1].prompt, budgetText('out-of-time', { limit: '10 minutes', grace: 2 }), 'the hand-in message is what it hears next, in the manager\'s words (the warning that waited is moot)');
+  x.mgr.stopAll();
+}
+{
+  // One that hears it and still hands in nothing: failed on its time limit, and what it wrote is on record. What the
+  // user said to it meanwhile is said with the hand-in message, and the warning that waited is not said after it.
+  const { x, a, end, devin } = await devinRun('swe-overtime-mute', 'Devin hears it and hands in nothing');
+  await x.workInTurn(a, 5 * MIN + 1000);
+  await x.mgr.steer(a.id, 'Use metric units.');
+  await sleep(300); // the warning and the user's words have reached the worker
+  await x.workInTurn(a, 5 * MIN);
+  const e = await end;
+  assert.deepEqual([e.type, e.agent.reason], ['fail', 'Took longer than 10 minutes']);
+  assert.deepEqual(x.mgr.get(a.id).left.files, ['files/part-1.md']);
+  const prompts = devin().filter((l) => l.prompt).map((l) => l.prompt);
+  assert.equal(devin().filter((l) => l.cancel).length, 1);
+  const [theirs, ...handIn] = prompts[1].split('\n');
+  assert.match(theirs, /^\(Message from the user while you work: .*Use metric units\./);
+  assert.equal(handIn.join('\n'), budgetText('out-of-time', { limit: '10 minutes', grace: 2 }));
+  assert.match(prompts[2], /^\(You stopped without calling finish/, 'asked once more for a finish, as any run that stops without one');
+  assert.equal(prompts.length, 3);
+  x.mgr.stopAll();
+}
+{
+  // One that had already handed in and was still going when its time ran out: its turn is cut short and it is done,
+  // with nothing more said to it. (Before: stopped two minutes later as failed, and its result dropped.)
+  const { x, a, end, devin } = await devinRun('swe-overtime-done', 'Devin handed in and went on');
+  await x.workInTurn(a, 10 * MIN + 1000);
+  const e = await end;
+  assert.equal(e.type, 'done', e.agent.reason);
+  assert.equal(e.agent.result.outcome, 'Made 1 part.');
+  assert.equal(devin().filter((l) => l.cancel).length, 1);
+  assert.equal(devin().filter((l) => l.prompt).length, 1, 'no second prompt to an agent that is done');
+  x.mgr.stopAll();
+}
+{
+  // The engine on its own. cancelTurn stops the turn in progress the way the chat's Stop does: a tool call it had
+  // running is cut off, its stream ends with no error and no turn_end, and the next prompt goes to the same Devin.
+  // The run's own signal still ends Devin with the turn, as it did.
+  const { DevinAgent } = await import('../devin.mjs');
+  const file = process.env.FAKE_DEVIN_LOG = path.join(tmp, `devin-${++seq}.log`);
+  const said = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const wait = { name: 'wait', description: 'Waits until it is cut off.', parameters: z.object({}), execute: (_, { signal }) => new Promise((resolve) => { signal.addEventListener('abort', () => resolve('cut off'), { once: true }); }) };
+  const ctl = new AbortController();
+  const agent = new DevinAgent({ model: 'swe-waits', system: 'You are an agent.', tools: [wait], signal: ctl.signal, cwd: tmp, devin: { bin: process.execPath, args: [devinCli] } });
+  // Runs one prompt; at its first tool call does `then`. → the types of the events it gave. A turn that does not end
+  // fails here, in words, rather than hanging the file.
+  const turn = async (text, then) => {
+    const seen = [];
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`the turn "${text}" did not end in 15 s: ${seen}`)), 15_000); });
+    const run = (async () => { for await (const e of agent.prompt(text)) { seen.push(e.type); if (e.type === 'tool_call_start') then?.(); } return seen; })();
+    try { return await Promise.race([run, late]); } finally { clearTimeout(timer); }
+  };
+  assert.equal(agent.cancelTurn(), false, 'no turn running: nothing to cancel');
+  let cancelled = null;
+  let seen = await turn('Wait.', () => { cancelled = agent.cancelTurn(); });
+  assert.equal(cancelled, true);
+  assert.ok(seen.includes('tool_call_start') && !seen.includes('error') && !seen.includes('turn_end'), `a cancelled turn just ends: ${seen}`);
+  await until(() => said().some((l) => 'waited' in l), 5000, 'the tool call to come back');
+  assert.match(JSON.stringify(said().find((l) => 'waited' in l)), /cut off/, 'the tool call it had running was cut off');
+  assert.equal(agent.cancelTurn(), false, 'the turn is over');
+  seen = await turn('Go on.');
+  assert.ok(seen.includes('turn_end') && !seen.includes('error'), `the next turn runs: ${seen}`);
+  assert.equal(said().filter((l) => l.cancel).length, 1);
+  assert.equal(said().filter((l) => l.argv).length, 1, 'on the same Devin');
+  assert.deepEqual(said().filter((l) => l.prompt).map((l) => l.turn), [1, 2], 'and the same session');
+  const { pid } = said().find((l) => l.argv);
+  assert.doesNotThrow(() => process.kill(pid, 0), 'Devin is still there');
+  seen = await turn('Wait.', () => ctl.abort());
+  assert.ok(!seen.includes('error') && !seen.includes('turn_end'));
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 5000, 'Devin to end with a run that was stopped');
+  agent.close();
+  delete process.env.FAKE_DEVIN_LOG;
 }
 
 await sleep(300); // the last records are written

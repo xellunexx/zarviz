@@ -52,11 +52,16 @@ function steer(text) {
 const notes = [];
 // "Out of time, hand in now" comes with what the run failed on, should it still end with no result.
 let limitReason = null;
+// The hand-in message a turn was cancelled for (below), until it is said.
+let handIn = null;
 function budget(m) {
   if (m.handin && typeof m.reason === 'string' && m.reason) limitReason = m.reason.slice(0, 120);
   const text = String(m.text ?? '').slice(0, 1000);
   if (!text) return;
   if (route === 'api' && agent?.running) agent.steer({ role: 'user', content: text });
+  // Out of time on an engine that can stop its turn and keep its session (Devin, whose whole run is one turn): the
+  // turn is cancelled and this is what it hears next (once(), in run() below). A warning that still waited is moot.
+  else if (m.handin && agent?.cancelTurn?.()) { handIn = text; notes.length = 0; }
   else notes.push(text);
 }
 
@@ -212,6 +217,11 @@ async function run({ agent: a, model: md, content }) {
       else if (e.type === 'agent_done' && typeof e.costUsd === 'number') send({ t: 'cost', usd: e.costUsd });
       else if (e.type === 'error') throw e.error;
     }
+    // This turn was cancelled so the hand-in could be said (budget() above): it is said now, with whatever the user
+    // said meanwhile, unless the result came in first.
+    const text = handIn;
+    handIn = null;
+    if (text && !result) await once([...queued.splice(0), text].join('\n'));
   };
   await once(content);
   // Claude Code and Codex have no mid-run steering: what was said meanwhile is the next turn. A budget note that

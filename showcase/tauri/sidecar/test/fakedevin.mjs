@@ -4,6 +4,10 @@
 // session/request_permission before a tool runs. The model picks the script: 'swe-ok' plans, writes through our
 // write_file, tries its own shell (asking first, as Devin does) and finishes; 'swe-nope' is refused; 'swe-slow' works
 // until cancelled; 'swe-twoturn' ends its first turn without finishing once FAKE_DEVIN_GO exists, and finishes on the next.
+// 'swe-overtime' writes a file and then works in one turn that only a cancel ends; told it is out of time on a later
+// turn, it hands in (finish, with that file). 'swe-overtime-mute' is the same, but calls nothing after the cancel;
+// 'swe-overtime-done' hands in first and then goes on working. 'swe-waits' calls the client's `wait` tool and then
+// idles until cancelled whenever its prompt ends with "Wait.", and ends any other turn at once.
 // The chat's scripts: 'swe-chat' answers "Echo: <the last line of its last text block>" in two chunks; 'swe-chatslow'
 // streams dots until cancelled (then one LATE chunk), and answers the next prompt like swe-chat; 'swe-chatfail' fails
 // its first prompt.
@@ -106,6 +110,23 @@ async function prompt(id, params) {
   } else if (model === 'swe-slow') {
     await call('plan', { now: 'Working for a long time' });
     const t = setInterval(() => { if (cancelled) { clearInterval(t); out({ id, result: { stopReason: 'cancelled' } }); } else update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '…' } }); }, 200);
+  } else if (model === 'swe-waits' && text.endsWith('Wait.')) {
+    log({ waited: await call('wait', {}) });
+    while (!cancelled) await new Promise((r) => setTimeout(r, 20));
+    out({ id, result: { stopReason: 'cancelled' } });
+  } else if (model === 'swe-waits') {
+    out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 1 } } });
+  } else if (/^swe-overtime/.test(model) && turns === 1) {
+    const part = { path: 'files/part-1.md', what: 'part 1' };
+    await call('write_file', { path: part.path, content: 'part 1' });
+    if (model === 'swe-overtime-done') await call('finish', { outcome: 'Made 1 part.', files: [part] });
+    for (let n = 1; !cancelled; n++) { await call('plan', { now: `Working, step ${n}` }); await new Promise((r) => setTimeout(r, 100)); }
+    out({ id, result: { stopReason: 'cancelled' } });
+  } else if (model === 'swe-overtime' && /^\(Out of time/.test(text)) {
+    await call('finish', { outcome: 'Handed in 1 part; the rest is not done.', files: [{ path: 'files/part-1.md', what: 'part 1' }] });
+    out({ id, result: { stopReason: 'end_turn', usage } });
+  } else if (/^swe-overtime/.test(model)) {
+    out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 1 } } }); // says something, calls nothing
   } else {
     await call('plan', { now: 'Writing the note' });
     await new Promise((r) => setTimeout(r, 500)); // the row shows it (updates are batched for 300 ms)
