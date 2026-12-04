@@ -13,8 +13,8 @@ assert.equal(cleanOpacity(0.01), OPACITY_MIN, 'never so faint it can no longer b
 assert.equal(cleanOpacity(0), 1, 'zero is "not set", never an invisible Jarvis');
 assert.equal(cleanOpacity('nonsense'), 1);
 assert.equal(cleanOpacity(500), 1, 'out of range: solid');
-assert.deepEqual(uiPrefs({}), { kind: 'ui_prefs', opacity: 1, showThoughts: false }, 'defaults: solid, thoughts hidden');
-assert.deepEqual(uiPrefs({ opacity: 0.5, showThoughts: true }), { kind: 'ui_prefs', opacity: 0.5, showThoughts: true });
+assert.deepEqual(uiPrefs({}), { kind: 'ui_prefs', opacity: 1, showThoughts: false, showActivity: true }, 'defaults: solid, thoughts hidden, activity shown');
+assert.deepEqual(uiPrefs({ opacity: 0.5, showThoughts: true, showActivity: false }), { kind: 'ui_prefs', opacity: 0.5, showThoughts: true, showActivity: false });
 
 function wire({ copy = async () => true } = {}) {
   const config = {}, sent = [], log = [];
@@ -31,7 +31,7 @@ function wire({ copy = async () => true } = {}) {
   const t = wire();
   t.config.opacity = 0.7; t.config.showThoughts = true;
   t.w.hello();
-  assert.deepEqual(t.sent, [{ kind: 'ui_prefs', opacity: 0.7, showThoughts: true }]);
+  assert.deepEqual(t.sent, [{ kind: 'ui_prefs', opacity: 0.7, showThoughts: true, showActivity: true }]);
 }
 
 // ---- Cancel on an output box: the running turn is stopped through the one Stop path ----
@@ -76,13 +76,18 @@ function wire({ copy = async () => true } = {}) {
   assert.equal(t.config.showThoughts, true);
   assert.equal(t.saves, 1, 'saved');
   assert.equal(t.refreshes, 1, 'the panel shows the new state');
-  assert.deepEqual(t.sent.at(-1), { kind: 'ui_prefs', opacity: 1, showThoughts: true });
+  assert.deepEqual(t.sent.at(-1), { kind: 'ui_prefs', opacity: 1, showThoughts: true, showActivity: true });
   await t.w.handle({ type: 'set_thoughts', on: 'yes' });
   assert.equal(t.config.showThoughts, false, 'only a real true turns it on');
   await t.w.handle({ type: 'set_opacity', value: 45 });
   assert.equal(t.config.opacity, 0.45);
-  assert.deepEqual(t.sent.at(-1), { kind: 'ui_prefs', opacity: 0.45, showThoughts: false });
-  assert.equal(t.saves, 3);
+  assert.deepEqual(t.sent.at(-1), { kind: 'ui_prefs', opacity: 0.45, showThoughts: false, showActivity: true });
+  await t.w.handle({ type: 'set_activity', on: false });
+  assert.equal(t.config.showActivity, false);
+  assert.deepEqual(t.sent.at(-1), { kind: 'ui_prefs', opacity: 0.45, showThoughts: false, showActivity: false });
+  await t.w.handle({ type: 'set_activity', on: true });
+  assert.equal(t.config.showActivity, true);
+  assert.equal(t.saves, 5);
 }
 
 // ---- the overlay's trace of what it did by itself: logged as causes and numbers, never as text ----

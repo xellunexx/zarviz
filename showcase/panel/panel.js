@@ -1051,6 +1051,7 @@
             { off: 'Everything beside your cursor, as usual.', spread: 'Everything in the notch, widening sideways.', drop: state.notchReal ? 'Everything in a capsule that drops from the notch.' : 'Everything in a capsule at the top of the screen.' })) : null,
         // Both apply to every box Jarvis shows (the capsule, bubbles, cards, the thought box and this panel), and are saved.
         toggle('Show thought process', 'A live box with my reasoning and each step while I work. The Thoughts button on the capsule flips the same switch.', !!state.thoughts, () => act('thoughts'), 'thoughts'),
+        toggle('Show activity', 'What I am doing, thinking, running and saying, in order, on the capsule.', state.activity !== false, () => send({ type: 'set_activity', on: state.activity === false }), 'activity'),
         group('See-through', 'How solid everything I show is.', null,
           picks('How solid everything I show is', OPACITY_STEPS, nearestOpacity(state.opacity), (v) => send({ type: 'set_opacity', value: v }), 'opacity')),
         state.gameMode != null ? toggle('Game mode', `When a fullscreen window is in front (a game, a video), I move to a panel at the edge of the screen. ${GAME_NOW[state.gameModeNow] ?? ''}`.trim(), state.gameMode, () => act('gamemode'), 'gamemode') : null,
@@ -1527,6 +1528,7 @@
       // The two settings every box obeys, answered as the sidecar does (uiwire.mjs).
       if (id === 'thoughts') { s.thoughts = !s.thoughts; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (args.msg?.type === 'set_opacity') { s.opacity = Number(args.msg.value) || 1; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (args.msg?.type === 'set_activity') { s.activity = args.msg.on !== false; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('size:')) { s.size = id.slice(5); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('tts:')) { s.tts = id.slice(4); s.studio = s.tts === 'voicestudio' ? STUDIO[q.get('studio')] ?? STUDIO.on : null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('studiovoice:') && s.studio) { s.studio.voice = id.slice(12) === 'default' ? null : id.slice(12); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

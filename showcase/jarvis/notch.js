@@ -99,6 +99,17 @@
 .nc-agent-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px var(--accent); flex: none; }
 .nc-agent-info { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
 .nc-agent-step { color: var(--ink-2); font-size: 10.5px; }
+.nc-activity { margin: 0 0 8px; padding: 7px 10px; border-radius: 10px; background: rgba(8, 28, 31, .72); border: 1px solid rgba(120, 255, 226, .18); }
+.nc-aplan { margin: 0 0 7px; padding: 0 0 7px; border-bottom: 1px solid rgba(120, 255, 226, .16); }
+.nc-aplan-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--accent); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 4px; }
+.nc-aplan-row, .nc-activity-row { display: flex; align-items: baseline; gap: 7px; min-height: 17px; font-size: 11px; line-height: 1.45; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nc-aplan-row { color: var(--ink-2); }
+.nc-activity-row.old { opacity: .48; }
+.nc-activity-row[data-state="waiting"] { color: #ffcf86; }
+.nc-activity-row[data-state="failed"] { color: #ffb4a8; }
+.nc-a-mark { width: 12px; flex: none; color: var(--accent); text-align: center; }
+.nc-a-mark.pulse { animation: nc-alert-blink 1.1s ease-in-out infinite; }
+.nc-a-ms { margin-left: auto; padding-left: 8px; color: var(--ink-3); font-size: 10px; flex: none; }
 /* Folding back: no spring, it should look like it's being drawn in. */
 .nc.closing { transition: --w .34s cubic-bezier(.55, 0, .75, .2) .12s, --h .3s cubic-bezier(.5, 0, .7, .3), --r .3s ease-in,
   top .42s cubic-bezier(.6, 0, .8, .35) .08s; }
@@ -298,6 +309,7 @@
     + '<button type="button" class="nc-bbtn nc-btn-min" title="Minimize output to capsule pill">Minimize</button>'
     + '<button type="button" class="nc-bbtn nc-btn-close" title="Close output">×</button>'
     + '</div>'
+    + '<div class="nc-activity" hidden><div class="nc-aplan" hidden><div class="nc-aplan-head"><span class="nc-aplan-title">Plan</span><button type="button" class="nc-bbtn nc-aplan-close" title="Dismiss plan">×</button></div><div class="nc-aplan-rows"></div></div><div class="nc-activity-rows"></div></div>'
     + '<div class="nc-agents" hidden></div>'
     + '<div class="nc-thoughts" hidden><div class="nc-thoughts-head"><span>Thought Process</span><button type="button" class="nc-bbtn nc-btn-copy-thoughts">Copy</button></div><div class="nc-thoughts-body"></div></div>'
     + '<p class="nc-text"></p><div class="nc-choices" hidden></div></div>';
@@ -344,6 +356,7 @@
   const $ = (s) => el.querySelector(s);
   const globe = $('.nc-globe'), label = $('.nc-label'), textEl = $('.nc-text'), choicesEl = $('.nc-choices'), wave = $('.nc-wave');
   const bodyEl = $('.nc-body'), btitleEl = $('.nc-btitle'), thoughtsEl = $('.nc-thoughts'), thoughtsBodyEl = $('.nc-thoughts-body'), agentsEl = $('.nc-agents');
+  const activityEl = $('.nc-activity'), activityRowsEl = $('.nc-activity-rows'), planEl = $('.nc-aplan'), planRowsEl = $('.nc-aplan-rows'), planTitleEl = $('.nc-aplan-title'), planCloseEl = $('.nc-aplan-close');
   const btnAgents = $('.nc-btn-agents'), rbtnAgents = $('.nc-rbtn-agents');
   const btnThoughts = $('.nc-btn-thoughts'), rbtnThoughts = $('.nc-rbtn-thoughts'), btnCopy = $('.nc-btn-copy'), btnCopyThoughts = $('.nc-btn-copy-thoughts');
   const btnStop = $('.nc-btn-stop'), rbtnStop = $('.nc-rbtn-stop'), btnMin = $('.nc-btn-min'), rbtnMin = $('.nc-rbtn-min'), btnClose = $('.nc-btn-close'), rbtnClose = $('.nc-rbtn-close');
@@ -368,7 +381,7 @@
     if (R.safe) R.safe.top = Math.max(R.safeTop0, px);
   };
   // The shape it should have now: open for a prompt, reply, pinned output, thoughts, or active agents (unless folded), else the slim one.
-  const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length)) || st.agents.length);
+  const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length)) || st.agents.length || (st.activityOn && st.activity.length) || st.plan);
   const want = () => (!st.retractT && st.liq?.dir !== 'out' && hasBody() && !st.folded ? 'full' : 'compact');
   // Which side edge it is docked to ('left' | 'right'), or null.
   const sideNow = () => st.pos?.side ?? null;
@@ -544,6 +557,7 @@
     mode: null, open: false, text: '', pinnedText: '', heard: '', mic: 0, lingerAt: 0, linger: 0, speech: null, prompt: null,
     hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true,
     pos: readPos(), bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
+    activity: [], activityOn: true, activityOpen: false, activityTickAt: 0, activityDoneAt: 0, plan: null, planDismissedTurn: null,
     monitor: { activeCount: 0, unreadCount: 0, attentionCount: 0, totalCount: 0, highestSeverity: null, compactText: '' },
   };
   const monitorBusy = () => (st.monitor?.activeCount || 0) > 0 || (st.monitor?.unreadCount || 0) > 0;
@@ -734,6 +748,56 @@
     if (changed) agentsEl.replaceChildren(...[...agentRows.values()].map((r) => r.row));
     agentsEl.hidden = !live.length;
   };
+  // The activity strip: events arrive in sidecar sequence order and are shown newest at the bottom. The folded pill
+  // uses the newest running/waiting row; once idle the last row dims and the normal capsule fold takes it away.
+  const activityCurrent = () => [...st.activity].reverse().find((e) => e.state === 'running' || e.state === 'waiting') ?? st.activity.at(-1) ?? null;
+  const secs = (ms) => `${Math.max(0, Math.floor(ms / 1000))}s`;
+  const activityWords = (now = performance.now()) => {
+    if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) return "Jarvis isn't responding";
+    const e = activityCurrent();
+    if (!e) return '';
+    if (e.state === 'running' || e.state === 'waiting') return `${e.text} (${secs(now - (e.seenAt ?? now))})`;
+    return e.text;
+  };
+  const markFor = (e) => e.state === 'done' ? ['✓', ''] : e.state === 'failed' ? ['×', ''] : e.state === 'waiting' ? ['●', ''] : ['●', 'pulse'];
+  const renderActivity = (now = performance.now()) => {
+    const rows = st.activityOn ? st.activity.slice(-6) : [];
+    activityRowsEl.replaceChildren(...rows.map((e, i) => {
+      const row = document.createElement('div');
+      row.className = `nc-activity-row${i < rows.length - 1 ? ' old' : ''}`;
+      row.dataset.state = e.state;
+      const [mark, pulse] = markFor(e);
+      const m = document.createElement('span'); m.className = `nc-a-mark ${pulse}`; m.textContent = mark;
+      const text = document.createElement('span'); text.textContent = e.text;
+      const ms = document.createElement('span'); ms.className = 'nc-a-ms';
+      ms.textContent = e.state === 'running' || e.state === 'waiting' ? secs(now - (e.seenAt ?? now)) : e.ms != null ? secs(e.ms) : '';
+      row.append(m, text, ms);
+      return row;
+    }));
+    if (st.plan) {
+      planTitleEl.textContent = st.plan.head || 'Plan';
+      planRowsEl.replaceChildren(...st.plan.steps.map((s) => {
+        const row = document.createElement('div'); row.className = 'nc-aplan-row';
+        const m = document.createElement('span'); m.className = 'nc-a-mark'; m.textContent = s.state === 'ok' ? '✓' : s.state === 'bad' ? '×' : s.state === 'now' ? '●' : '○';
+        const text = document.createElement('span'); text.textContent = s.text;
+        row.append(m, text);
+        return row;
+      }));
+    }
+    planEl.hidden = !st.plan;
+    activityEl.hidden = !st.plan && !rows.length;
+  };
+  planCloseEl?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    st.planDismissedTurn = st.plan?.turn ?? null;
+    st.plan = null;
+    renderActivity(); refit();
+  });
+  const activityMode = (e) => e.phase === 'tool' || e.phase === 'agent' ? 'tool'
+    : e.phase === 'answering' || e.phase === 'speaking' ? 'reply'
+    : e.phase === 'done' ? 'done'
+    : e.phase === 'refused' || e.phase === 'stalled' || e.phase === 'stopped' ? 'error'
+    : 'think';
   const refit = () => { if (st.open && !fitQ) fitQ = requestAnimationFrame(() => { fitQ = 0; if (st.open) {
     syncControls();
     textEl.classList.toggle('short', textEl.scrollHeight <= MAX_BODY);
@@ -741,9 +805,10 @@
     edges();
     const bheadH = $('.nc-bhead')?.offsetHeight ? $('.nc-bhead').offsetHeight + 8 : 28;
     const agentsH = agentsEl && !agentsEl.hidden ? agentsEl.offsetHeight + 8 : 0;
+    const activityH = activityEl && !activityEl.hidden ? activityEl.offsetHeight + 8 : 0;
     const thoughtsH = thoughtsEl && !thoughtsEl.hidden ? thoughtsEl.offsetHeight + 8 : 0;
     const choicesH = choicesEl.hidden ? 0 : choicesEl.offsetHeight + 12;
-    bodyEl.style.setProperty('--bh', `${Math.ceil(bheadH + agentsH + thoughtsH + textEl.offsetHeight + choicesH + 30)}px`);
+    bodyEl.style.setProperty('--bh', `${Math.ceil(bheadH + activityH + agentsH + thoughtsH + textEl.offsetHeight + choicesH + 30)}px`);
     apply(want()); } }); };
   const render = () => {
     const activeText = st.text || st.pinnedText;
@@ -898,6 +963,13 @@
     if (playing) { st.talkAt = now; if (st.mode !== 'listen' && st.mode !== 'talk' && st.mode !== 'error' && st.mode !== 'ask') setMode('talk', ''); }
     else if (st.mode === 'talk' && now - (st.talkAt ?? 0) > 400) setMode('done', '');
     if (st.mode === 'listen' || st.mode === 'talk') drawWave(now / 1000);
+    renderActivity(now);
+    const curActivity = activityCurrent();
+    if (st.activityOn && curActivity && !playing && st.mode !== 'listen' && st.mode !== 'ask') {
+      if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) setMode('error', "Jarvis isn't responding");
+      else if (curActivity.state === 'running' || curActivity.state === 'waiting') setMode(activityMode(curActivity), activityWords(now));
+    }
+    if (st.activityDoneAt && !st.activityOpen && now - st.activityDoneAt > 5000 && !st.text && !st.pinnedText && !st.prompt && !st.agents.length && !monitorBusy()) close();
     // Persistence rule: when output text is displayed, never auto-dismiss on a timer; wait for deliberate Minimize or Close.
     if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting') && !monitorBusy()) {
       const speaking = st.speech ? !R.voiceOut?.finished?.(st.speech) : playing;
@@ -1388,6 +1460,7 @@
     const activeText = st.text || st.pinnedText || '';
     const words = (activeText.match(/\S+/g) ?? []).length;
     st.linger = clamp(words * 320, 3000, 14000);
+    if (st.activity.length) st.linger = Math.max(st.linger, 5000);
     st.lingerAt = performance.now();
   };
   let notchEnabled = false;
@@ -1462,7 +1535,7 @@
       if (st.mode === 'listen' && st.open) return;
       st.speech = speech ?? null;
       syncThoughtViews();
-      if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0 && !monitorBusy()) { close(); return; }
+      if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0 && !monitorBusy() && !st.activity.length) { close(); return; }
       if (!st.prompt && !st.folded && st.mode !== 'talk' && st.mode !== 'error') setMode('done', '');
       if (st.text && !st.prompt && st.mode !== 'error') announce(st.text);
       linger();
@@ -1507,6 +1580,38 @@
       syncThoughtViews();
     },
     get thoughtsShown() { return st.showThoughts; },
+    setActivity(on) {
+      st.activityOn = on !== false;
+      renderActivity();
+      if (!st.activityOn) setMode(null, '');
+      if (st.open) apply(want());
+    },
+    activity(e) {
+      if (!e || !Number.isFinite(e.seq)) return;
+      const ev = { ...e, seenAt: performance.now() };
+      if (ev.phase === 'heard') st.activity = [];
+      st.activity.push(ev);
+      st.activity.sort((a, b) => a.seq - b.seq);
+      if (st.activity.length > 30) st.activity.splice(0, st.activity.length - 30);
+      if (ev.phase === 'heard') { st.activityOpen = true; st.activityDoneAt = 0; }
+      if (ev.phase === 'done' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); }
+      st.activityTickAt = performance.now();
+      renderActivity();
+      if (!st.activityOn || !notchEnabled) return;
+      setMode(activityMode(ev), activityWords());
+      show();
+      refit();
+    },
+    activityTick() {
+      st.activityTickAt = performance.now();
+    },
+    setPlan(e) {
+      if (!e || !Array.isArray(e.steps)) return;
+      st.plan = { head: e.head || 'Plan', steps: e.steps.map((s) => ({ text: String(s.text ?? ''), state: String(s.state ?? '') })) };
+      renderActivity();
+      show();
+      refit();
+    },
     // Background agents still working or waiting for a yes (host.js keeps the list): shown in the capsule with what
     // each is doing and its own Cancel. In capsule mode they bring the capsule out by themselves and hold it open;
     // when the last one ends, a capsule with nothing else in it folds away.

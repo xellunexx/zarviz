@@ -446,7 +446,7 @@
         break;
       }
       // The parts of a "do this, then that" request, ticking off.
-      case 'trail': a.cards?.trail(e); break;
+      case 'trail': if (notchOn()) N().setPlan?.(e); else a.cards?.trail(e); break;
       case 'emote':
         nextMood = MOODS[e.action] ?? null;
         if (!capR()) a.act(e.action);
@@ -585,6 +585,7 @@
     if (m.kind === 'ui_prefs') {
       if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
       if (m.showThoughts != null) Jarvis.notch?.setThoughts?.(m.showThoughts);
+      if (m.showActivity != null) Jarvis.notch?.setActivity?.(m.showActivity);
       return;
     }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
@@ -622,6 +623,8 @@
       }
       return;
     }
+    if (m.kind === 'activity') { Jarvis.notch?.activity?.(m.e); return; }
+    if (m.kind === 'activity_tick') { Jarvis.notch?.activityTick?.(m); return; }
     if (!getAgent()) return;
     if (m.kind === 'hands') {
       // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
