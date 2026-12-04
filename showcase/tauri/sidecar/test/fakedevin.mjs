@@ -20,18 +20,20 @@ if (argv[0] === 'auth' && argv[1] === 'status') {
   console.log('Logged in (via Devin).'); process.exit(0);
 }
 if (argv[0] === 'models') {
-  console.log(['Available models (5 families)', '', 'Adaptive (adaptive)',
+  const rows = ['Available models (3 families)', '', 'Adaptive (adaptive)',
     '  adaptive                     Adaptive  [$0.5 / 1M Input]', '',
     'SWE-2.1 (swe-2.1)',
     '  swe-2-1                      SWE-2.1  [262K context, Free]',
     '  swe-2-1-medium               SWE-2.1 Medium  [262K context, Free]',
     '  swe-2-1-high                 SWE-2.1 High  [262K context, Free]', '',
     'Claude Opus 5.5 (claude-opus-5-5)',
-    '  claude-opus-5-5-high         Claude Opus 5.5 High  [200K context, $5 / 1M Input]', '',
+    '  claude-opus-5-5-high         Claude Opus 5.5 High  [200K context, $5 / 1M Input]'];
+  if (process.env.FAKE_DEVIN_TEST_MODELS === '1') rows[0] = 'Available models (5 families)', rows.push('',
     'Test chat slow (swe-chatslow)',
     '  swe-chatslow                 Test Chat Slow  [64K context, Free]', '',
     'Test chat silent (swe-chatsilent)',
-    '  swe-chatsilent               Test Chat Silent  [64K context, Free]'].join('\n'));
+    '  swe-chatsilent               Test Chat Silent  [64K context, Free]');
+  console.log(rows.join('\n'));
   process.exit(0);
 }
 const config = argv[argv.indexOf('--config') + 1];

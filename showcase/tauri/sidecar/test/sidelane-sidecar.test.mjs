@@ -16,7 +16,7 @@ const dataDir = path.join(data, 'Jarvis', 'Data');
 const fakeLog = path.join(home, 'fake-devin.ndjson');
 
 function start() {
-  const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: data, JARVIS_DEVIN: FAKE_DEVIN, FAKE_DEVIN_LOG: fakeLog };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: data, JARVIS_DEVIN: FAKE_DEVIN, FAKE_DEVIN_LOG: fakeLog, FAKE_DEVIN_TEST_MODELS: '1' };
   for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$/.test(k)) delete env[k];
   const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   let err = '', buf = '';
