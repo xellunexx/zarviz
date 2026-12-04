@@ -17,7 +17,7 @@ process.env.HOME = process.env.USERPROFILE = tmp;
 process.env.JARVIS_DATA_DIR = path.join(tmp, 'data');
 process.env.JARVIS_FAKE_AGENT = fileURLToPath(new URL('./fakelimits.mjs', import.meta.url));
 process.env.FAKE_STEP_MS = '15';
-const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentsRoot, createAgents } = await import('../agents.mjs');
+const { AGENT_BUDGET, AGENT_BUDGET_MIN, agentBudget, agentSystem, agentsRoot, createAgents } = await import('../agents.mjs');
 const { checkOpen, checkRead, checkWrite } = await import('../safety.mjs');
 const MIN = 60_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -127,6 +127,20 @@ for (const [saved, turns, mins, said] of [[{ turns: 40, minutes: 90 }, 40, 90, '
   d.mgr.stopAll();
 }
 
+// ---- 2. The agent is told its budget: how many turns and minutes, to save work as it goes, and to finish in time
+for (const type of ['maker', 'researcher', 'organizer', 'operator']) {
+  const sys = agentSystem(type, { dir: '/x/a', userName: 'Ken', budget: { turns: 250, minutes: 120 } });
+  assert.ok(sys.includes('This run has a budget: 250 turns (each reply of yours is one turn) and 120 minutes of work.'), `${type} is told its turns and minutes`);
+  assert.ok(sys.includes('save your work to files as you go (finished things in files/, notes in work/)'), `${type} is told to save as it goes`);
+  assert.ok(sys.includes('call finish before the budget ends'), `${type} is told to finish in time`);
+  assert.ok(sys.includes('When you are told the budget is nearly used, start nothing new: write down what you have and call finish.'), `${type} is told what a warning asks of it`);
+  assert.ok(agentSystem(type, { dir: '/x/a', budget: { turns: 30, minutes: 15 } }).includes('This run has a budget: 30 turns (each reply of yours is one turn) and 15 minutes of work.'), 'the numbers are the run\'s own');
+  // No budget given (a caller that has none): nothing is said about one, and the rest of the prompt is as it was.
+  const plain = agentSystem(type, { dir: '/x/a', userName: 'Ken' });
+  assert.ok(!/budget/i.test(plain), `${type}: no budget, no word of one`);
+  assert.equal(sys.replace(/\nThis run has a budget:[^\n]*/, ''), plain, `${type}: the budget is one added line`);
+}
+
 // ---------- part B: the real worker in its own process, with a stand-in model ----------
 // live(): a manager that forks agentrun.mjs for real. Its clock is the test's (it only moves when the test says), and
 // the test asks it to look (check) itself, so nothing here depends on how fast the machine is.
@@ -169,6 +183,18 @@ function live({ saved, route = 'api' } = {}) {
   const end = await r.end;
   assert.equal(r.said().find((l) => l.prompt).maxTurns, 10, 'the model runs under the cap from the settings');
   assert.deepEqual([end.type, end.agent.reason], ['fail', 'Used all its 10 turns']);
+  // And it was told: the worker's system prompt carries this run's own numbers.
+  assert.ok(r.said()[0].system.includes('This run has a budget: 10 turns (each reply of yours is one turn) and 10 minutes of work.'), 'the worker tells the model its budget');
+  x.mgr.stopAll();
+}
+{
+  // On the defaults the model is told the defaults.
+  const x = live();
+  const r = await x.run('wrap', 'Defaults told');
+  await until(() => x.mgr.get(r.a.id).turns >= 2, 10_000, 'two turns');
+  fs.writeFileSync(path.join(r.a.dir, 'work', 'stop'), '');
+  assert.equal((await r.end).type, 'done');
+  assert.ok(r.said()[0].system.includes('This run has a budget: 250 turns (each reply of yours is one turn) and 120 minutes of work.'));
   x.mgr.stopAll();
 }
 

@@ -152,8 +152,10 @@ async function run({ agent: a, model: md, content }) {
   if (md.modelInfo) registerRuntimeModels([md.modelInfo]);
   const ctl = new AbortController();
   const budget = (md.budget ?? 100_000) * 3.6;
+  // The run's turns and minutes of work, as the manager set them (agents.mjs): the agent is told both.
+  const limits = a.maxTurns && a.minutes ? { turns: a.maxTurns, minutes: a.minutes } : null;
   const common = {
-    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? AGENT_BUDGET.turns,
+    model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns, budget: limits }), tools, maxTurns: a.maxTurns ?? AGENT_BUDGET.turns,
     thinking: md.thinking ?? undefined, signal: ctl.signal, priorMessages: [], transformContext: (msgs) => trimRun(msgs, budget),
   };
   const Fake = process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;
