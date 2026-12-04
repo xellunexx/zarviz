@@ -81,6 +81,7 @@ assert.deepEqual(types, ['text_delta'], 'a normal run is unchanged');
   advance(180);
   assert.equal(retried.text, original.text, 'the retried prompt is the original request');
   assert.equal(retried.info.text, 'No answer from the fake silent model.', 'the warning is only retry metadata');
+  assert.equal(retried.info.requestText, original.text, 'the retry can recognize its own request');
   assert.equal(retried.info.count, 1);
 }
 // Regression: the one-minute warning rides on the turn's already-open voice. The three-minute stall notice does not:

@@ -1,6 +1,6 @@
-// The real sidekick.mjs with the fake Devin CLI: a silent model is cut off, and the three-minute notice gets a new
-// voice after the turn's own voice is aborted. If it is queued on the turn voice instead, that abort eats it and no
-// second speech stream ever opens. No network, no real keys, no real audio. Run: node test\stallvoice-sidecar.test.mjs
+// The real sidekick.mjs with the fake Devin CLI: a silent model is cut off, and the three-minute notice is the first
+// thing said on the retry turn's own voice. If it opens a separate voice instead, the retry's speech.start() kills it.
+// No network, no real keys, no real audio. Run: node test\stallvoice-sidecar.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -36,6 +36,11 @@ function startStudio() {
     sockets.push(rec); events.push({ type: 'open', id });
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const sendJson = (o) => {
+      const payload = Buffer.from(JSON.stringify(o));
+      const header = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 255]);
+      socket.write(Buffer.concat([header, payload]));
+    };
     let buf = Buffer.alloc(0);
     const closed = () => { if (!rec.closed) { rec.closed = true; events.push({ type: 'close', id }); } };
     socket.on('data', (chunk) => {
@@ -52,7 +57,12 @@ function startStudio() {
         const payload = Buffer.from(buf.subarray(at, at + len));
         if (masked) { const mask = buf.subarray(maskAt, maskAt + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4]; }
         buf = buf.subarray(at + len);
-        if (op === 1) rec.texts.push(payload.toString('utf8'));
+        if (op === 1) {
+          const text = payload.toString('utf8');
+          rec.texts.push(text); events.push({ type: 'text', id, text });
+          sendJson({ type: 'start', sample_rate: 24000 });
+          sendJson({ type: 'done' });
+        }
         else if (op === 8) { closed(); try { socket.end(); } catch { /* already closed */ } }
       }
     });
@@ -131,13 +141,20 @@ try {
   await until(() => speechSockets().length >= 1, 'the turn voice socket', s);
   await until(() => / stalled /.test(logText()), 'the silent-model stall', s);
 
-  await until(() => speechSockets().length >= 2 && speechSockets()[0].closed && speechSockets()[1].texts.some((t) => t.includes('No answer from') && t.includes('trying once more')), 'the stall notice on a new voice after the turn voice closed', s);
-  const [turnVoice, noticeVoice] = speechSockets();
+  await until(() => speechSockets().length >= 2 && speechSockets()[0].closed && speechSockets()[1].texts[0]?.includes('No answer from') && speechSockets()[1].texts[0]?.includes('trying once more'), 'the stall notice as the first text on the retry voice', s);
+  const [turnVoice, retryVoice] = speechSockets();
   assert.equal(turnVoice.texts.some((t) => t.includes('trying once more')), false, 'the notice is not queued on the voice being aborted');
   const firstOpen = studio.events.findIndex((e) => e.type === 'open' && e.id === turnVoice.id);
   const firstClose = studio.events.findIndex((e) => e.type === 'close' && e.id === turnVoice.id);
-  const secondOpen = studio.events.findIndex((e) => e.type === 'open' && e.id === noticeVoice.id);
-  assert.ok(firstOpen >= 0 && firstClose > firstOpen && secondOpen > firstClose, `notice voice opened after the turn voice closed: ${JSON.stringify(studio.events)}`);
+  const secondOpen = studio.events.findIndex((e) => e.type === 'open' && e.id === retryVoice.id);
+  assert.ok(firstOpen >= 0 && firstClose > firstOpen && secondOpen > firstClose, `the retry voice opened after the turn voice closed: ${JSON.stringify(studio.events)}`);
+  await until(() => fakeEntries().filter((e) => e.prompt).length === 2, 'the retry fake model call', s);
+  await until(() => retryVoice.texts.slice(1).some((t) => t.includes('Echo:') || t.includes('stay silent')), 'the retry answer on the notice-carrying voice', s);
+  const answerAt = studio.events.findIndex((e) => e.type === 'text' && e.id === retryVoice.id && (e.text.includes('Echo:') || e.text.includes('stay silent')));
+  const retryCloseAt = studio.events.findIndex((e) => e.type === 'close' && e.id === retryVoice.id);
+  assert.ok(answerAt >= 0 && (retryCloseAt < 0 || retryCloseAt > answerAt), `the voice carrying the notice was not closed before the retry answer: ${JSON.stringify(studio.events)}`);
+  await settle(250);
+  assert.equal(speechSockets().length, 2, `the notice did not open a separate voice before the retry: ${JSON.stringify(studio.events)}`);
   await until(() => / request_done /.test(logText()), 'the aborted turn to finish', s);
   await until(() => fakeEntries().filter((e) => e.cancel).length === 1, 'the silent fake model call to be cancelled', s);
   assert.match(logText(), /stalled \{[^\n]*"retry":true/, 'the first stall is the one retried');

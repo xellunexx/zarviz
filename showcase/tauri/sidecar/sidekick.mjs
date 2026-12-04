@@ -1933,7 +1933,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
-  const retrying = retryInfo?.text === text ? retryInfo : null, retryCount = retrying?.count ?? 0;
+  const retrying = retryInfo && (retryInfo.text === text || retryInfo.requestText === text) ? retryInfo : null, retryCount = retrying?.count ?? 0;
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
@@ -1964,6 +1964,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
+  if (voice && retrying?.requestText) voice.say(retrying.text);
   let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0, stallNotice = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
@@ -2057,10 +2058,11 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         const notice = first ? `No answer from ${modelName(config.model)} for three minutes. I'm stopping that call and trying once more.`
           : `No answer from ${modelName(config.model)} after the retry, so I'm stopping.`;
         logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
-        if (first && ownRequest) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
+        const willRetry = first && ownRequest;
+        if (willRetry) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
         activityStream.stalled(turn, notice, Date.now() - use.t);
         say(notice, 'concerned');
-        stallNotice = notice;
+        stallNotice = willRetry ? null : notice;
         ctl.abort();
       },
     });
