@@ -1,5 +1,6 @@
 // Failed agent requests must not crash the sidecar. Run: npm test
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { AgentStream } from '@kenkaiiii/gg-agent';
 import { agentEvents, modelWatch, retryAfterSilentModel, stallWatch } from '../agentstream.mjs';
 
@@ -81,5 +82,12 @@ assert.deepEqual(types, ['text_delta'], 'a normal run is unchanged');
   assert.equal(retried.text, original.text, 'the retried prompt is the original request');
   assert.equal(retried.info.text, 'No answer from the fake silent model.', 'the warning is only retry metadata');
   assert.equal(retried.info.count, 1);
+}
+// Regression: watchdog warnings ride on the turn's already-open voice; they never open a second speech stream.
+{
+  const sidekick = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  assert.match(sidekick, /function voiceOnly\(text, openVoice = null\)/, 'warnings can use the open turn voice');
+  assert.match(sidekick, /voiceOnly\(waiting, voice\)/, 'the one-minute warning uses the turn voice');
+  assert.match(sidekick, /voiceOnly\(notice, voice\)/, 'the silent-model warning uses the turn voice');
 }
 console.log('agent stream ok');

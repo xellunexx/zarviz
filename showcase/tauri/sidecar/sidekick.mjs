@@ -209,6 +209,7 @@ const geminiVoice = () => config.geminiVoices?.[config.look] ?? GEMINI_LOOK_VOIC
 const msVoice = () => config.microsoftVoices?.[config.look] ?? MS_LOOK_VOICES[config.look] ?? MS_DEFAULT_VOICE;
 const elVoice = () => config.elevenlabsVoices?.[config.look] ?? EL_DEFAULT_VOICE;
 const studioVoice = () => config.studioVoices?.[config.look] ?? null;
+const firstStudioVoice = () => Object.values(config.studioVoices ?? {}).find((v) => typeof v === 'string' && v) ?? null;
 // Its name is its look's: JARVIS, GlayOS, Ultren, Sarah, Adrian or Rita X. Jarvis is the app.
 const lookName = () => (LOOKS.find(([id]) => id === config.look) ?? LOOKS[0])[1];
 // What each says when it's picked, in its own voice (Settings and the setup guide show the same words).
@@ -374,7 +375,7 @@ async function syncGeminiVoiceKey() {
 function aimSpeaker(id) {
   speech.setProvider(id);
   speech.setStudioSpeak?.(config.studioSpeak); // how much VoiceStudio says out loud
-  if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
+  if (TTS[id]?.local) speech.setLocalVoice(studioVoice(), firstStudioVoice());
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
   else if (id === 'microsoft') speech.setVoice(msVoice());
   else if (id === 'elevenlabs') { speech.setVoice(elVoice()); speech.setModel(config.elevenlabsModel); }
@@ -601,8 +602,11 @@ function claudeRefusalLine(p) {
   signinRefusals.add(key);
   return state.signedIn ? "Claude refused the saved sign-in from Jarvis's Claude store." : "Claude's saved sign-in is missing from Jarvis's Claude store.";
 }
-function voiceOnly(text) {
+// A warning that must be heard. While a turn already has its voice open it is queued on that voice (no second
+// speech stream); otherwise it gets a short voice of its own.
+function voiceOnly(text, openVoice = null) {
   try {
+    if (openVoice) { openVoice.say(text); return; }
     const v = speech.start();
     if (v) { v.say(text); v.end(); }
   } catch {}
@@ -2033,7 +2037,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       onWaiting: (ms) => {
         const waiting = ms === MODEL_WAIT_AMBER_MS ? `Still waiting for ${modelName(config.model)} (20 s)` : `No answer from ${modelName(config.model)} for a minute`;
         activityStream.stalled(turn, waiting, ms);
-        if (ms === MODEL_WAIT_SPEAK_MS) { say(waiting, 'concerned'); voiceOnly(waiting); }
+        if (ms === MODEL_WAIT_SPEAK_MS) { say(waiting, 'concerned'); voiceOnly(waiting, voice); }
       },
       onStall: () => {
         stalled = true;
@@ -2043,7 +2047,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         logLine('stalled', { turn, ms: Date.now() - use.t, retry: first });
         if (first && ownRequest) retryNext = retryAfterSilentModel({ text, image, note, byVoice, listenAfter, news }, notice, retryCount + 1);
         activityStream.stalled(turn, notice, Date.now() - use.t);
-        say(notice, 'concerned'); voiceOnly(notice);
+        say(notice, 'concerned'); voiceOnly(notice, voice);
         ctl.abort();
       },
     });
@@ -2378,7 +2382,7 @@ function setLook(l) {
   else if (tts().id === 'gemini') speech.setVoice(geminiVoice());
   else if (tts().id === 'microsoft') speech.setVoice(msVoice());
   else if (tts().id === 'elevenlabs') speech.setVoice(elVoice());
-  else speech.setLocalVoice(studioVoice());
+  else speech.setLocalVoice(studioVoice(), firstStudioVoice());
   ui({ kind: 'look', look: l }); menu();
   // Spoken only: the picker shows the words. Not over a reply, and a quick run of picks only says the last one.
   if (changed && VOICE_ON() && !busy) {
@@ -2440,15 +2444,15 @@ function setStudioVoice(id) {
   else if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id) || id.includes('..') || (known?.length && !known.some((v) => v.id === id))) return;
   if (id === studioVoice()) return;
   config.studioVoices = { ...config.studioVoices, [config.look]: id }; saveConfig(); // this look's
-  speech.setLocalVoice(id);
+  speech.setLocalVoice(id, firstStudioVoice());
   menu(); if (onboarding) obState();
   if (tts().local && VOICE_ON()) speakLine('This is my new voice.');
 }
 // VoiceStudio for the Voice page and the guide: checked yet, ready or why not, its engine, and the voices saved there.
 const studioState = () => {
   const l = speech.local;
-  if (!l) return { checking: true, voice: speech.localVoice };
-  return { ok: !!l.ok, reason: l.reason ?? null, message: l.message ?? null, engine: l.engineName ?? l.engine ?? null, voices: (l.voices ?? []).slice(0, 200).map((v) => ({ id: v.id, name: v.name })), voice: speech.localVoice };
+  if (!l) return { checking: true, voice: speech.localVoice, voiceMeta: speech.localVoiceInfo };
+  return { ok: !!l.ok, reason: l.reason ?? null, message: l.message ?? null, engine: l.engineName ?? l.engine ?? null, voices: (l.voices ?? []).slice(0, 200).map((v) => ({ id: v.id, name: v.name })), voice: speech.localVoice, voiceMeta: speech.localVoiceInfo };
 };
 
 // A Microsoft voice: one from the resource's list (read by the key check), else one in Microsoft's naming.
