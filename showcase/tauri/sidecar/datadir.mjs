@@ -1,5 +1,6 @@
 // Where Jarvis keeps everything: one visible folder, ~/Jarvis, with Agents/, Skills/ and Data/ (settings, memory,
-// chats, logs, usage, jobs, MCP servers, sync state, catalogs). Sign-in stays in ~/.gg/auth.json (shared with GG Coder).
+// chats, logs, usage, jobs, MCP servers, sync state, catalogs). Claude's sign-in is Jarvis-owned under Data/signin;
+// other provider auth stays in ~/.gg/auth.json (shared with GG Coder).
 // Data used to live in ~/.gg/sidekick and ~/.gg/sidekick.json. The first run after the update copies it across,
 // checks the copy and only then switches; the old copy is never deleted, and if anything fails this run keeps using it.
 // JARVIS_DATA_DIR (tests and benchmarks) stands in for the home folder, so they exercise the same migration.

@@ -1,6 +1,6 @@
 // Sidekick brain: a gg-agent Agent with tools whose calls drive the sidekick's animations.
 // Talks to the Tauri shell over stdio, one JSON object per line. stdout is the protocol, so all
-// logging goes to stderr. Auth is GG Coder's ~/.gg/auth.json, shared with the app and CLI.
+// logging goes to stderr. Most auth is GG Coder's ~/.gg/auth.json; Claude's credential is Jarvis-owned (claudeauth.mjs).
 //
 // in:  {type:'menu', id} {type:'answer', id, text} {type:'ui_ready'}
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
@@ -23,9 +23,8 @@ import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunc
 import { agentEvents, stallWatch } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
-  AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, claudeCodeEnv, dualAuthProvider, ensureClaudeCodeBinary, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
-  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, resolveClaudeCodeBinary, revokeChatGPTSignIn, signInWithClaudeCode,
-  signOutOfClaudeCode, storageKeyProvider,
+  AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
+  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, revokeChatGPTSignIn, storageKeyProvider,
 } from '@kenkaiiii/gg-core';
 import { execFile, execFileSync, fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +80,7 @@ import { cleanOpacity, createUiWire } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
+import { ensureJarvisClaudeBinary, jarvisClaudeEnv, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
 import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
@@ -128,11 +128,11 @@ const BRAIN_NAME = brainName(accountNames({ user: (() => { try { return os.userI
 const WORKDIR = JARVIS_DIR;
 try { mkdirSync(WORKDIR, { recursive: true }); } catch (e) { console.error(`[workdir] couldn't make ${WORKDIR}: ${e.message}`); }
 // Settings, sessions, memory and logs are in ~/Jarvis/Data (datadir.mjs; JARVIS_DATA_DIR moves it for tests and
-// benchmarks); sign-in stays in ~/.gg.
+// benchmarks); Claude's sign-in is Jarvis-owned there too, other auth stays in ~/.gg.
 // The only sign-ins: Claude runs through Claude Code (downloaded once, about 140 MB; it keeps the token, auth.json
 // a marker), ChatGPT is Continue with ChatGPT. Everything else, Kimi, Grok and Gemini included, takes an API key.
 const OAUTH = {
-  anthropic: (cb, signal) => signInWithClaudeCode(auth, cb, { signal }),
+  anthropic: (cb, signal) => signInJarvisClaude(auth, cb, { signal }),
   // The current sign-in's ID token skips OpenAI's account picker.
   openai: async (cb, signal) => { const previous = await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null); return loginChatGPT(cb, { ...(previous ? { previous } : {}), signal }); },
 };
@@ -546,6 +546,7 @@ async function envKeys() {
 }
 async function refreshAuthNow() {
   await envKeys();
+  await repairClaudeMarker(auth);
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
   for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push(auth.hasProviderAuth(p).catch(() => false).then(set(signedIn, p)));
@@ -1255,12 +1256,12 @@ const requestBudget = () => Math.min(config.lite ? LITE_BUDGET : BUDGET_CAP, get
 // Claude Code's session for this conversation, so a rebuilt agent continues it instead of starting over.
 let ccResume = null;
 const claudeCode = claudeCodeInstaller({
-  resolve: () => resolveClaudeCodeBinary(), ensure: () => ensureClaudeCodeBinary(), log: (r) => logLine('claude_code_install', r),
+  resolve: () => resolveJarvisClaudeBinary(), ensure: () => ensureJarvisClaudeBinary(), log: (r) => logLine('claude_code_install', r),
 });
 // The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider).
 async function claudeCodeRoute(provider = config.provider) {
   if (provider !== 'anthropic' || !(await auth.hasClaudeCodeLogin().catch(() => false))) return null;
-  return { executable: claudeCode.binary(), env: claudeCodeEnv() };
+  return { executable: claudeCode.binary(), env: jarvisClaudeEnv() };
 }
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
 // Never routes an agent onto the metered Anthropic API (provider=anthropic, route=api); Claude lanes require a
@@ -2238,7 +2239,7 @@ async function signOut(provider) {
     if (provider === 'local') { for (const x of servers()) { await auth.removeLocalEndpoint(x.id); forgetLocal(x.id); } local.status.clear(); }
     else {
       // Claude Code here is Jarvis' own copy, so this signs only Jarvis out.
-      if (provider === 'anthropic' && await auth.hasClaudeCodeLogin()) await signOutOfClaudeCode(auth);
+      if (provider === 'anthropic') await signOutJarvisClaude(auth);
       const plan = provider === 'openai' ? await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null) : null;
       for (const k of accountKeys(provider)) await auth.clearCredentials(k);
       if (plan) revokeChatGPTSignIn(plan).catch(() => {});

@@ -3,10 +3,31 @@
 // GG_CLAUDE_CODE_URL_FILE (what gg-core's BROWSER hook would capture), then signs in, or refuses with
 // FAKE_CLAUDE_MODE=deny. No network, no browser.
 import fs from 'node:fs';
+import path from 'node:path';
 
 const argv = process.argv.slice(2), state = process.env.FAKE_CLAUDE_STATE;
+const configDir = process.env.CLAUDE_CONFIG_DIR;
+const writeConfigSignIn = () => {
+  if (!configDir) return;
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: 'fake-access', refreshToken: 'fake-refresh', expiresAt: Date.now() + 3600_000, subscriptionType: 'fake-plan' },
+  }));
+  fs.writeFileSync(path.join(configDir, '.claude.json'), JSON.stringify({
+    oauthAccount: { accountUuid: 'fake-account', organizationUuid: 'fake-org', emailAddress: 'ken@example.com' },
+  }));
+};
+const clearConfigSignIn = () => {
+  if (!configDir) return;
+  fs.rmSync(path.join(configDir, '.credentials.json'), { force: true });
+};
 if (argv[0] === 'auth' && argv[1] === 'status') {
   console.log(JSON.stringify(fs.existsSync(state) ? { loggedIn: true, authMethod: 'claude.ai', email: 'ken@example.com' } : { loggedIn: false }));
+  process.exit(0);
+}
+if (argv[0] === 'auth' && argv[1] === 'logout') {
+  fs.rmSync(state, { force: true });
+  clearConfigSignIn();
   process.exit(0);
 }
 if (argv[0] === 'auth' && argv[1] === 'login') {
@@ -15,6 +36,7 @@ if (argv[0] === 'auth' && argv[1] === 'login') {
   setTimeout(() => {
     if (process.env.FAKE_CLAUDE_MODE === 'deny') { console.error('Error: OAuth access was denied'); process.exit(1); }
     fs.writeFileSync(state, 'in');
+    writeConfigSignIn();
     process.exit(0);
   }, 400);
 } else { console.error(`fake claude: unexpected ${argv.join(' ')}`); process.exit(2); }

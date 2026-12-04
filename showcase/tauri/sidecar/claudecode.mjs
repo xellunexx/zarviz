@@ -372,7 +372,7 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'K
 // Refused outright (review fix, 29 Nov): an allow rule in the user's or a trusted project's settings decides before
 // canUseTool is asked. Both levels: the tools that set work going after the run.
 const LATER_TOOLS = ['CronCreate', 'CronDelete', 'RemoteTrigger', 'ScheduleWakeup'];
-const NOT_PASSED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR'];
+const NOT_PASSED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CONFIG_DIR'];
 export function ownSdkOptions({ access, cwd, model, append = '', trusted = false, guard = [], bridge, executable, abortController, stderr, resume }) {
   const env = { ...process.env };
   for (const k of NOT_PASSED) delete env[k];
