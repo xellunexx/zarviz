@@ -26,7 +26,6 @@
     running: 'Running',
     waiting: 'Needs OK',
     blocked: 'Blocked',
-    stale: 'Stale',
     quota: 'Quota / Limit',
     finished: 'Finished',
     failed: 'Failed',
@@ -36,6 +35,7 @@
   function stateLabel(agent) {
     if (!agent) return 'Unknown';
     if (agent.attentionKind === 'timeout') return 'Timed out';
+    if (agent.state === 'stale') return 'Running';
     return STATE_LABELS[agent.state] || String(agent.state || 'Unknown');
   }
 

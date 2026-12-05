@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Watcher liveness: quiet work is not death
+Watcher lane only; no live install was rebuilt, swapped, pushed or installed.
+- The external-run watcher no longer treats output silence or one missing recorded PID as death. A run is alive when its verified process is present, fresh file or lane PROGRESS activity from the current run proves work, or live descendants of the recorded runner are still busy. Activity from before a new scheduled run does not count for that run, and a confirmed reused PID still outranks weak activity evidence.
+- The lane reconciler now uses the same run inspection before ending an AgentOps lane whose registry record disappears, and passes real process start times into the monitor so PID-reuse protection cannot be bypassed by the broader liveness evidence.
+- Residual stale presentation paths were removed: stale/no-output is not a monitor event kind, stale operator news is not rendered, legacy stale notifications are filtered from the agent box, and stale agent cards no longer receive warning styling. `quietMs` remains neutral metadata, not attention.
+- Measured before→after matrix using the previous `agentmonitor.mjs` and the fixed file: quiet Devin lane with fresh lane PROGRESS log `failed/failed/active=false` → `running/null/active=true`; quiet release build with busy descendants `failed/failed/active=false` → `running/null/active=true`; newly started scheduled run `failed/failed/active=false` → `running/null/active=true`; truly dead run stayed `failed/failed/active=false` before and after.
+- Regression coverage is in `showcase/tauri/sidecar/test/agentmonitor.test.mjs` (`devin-progress`, `release-build`, `scheduled-next-run`, `truly-dead`) plus the existing no-stale, PID-reuse, lane-reconcile, and agent-box suites. Focused exits measured during the lane: `agentmonitor.test.mjs` 0, `agentmonitor-nostale.test.mjs` 0, `agentbox.test.mjs` 0, `ledger-lanes.test.mjs` 0, `clilanes.test.mjs` 0, `lanes.test.mjs` 0. Full `npm test` with a throwaway HOME: result recorded in the watcher handoff.
+
 ### Install resume: spoken-focus interruption test gate
 - The resume/sidecar source invariant now encodes ochak's approved exception: exactly the two spoken `focus` interrupt paths may use `interrupt: true`; any additional voice interrupt still fails the test. The focus mechanism itself is unchanged.
 - Measured: before, `node test/resume-sidecar.test.mjs` failed at the broad "spoken text is never queued" assertion while `node test/voicekeywords.test.mjs` passed; after the invariant narrowing, both exit 0.

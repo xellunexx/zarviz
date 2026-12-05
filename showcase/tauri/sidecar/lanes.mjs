@@ -286,7 +286,7 @@ export function createLanes({
         const knownStart = ticksFor(pid) ?? (rec && rec.pid === pid && Number.isFinite(rec.startedAt) ? rec.startedAt : null);
         return who(pid, Number.isFinite(knownStart) ? { startedAt: knownStart } : { notAfter: writtenAt });
       };
-      const r = inspectExternalRun(runDir, meta, { now: now(), isPidAlive: (pid) => STILL_THERE.includes(as(Number(pid))) });
+      const r = inspectExternalRun(runDir, meta, { now: now(), isPidAlive, processStarts: starts });
       if (!r) continue;
       const pid = Number(r.processId ?? r.runnerPid), w = Number.isInteger(pid) && pid > 0 ? as(pid) : null;
       views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: ticksFor(pid) ?? starts.get(pid) ?? null, identity: w } : {}));
@@ -395,8 +395,30 @@ export function createLanes({
     const source = SOURCE_OF[l.kind];
     const w = l.process ? who(l.process.pid, { startedAt: l.process.startedAt }) : 'gone';
     const base = { id: l.id, kind: l.kind, source, cls: 'measured' };
-    if (STILL_THERE.includes(w)) see({ ...base, state: l.kind === 'agentops' ? 'orphaned' : 'unknown', detail: { alive: true, identity: w, why: 'record-gone' } }, c);
-    else see({ ...base, end: l.process ? { state: 'stopped', evidence: w === 'mismatch' ? 'pid-reused' : 'process-gone', cls: 'measured' } : { state: 'stopped', evidence: 'record-gone', cls: 'inferred' }, endedAt: null }, c);
+    if (STILL_THERE.includes(w)) {
+      see({ ...base, state: l.kind === 'agentops' ? 'orphaned' : 'unknown', detail: { alive: true, identity: w, why: 'record-gone' } }, c);
+      return;
+    }
+    // A missing source record is not death by itself for an AgentOps run: its files or descendants can still prove life.
+    if (l.kind === 'agentops') {
+      let runDir = null;
+      for (const dir of agentopsScanDirs) {
+        let entries = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        const ent = entries.find((e) => e.isDirectory() && laneId('agentops', e.name) === l.id);
+        if (ent) { runDir = path.join(dir, ent.name); break; }
+      }
+      if (runDir) {
+        let meta = null;
+        try { meta = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')); } catch {}
+        const r = meta ? inspectExternalRun(runDir, meta, { now: now(), isPidAlive, processStarts: starts }) : null;
+        if (r?.active) {
+          see({ ...base, state: 'orphaned', detail: { alive: true, why: 'record-gone-active' } }, c);
+          return;
+        }
+      }
+    }
+    see({ ...base, end: l.process ? { state: 'stopped', evidence: w === 'mismatch' ? 'pid-reused' : 'process-gone', cls: 'measured' } : { state: 'stopped', evidence: 'record-gone', cls: 'inferred' }, endedAt: null }, c);
   }
 
   // ---------- the cycle ----------

@@ -1,7 +1,7 @@
 // Running-agents control box and operator attention notification surface.
 // Attached to and launched from the active-screen thought/status bar (notch.js: capsule .nc pill / .jt-box),
 // selectable, movable within sensible screen bounds, collapsible/expandable, visually distinct on attention
-// states (finished, blocked/needs-input, failed, timeout/stale, quota/rate-limit), and clutter-free when
+// states (finished, blocked/needs-input, failed, timeout, quota/rate-limit), and clutter-free when
 // zero agents are active and no unacknowledged alerts remain.
 // Follows the overlay surface policy (surface.js): closable, movable, copyable, and obeys --jarvis-opacity.
 // Pure helpers work without a DOM (tested in test/agentbox.test.mjs).
@@ -24,7 +24,6 @@
     finished: 'FINISHED',
     blocked: 'BLOCKED',
     failed: 'FAILED',
-    stale: 'STALE',
     timeout: 'TIMEOUT',
     quota: 'QUOTA',
   };
@@ -48,7 +47,7 @@
     const snap = snapshot && typeof snapshot === 'object' ? snapshot : null;
     const agents = Array.isArray(snap?.agents) ? snap.agents : [];
     const notifications = Array.isArray(snap?.notifications) ? snap.notifications : [];
-    const unreadNotifications = notifications.filter((n) => n && !n.acknowledged);
+    const unreadNotifications = notifications.filter((n) => n && !n.acknowledged && n.kind !== 'stale');
     const wantsAttention = (a) => a.needsAttention || (Array.isArray(a.unreadEventIds) && a.unreadEventIds.length > 0);
     const hideFailed = uiState.hideFailed === true;
     const failedCount = agents.filter(isFailed).length;
@@ -432,7 +431,7 @@
   function dotClassFor(agent, unreadCount = 0) {
     if (!agent) return unreadCount > 0 ? 'agb-dot warn' : 'agb-dot idle';
     if (isRed(agent)) return 'agb-dot err';
-    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota') return 'agb-dot warn';
+    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'quota') return 'agb-dot warn';
     if (agent.state === 'finished') return (agent.unreadEventIds?.length ?? 0) > 0 ? 'agb-dot ok blink' : 'agb-dot ok';
     if (agent.active) return 'agb-dot';
     return 'agb-dot idle';
@@ -441,7 +440,7 @@
   function pillClassFor(agent) {
     if (!agent) return 'agb-pill idle';
     if (isRed(agent)) return 'agb-pill err';
-    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'stale' || agent.state === 'quota') return 'agb-pill warn';
+    if (agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'quota') return 'agb-pill warn';
     if (agent.state === 'finished') return 'agb-pill ok';
     if (agent.active) return 'agb-pill';
     return 'agb-pill idle';

@@ -168,15 +168,83 @@ try {
 
     // (d) Exited-unread crash (status still "running" but PID dead, no DONE.txt)
     const unreadDir = writeFixtureRun(runsDir, 'agy-crashed', {
-      meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 9999, runnerPid: 9998, startedAt: new Date(now - 120_000).toISOString() },
+      meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 9999, runnerPid: 9998, startedAt: new Date(now - 2 * 3600_000).toISOString() },
       stderr: 'FATAL ERROR: Reached heap limit\n',
-      mtimeMs: now - 30_000,
+      mtimeMs: now - 90 * 60_000,
     });
-    const rUnread = inspectExternalRun(unreadDir, JSON.parse(fs.readFileSync(path.join(unreadDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rUnread = inspectExternalRun(unreadDir, JSON.parse(fs.readFileSync(path.join(unreadDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rUnread.state, 'failed');
     assert.equal(rUnread.effectiveStatus, 'exited-unread');
     assert.equal(rUnread.attentionKind, 'failed');
     assert.equal(rUnread.active, false);
+
+    // Regression: a quiet Devin lane whose stdout is empty is still alive when its lane PROGRESS log moves.
+    // The lane log lives beside the lane prompt, not inside the run dir.
+    const laneDir = path.join(base, 'lane-progress');
+    fs.mkdirSync(laneDir, { recursive: true });
+    const promptFile = path.join(laneDir, 'PROMPT.txt');
+    const progressFile = path.join(laneDir, 'PROGRESS-devin.log');
+    fs.writeFileSync(promptFile, 'work the lane\n');
+    fs.writeFileSync(progressFile, '04:00 still working\n');
+    fs.utimesSync(progressFile, (now - 30_000) / 1000, (now - 30_000) / 1000);
+    const progressDir = writeFixtureRun(runsDir, 'devin-progress', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 9101, runnerPid: 9100, promptFile, startedAt: new Date(now - 6 * 60_000).toISOString() },
+      stdout: '',
+      stderr: '',
+      mtimeMs: now - 6 * 60_000,
+    });
+    const rProgressAlive = inspectExternalRun(progressDir, JSON.parse(fs.readFileSync(path.join(progressDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    assert.equal(rProgressAlive.state, 'running', 'recent PROGRESS activity keeps a quiet lane alive');
+    assert.equal(rProgressAlive.active, true);
+    assert.equal(rProgressAlive.needsAttention, false);
+    assert.equal(rProgressAlive.attentionKind, null);
+
+    // Regression: a release build can be silent for ten minutes while cargo/npm/node descendants are still busy.
+    const buildDir = writeFixtureRun(runsDir, 'release-build', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 9201, runnerPid: 9200, startedAt: new Date(now - 12 * 60_000).toISOString() },
+      stdout: 'Starting release build...\n',
+      stderr: '',
+      mtimeMs: now - 11 * 60_000,
+    });
+    const rBuildAlive = inspectExternalRun(buildDir, JSON.parse(fs.readFileSync(path.join(buildDir, 'run.json'), 'utf8')), {
+      now,
+      isPidAlive,
+      processTable: [
+        { pid: 9201, ppid: 9200, name: 'devin.exe' },
+        { pid: 9301, ppid: 9201, name: 'cargo.exe' },
+        { pid: 9302, ppid: 9301, name: 'rustc.exe' },
+      ],
+    });
+    assert.equal(rBuildAlive.state, 'running', 'busy descendants keep a quiet build alive');
+    assert.equal(rBuildAlive.active, true);
+    assert.equal(rBuildAlive.needsAttention, false);
+    assert.equal(rBuildAlive.attentionKind, null);
+
+    // Regression: a scheduled job's clock belongs to the new run, not the lane's previous quiet period.
+    const scheduledDir = writeFixtureRun(runsDir, 'scheduled-next-run', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: null, runnerPid: null, startedAt: new Date(now - 30_000).toISOString() },
+      stdout: '',
+      stderr: '',
+      mtimeMs: now - 30_000,
+    });
+    const rScheduled = inspectExternalRun(scheduledDir, JSON.parse(fs.readFileSync(path.join(scheduledDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    assert.equal(rScheduled.state, 'running');
+    assert.equal(rScheduled.active, true);
+    assert.equal(rScheduled.needsAttention, false);
+    assert.ok(rScheduled.quietMs < 60_000, 'the new run resets the quiet clock');
+
+    // A truly dead run: no verified pid, no descendant, and no file activity inside the activity window.
+    const deadDir = writeFixtureRun(runsDir, 'truly-dead', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 9401, runnerPid: 9400, startedAt: new Date(now - 2 * 3600_000).toISOString() },
+      stdout: 'Last line before disappearing\n',
+      stderr: '',
+      mtimeMs: now - 90 * 60_000,
+    });
+    const rDead = inspectExternalRun(deadDir, JSON.parse(fs.readFileSync(path.join(deadDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    assert.equal(rDead.state, 'failed');
+    assert.equal(rDead.effectiveStatus, 'exited-unread');
+    assert.equal(rDead.needsAttention, true);
+    assert.equal(rDead.attentionKind, 'failed');
 
     // (e) Blocked run (BLOCKED.txt) + active prompt-blocked run
     const blockedDir = writeFixtureRun(runsDir, 'devin-blocked', {

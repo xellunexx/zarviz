@@ -154,7 +154,6 @@ const newsBlock = (items, userName) => items.map((i) => {
   if (i.kind === 'ask') return `${head}: waiting for ${userName}'s yes: "${i.question ?? ''}"${asked}`;
   if (i.kind === 'blocked') return `${head}: blocked / needs input: ${i.evidence ?? i.question ?? i.reason ?? 'needs attention'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'quota') return `${head}: hit quota/rate limit: ${i.evidence ?? i.reason ?? 'rate limited'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
-  if (i.kind === 'stale') return `${head}: appears stale (no recent output): ${i.evidence ?? i.reason ?? 'no activity'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'timeout') return `${head}: timed out: ${i.evidence ?? i.reason ?? 'timeout'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'stopped') return `${head}: ended, and how it went was not measured: ${i.evidence ?? i.reason ?? 'it stopped'}${i.place ? `\n  Where: ${i.place}` : ''}${asked}`;
   if (i.kind === 'failed') return `${head}: couldn't finish: ${i.reason ?? 'unknown'}${leftWords(i.left)}${asked}`;
