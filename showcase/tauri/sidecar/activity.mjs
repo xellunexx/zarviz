@@ -30,13 +30,13 @@ export function describe(name, args = {}) {
     case 'web_search': return ['Searching the web', 'Searched the web'];
     case 'remember_commitment': return ['Adding a reminder', 'Added a reminder'];
     case 'update_commitment': return ['Updating a reminder', 'Updated a reminder'];
-    case 'remember_fact': return ['Remembering it', 'Remembered it'];
+    case 'remember_fact': return ['Queueing it for review', 'Queued for review'];
     case 'forget_fact': return ['Forgetting it', 'Forgot it'];
     case 'start_focus': return ['Starting a focus block', 'Started a focus block'];
     case 'stop_focus': return ['Ending the focus block', 'Ended the focus block'];
     case 'snooze_reminder': return ['Snoozing a reminder', 'Snoozed a reminder'];
     case 'use_skill': return [`Following ${short(args.name)}`, `Followed ${short(args.name)}`];
-    case 'save_skill': return [`Learning ${short(args.name)}`, `Learned: ${short(args.name)}`];
+    case 'save_skill': return [`Queueing ${short(args.name)} for review`, `Queued for review: ${short(args.name)}`];
     case 'forget_skill': return ['Forgetting a skill', 'Forgot a skill'];
     case 'add_connection': return args.name ? [`Connecting ${short(args.name)}`, `Connected ${short(args.name)}`] : ['Checking connections', 'Checked connections'];
     case 'remove_connection': return [`Removing ${short(args.name)}`, `Removed ${short(args.name)}`];
@@ -64,7 +64,7 @@ export function createActivity({ max = 12, now = () => Date.now() } = {}) {
     // A drawing handed part of the work on: said in the list like anything else it did.
     handoff(task) { add('did', `Handed off: ${short(task, 60)}`); },
     // A skill the learning pass kept, so nothing is learned silently.
-    learned(name, updated = false) { add('did', `${updated ? 'Improved' : 'Learned'}: ${short(name, 60)}`); },
+    learned(name, updated = false) { add('did', `Queued for review${updated ? ' (rewrite)' : ''}: ${short(name, 60)}`); },
     // Every tool is tracked, even ones with no line, so stopped() can say which never finished.
     start(id, name, args) { const d = describe(name, args); running.set(id, d); return d?.[0] ?? null; },
     end(id, isError) { const d = running.get(id); running.delete(id); if (d) add(isError ? 'bad' : 'did', isError ? `Couldn't finish: ${d[1].charAt(0).toLowerCase()}${d[1].slice(1)}` : d[1]); },

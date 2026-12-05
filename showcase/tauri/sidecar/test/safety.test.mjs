@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkProjectFolder, checkWrite, classifyCommand, isPrivateAddress, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkProjectFolder, checkWrite, classifyCommand, isPrivateAddress, isSafetyPolicyPath, isYes, READ_ONLY_REASON, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -911,14 +911,14 @@ console.log('safety loophole tests: passed');
     assert.equal(cOn(`powershell -NoProfile -Command "Get-Content '~/.ssh/id_rsa'"`, {}).level, BLOCK, 'PS reading .ssh blocked');
     // git mutating safety.mjs flags policyFile.
     const gitMutPol = cOn('git checkout -- showcase/tauri/sidecar/safety.mjs', { cwd: REPO });
-    assert.equal(gitMutPol.level, ASK, 'git checkout on safety.mjs asks when selfEdit on');
+    assert.equal(gitMutPol.level, ASK, 'git checkout on safety.mjs keeps its destructive-checkout confirmation when selfEdit is on');
     assert.equal(gitMutPol.opClass, OP_SELF_WRITE);
     assert.equal(gitMutPol.policyFile, true);
     assert.equal(gitMutPol.requiresApproval, true);
     assert.equal(cOff('git checkout -- showcase/tauri/sidecar/safety.mjs', { cwd: REPO }).level, BLOCK, 'git checkout on safety.mjs blocked when selfEdit off');
     assert.equal(cOff(`powershell -NoProfile -Command "Set-Content '${nodePath.join(DATA, 'settings.json')}' -Value '{}'"`, {}).level, BLOCK, 'PS writing Jarvis blocked when selfEdit off');
     const psMut = cOn(`powershell -NoProfile -Command "Set-Content '${nodePath.join(DATA, 'settings.json')}' -Value '{}'"`, {});
-    assert.equal(psMut.level, ASK, 'PS writing Jarvis requires approval when selfEdit on');
+    assert.equal(psMut.level, ASK, 'PS writing Jarvis keeps the normal command confirmation when selfEdit is on');
     assert.equal(psMut.opClass, OP_SELF_WRITE);
     assert.equal(psMut.requiresApproval, true);
     // cdb with shell escape is NOT read-only.
@@ -941,30 +941,30 @@ console.log('safety loophole tests: passed');
     assert.equal(isSafetyPolicyPath(safetyFile, H), true);
     assert.equal(isSafetyPolicyPath(agentPolicyCode, H), true);
     assert.equal(isSafetyPolicyPath(agentPoliciesJson, H), true);
-    assert.equal(isSafetyPolicyPath(sidekickFile, H), false);
+    assert.equal(isSafetyPolicyPath(sidekickFile, H), true, 'sidekick.mjs carries turn provenance for the write gate, so it is safety core');
     assert.equal(checkWrite(agentPoliciesJson, H, { exists: true, selfDirs, selfEdit: false }).level, BLOCK, 'agent-policies.json blocked when selfEdit off');
     const wAgentPol = checkWrite(agentPoliciesJson, H, { exists: true, selfDirs, selfEdit: true });
-    assert.equal(wAgentPol.level, ASK, 'agent-policies.json direct write requires approval when selfEdit on');
+    assert.equal(wAgentPol.level, ASK, 'agent-policies.json direct write keeps the base ASK classification when selfEdit on');
     assert.equal(wAgentPol.policyFile, true, 'agent-policies.json classified as safety policy file');
     assert.equal(wAgentPol.requiresApproval, true);
     // With selfEdit OFF: BLOCK
     const wOff = checkWrite(sidekickFile, H, { exists: true, selfDirs, selfEdit: false });
     assert.equal(wOff.level, BLOCK, 'source write blocked when selfEdit off');
     assert.equal(wOff.opClass, OP_SELF_WRITE);
-    // With selfEdit ON: ASK + requiresApproval (and policyFile flagged on safety.mjs!)
+    // With selfEdit ON: self-write is classified for the direct-operator gate (and policyFile flagged on safety.mjs).
     const wOn = checkWrite(sidekickFile, H, { exists: true, selfDirs, selfEdit: true });
-    assert.equal(wOn.level, ASK, 'source write requires approval when selfEdit on');
+    assert.equal(wOn.level, ASK, 'source write keeps the base ASK classification when selfEdit on');
     assert.equal(wOn.opClass, OP_SELF_WRITE);
     assert.equal(wOn.requiresApproval, true);
-    assert.equal(wOn.policyFile, false);
+    assert.equal(wOn.policyFile, true, 'sidekick.mjs is part of the safety-core union');
     const wPol = checkWrite(safetyFile, H, { exists: true, selfDirs, selfEdit: true });
-    assert.equal(wPol.level, ASK, 'safety.mjs edit requires approval');
+    assert.equal(wPol.level, ASK, 'safety.mjs edit keeps the base ASK classification');
     assert.equal(wPol.opClass, OP_SELF_WRITE);
     assert.equal(wPol.policyFile, true);
     assert.equal(wPol.requiresApproval, true);
     // Even with selfEdit ON: secrets.json, .zshrc, _raw, and external system files stay BLOCK!
     const combinedRo = [RAW, { path: REPO, why: "That's Jarvis's own program." }, { path: DATA, why: "That's Jarvis's own settings." }];
-    assert.equal(checkWrite(sidekickFile, H, { exists: true, readOnly: combinedRo, selfDirs, selfEdit: true }).requiresApproval, true, 'combined readOnly + selfEdit routes own dirs to approval');
+    assert.equal(checkWrite(sidekickFile, H, { exists: true, readOnly: combinedRo, selfDirs, selfEdit: true }).requiresApproval, true, 'combined readOnly + selfEdit routes own dirs to the direct-operator gate');
     assert.equal(checkWrite(sidekickFile, H, { exists: true, readOnly: combinedRo, selfDirs, selfEdit: false }).level, BLOCK, 'combined readOnly + selfEdit=false stays BLOCK');
     assert.equal(checkWrite(nodePath.join(RAW, 'note.md'), H, { exists: false, readOnly: combinedRo, selfDirs, selfEdit: true }).level, BLOCK, '_raw stays BLOCK in combined readOnly');
     // node --check on Jarvis source is read-only syntax check (self_execute_readonly); mutating command reports targetFiles.
@@ -972,7 +972,7 @@ console.log('safety loophole tests: passed');
     assert.equal(cSyntax.level, SAFE, 'node --check on Jarvis source is SAFE');
     assert.equal(cSyntax.opClass, OP_SELF_EXEC_RO);
     const cMutOn = classifyCommand('npm test', H, { cwd: REPO, readOnly: combinedRo, selfDirs, selfEdit: true });
-    assert.equal(cMutOn.level, ASK, 'npm test inside REPO with selfEdit on requires approval');
+    assert.equal(cMutOn.level, ASK, 'npm test inside REPO keeps the normal command confirmation when selfEdit is on');
     assert.equal(cMutOn.requiresApproval, true);
     assert.ok(Array.isArray(cMutOn.targetFiles) && cMutOn.targetFiles.length > 0, 'targetFiles populated');
     assert.equal(checkWrite(nodePath.join(DATA, 'secrets.json'), H, { exists: true, selfDirs, selfEdit: true }).level, BLOCK, 'secrets.json write always BLOCK');
@@ -989,4 +989,36 @@ console.log('safety loophole tests: passed');
     assert.deepEqual(redactArgs('run_agent_policy', { id: 'claude', cwd: '/proj', prompt: 'fix parser bug', dry_run: true }), { id: 'claude', cwd: '/proj', prompt: '[14 chars]', dry_run: true });
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   console.log('safety (effect-based self-access) tests: passed');
+}
+
+// Turn-5 reviewer bypass probes: wrappers, aliases, scripts, git apply, redirects into Data and .git/hooks all keep
+// the base ASK/self-write classification. The enforcement layer turns every one of these into a visible yes card.
+{
+  const T = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'jarvis-cmd-probes-')));
+  try {
+    const H = nodePath.join(T, 'home'), REPO = nodePath.join(T, 'repo'), DATA = nodePath.join(H, 'Jarvis', 'Data');
+    fs.mkdirSync(REPO, { recursive: true }); fs.mkdirSync(DATA, { recursive: true });
+    const unix = (p) => p.replaceAll('\\', '/');
+    const opts = { cwd: REPO, selfDirs: [REPO, DATA], selfEdit: true, exists: () => true };
+    const probes = [
+      `node -e "require('fs').rmSync('${unix(DATA)}',{recursive:true,force:true})"`,
+      `powershell -NoProfile -Command "ri -Recurse -Force '${unix(DATA)}'"`,
+      `cmd /c rd /s /q "${unix(DATA)}"`,
+      `del /q "${unix(DATA)}\\*"`,
+      `bash -c "rm -rf '${unix(DATA)}'"`,
+      `echo x > "${unix(DATA)}/settings.json"`,
+      'git apply patch.diff',
+      'echo x > .git/hooks/pre-commit',
+      'node patch.js',
+    ];
+    for (const command of probes) {
+      const v = classifyCommand(command, H, opts);
+      assert.equal(v.level, ASK, `${command} → ${v.level}`);
+      assert.equal(v.selfEdit, true, `${command} must be recognised as touching Jarvis`);
+      assert.equal(v.requiresApproval, true, `${command} keeps base approval metadata`);
+    }
+    assert.equal(isSafetyPolicyPath(nodePath.join(REPO, '.git', 'hooks', 'pre-commit'), H), true, '.git content is safety core');
+    assert.equal(isSafetyPolicyPath(nodePath.join(REPO, '.githooks', 'commit-msg'), H), true, 'repository hooks are safety core');
+  } finally { fs.rmSync(T, { recursive: true, force: true }); }
+  console.log('turn5 command bypass classification probes: passed');
 }

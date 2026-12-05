@@ -234,7 +234,12 @@
   // One place per setting: in notch mode everything (state and replies) is in the capsule.
   const capR = notchOn;
   const N = () => Jarvis.notch;
-  if (Jarvis.notch) Jarvis.notch._busy = () => responding;
+  let showThoughts = false;
+  const thoughtsOn = () => (Jarvis.notch ? !!Jarvis.notch.thoughtsShown : showThoughts);
+  if (Jarvis.notch) {
+    Jarvis.notch._busy = () => responding;
+    Jarvis.notch.onThoughtsOff = () => { if (thought) { thought.end(); thought = null; } };
+  }
   const toolWords = (anim) => {
     if (anim.tool === 'web') return webStatus(anim);
     const w = [anim.label, anim.detail].filter(Boolean).join(' ');
@@ -288,8 +293,8 @@
       await job.h.closed;
       current = null;
     }
-    // Every queued tool has finished but the turn is still going: keep a quiet thinking tag up until the next thing.
-    if (responding && !notchOn() && !speech && !thought && !listen?.open && !research && !agentish && !Jarvis.ink?.playing) {
+    // Every queued tool has finished but the turn is still going: keep a quiet thinking tag up only if thoughts are enabled.
+    if (responding && !notchOn() && thoughtsOn() && !speech && !thought && !listen?.open && !research && !agentish && !Jarvis.ink?.playing) {
       thought = getAgent()?.think('', { stream: true, quiet: true }) ?? null;
     }
   }
@@ -330,7 +335,8 @@
         // Nor is it still working in another app, even if that work's end was missed.
         a.hand?.end();
         responding = true;
-        a.working?.(true);
+        if (!notchOn()) a.working?.(true);
+        else if (!a.pen?.held && a.visible) a.hide();
         Jarvis.voiceOut?.warm?.();
         heard = null;
         research = false; fromWeb = false; spoken = '';
@@ -341,10 +347,11 @@
         } else if (notchOn()) N().begin();
         else {
           N()?.clearThoughts?.();
-          if (!listen?.open && !waveTurn) thought = a.think('', { stream: true });
+          if (thoughtsOn() && !listen?.open && !waveTurn) thought = a.think('', { stream: true });
         }
         break;
       case 'thinking':
+        if (!thoughtsOn()) break;
         if (notchOn()) { if (!research && !agentish) N().think(e.text); break; }
         N()?.recordThought?.(e.text);
         if (speech || listen?.open || research || agentish || (waveTurn && !a.visible)) break;
@@ -516,19 +523,23 @@
       listen = a.listen({ placeholder: m.mode === 'handsfree' ? 'Listening… tap again to send' : 'Listening…' });
     } else if (m.type === 'partial') { listen?.set(m.text); if (notchOn()) N().heard(m.text); }
     else if (m.type === 'level') { listen?.level(m.v); if (notchOn()) N().level(m.v); }
-    else if (m.type === 'state' && m.state === 'processing') listen?.processing();
+    else if (m.type === 'state' && m.state === 'processing') {
+      listen?.processing();
+      if (notchOn()) N().listenEnd?.(responding ? {} : { mode: 'think', words: 'Processing' });
+    }
     else if (m.type === 'final') {
       heardText = true;
-      if (notchOn()) { N().heard(m.text); N().think(); }
+      if (notchOn()) { N().heard(m.text); N().listenEnd?.(responding ? {} : { mode: 'think', words: 'Thinking' }); }
       // Keep what was heard on screen until the agent starts thinking.
       if (listen) { listen.set(m.text).processing(); heard = listen; listen = null; }
       Jarvis.sfx?.play('heard');
     } else if (m.type === 'state' && m.state === 'idle') {
-      // Nothing was heard (or it was cancelled): no answer is coming for that talk.
-      if (m.cancelled || !heardText) { waveTurn = false; if (notchOn() && !responding) N().close(); }
+      if (notchOn()) N().listenEnd?.();
+      // Nothing was heard (or it was cancelled): no answer is coming for that talk (unless hands-free "listen now" is locked).
+      if (m.cancelled || !heardText) { waveTurn = false; if (notchOn() && !responding && !N().listenLocked) N().close(); }
       // Heard, but no turn ever started (or it never ended): don't leave 'Thinking' up for good.
       // Only for this take: a newer one (talking again within the 20 s) keeps its capsule.
-      else if (notchOn()) { const take = listenTake; setTimeout(() => { if (take === listenTake && !responding && Jarvis.notch?.active) N().close(); }, 20000); }
+      else if (notchOn()) { const take = listenTake; setTimeout(() => { if (take === listenTake && !responding && !N().listenLocked && Jarvis.notch?.active) N().close(); }, 20000); }
       heardText = false;
       listen?.close(); listen = null;
       if (heard) { const h = heard; setTimeout(() => { if (heard === h) { h.close(); heard = null; } }, 4000); }
@@ -581,10 +592,23 @@
     Jarvis.wake?.(); // the frame loop naps while the sidekick is hidden
     if (m.kind === 'speech') { Jarvis.voiceOut?.handle(m); return; } // plays on, even while it changes screens
     if (held) { held.q.push(m); return; }
-    if (m.kind === 'notch') { if (Jarvis.notch) { Jarvis.notch.enabled = !!m.on; if (m.style) Jarvis.notch.style = m.style; if (!m.on) Jarvis.notch.close(); Jarvis.agentBox?.sync?.(); } return; }
+    if (m.kind === 'notch') {
+      if (Jarvis.notch) {
+        Jarvis.notch.enabled = !!m.on;
+        if (m.style) Jarvis.notch.style = m.style;
+        if (m.on) { const a = getAgent(); if (a?.visible && !a.pen?.held) a.hide({ instant: true }); }
+        else Jarvis.notch.close();
+        Jarvis.agentBox?.sync?.();
+      }
+      return;
+    }
     if (m.kind === 'ui_prefs') {
       if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
-      if (m.showThoughts != null) Jarvis.notch?.setThoughts?.(m.showThoughts);
+      if (m.showThoughts != null) {
+        showThoughts = m.showThoughts === true;
+        Jarvis.notch?.setThoughts?.(showThoughts);
+        if (!showThoughts && thought) { thought.end(); thought = null; }
+      }
       if (m.showActivity != null) Jarvis.notch?.setActivity?.(m.showActivity);
       return;
     }
@@ -641,7 +665,7 @@
       else { handsUntil = 0; hand?.end(); }
       return;
     }
-    if (m.kind === 'greet') { getAgent().act('wave'); return; }
+    if (m.kind === 'greet') { if (!notchOn()) getAgent().act('wave'); return; }
     if (m.kind === 'intro') { if (capR()) N().say(m.text); else getAgent().intro(m.x, m.text); return; }
     if (m.kind === 'esc') { onEsc(); return; }
     if (m.kind === 'summon') {
@@ -660,6 +684,7 @@
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
     else if (m.kind === 'voice') onVoice(m);
+    else if (m.kind === 'listen_now') { Jarvis.notch?.setListenLock?.(!!m.on, m.text); }
     else if (m.kind === 'live') onLive(m);
     else if (m.kind === 'list') Jarvis.ink?.reminders(m);
     else if (m.kind === 'front_window') Jarvis.sidebar?.front(m);
@@ -679,7 +704,7 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || Jarvis.agentBox?.isExpanded || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || Jarvis.notch?.listenLocked || Jarvis.agentBox?.isExpanded || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
@@ -687,7 +712,7 @@
     if (ask) { finishAsk(null); return; }
     if (Jarvis.agentBox?.isExpanded) { Jarvis.agentBox.collapse(); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
-    if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
+    if (hearing || Jarvis.notch?.listenLocked) { hearing = false; Jarvis.notch?.setListenLock?.(false); send({ type: 'listen_cancel' }); return; }
     if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
     // A holographic stage on screen: Esc closes it cleanly.
     if (Jarvis.holoStage?.busy) { Jarvis.holoStage.close('esc'); return; }

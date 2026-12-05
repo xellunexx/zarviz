@@ -270,6 +270,9 @@
   document.querySelector('.head').addEventListener('mousedown', (e) => {
     if (e.button === 0 && e.detail === 1 && !e.target.closest('button, a, input, select')) invoke('drag_window').catch(() => {});
   });
+  document.querySelector('.head').addEventListener('dblclick', (e) => {
+    if (!e.target.closest('button, a, input, select')) invoke('panel_toggle_maximize').catch(() => {});
+  });
   function mark(page, why) {
     const b = $(`nav-${page}`);
     b.classList.toggle('flag', !!why);
@@ -440,7 +443,7 @@
       let base = Math.floor((h - over(shut)) / unit);
       if (seen?.h === h && seen.unit === unit) base = Math.min(base, seen.n);
       ui.base[k] = { h, unit, n: base };
-      const per = Math.max(3, base - Math.ceil(over(rows.filter(open)) / unit));
+      const per = Math.max(1, base - Math.ceil(over(rows.filter(open)) / unit));
       if (per !== ui.per[box.dataset.pager]) { ui.per[box.dataset.pager] = per; changed = true; }
     }
     return changed;
@@ -1082,11 +1085,8 @@
         state.gameMode != null ? toggle('Game mode', `When a fullscreen window is in front (a game, a video), I move to a panel at the edge of the screen. ${GAME_NOW[state.gameModeNow] ?? ''}`.trim(), state.gameMode, () => act('gamemode'), 'gamemode') : null,
         // What each switch covers and what overrides it, in the words of the sidecar's toggles.mjs (a test keeps them in step).
         toggle('Allow file edits and commands', 'I may change files, run commands, type and click in other apps, and send background agents. Not covered by this switch: opening links and apps, connected apps, reminders and schedules. Read-only checks of Jarvis itself always work.', state.actions, () => act('actions'), 'actions'),
-        state.actions ? toggle('Skip Allow prompts', "Go ahead without asking first. Blocked steps stay blocked. Still asked every time: edits to Jarvis itself, a Claude Code run's start, coding-tool changes, installing a skill, adding a connection, connected-app actions that send, pay or delete. Switching file edits off switches this off too.", state.skipAllow, () => act('skipallow'), 'skipallow') : null,
-        toggle('Allow Jarvis in-house edits', 'Ask-first approval for edits to Jarvis source, config, data, or skills. Read-only diagnostics stay on.', state.selfEdit, () => act('selfedit'), 'selfedit'),
-        state.selfEdit && state.selfEditSession ? el('div', { className: 'setting' },
-          el('span', {}, 'In-house edit session active', el('small', { className: 'wrap', textContent: `${state.selfEditSession.scopeRoot} · ${Math.max(1, Math.ceil((state.selfEditSession.remainingMs ?? 0) / 60000))}m left (safety policy always asks once)` })),
-          link('Revoke', () => act('selfedit_revoke'), { k: 'selfedit_revoke', danger: true, aria: 'Revoke active Jarvis in-house edit session approval' })) : null,
+        state.actions ? toggle('Skip Allow prompts', "Go ahead without asking first for ordinary file and app steps: commands outside Jarvis run without asking. Blocked steps stay blocked. Still asked every time: changes to Jarvis itself, destructive in-house commands, safety-core files, a Claude Code run's start, coding-tool changes, installing a skill, adding a connection, connected-app actions that send, pay or delete. Switching file edits off switches this off too.", state.skipAllow, () => act('skipallow'), 'skipallow') : null,
+        toggle('Allow Jarvis in-house edits', 'Jarvis may edit its own source, config, data or skills only after your own direct typed or spoken instruction; safety-core files still show a yes card every time. Read-only diagnostics stay on.', state.selfEdit, () => act('selfedit'), 'selfedit'),
         state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, the how-to waits in the review queue. Nothing goes into Skills unless you confirm it there.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
         state.sync ? el('div', { className: 'setting' },
@@ -1532,6 +1532,18 @@
       ],
       ruleStatus: { count: 2, tokens: 118, cap: 30, tokenCap: 2500, over: false },
     });
+    // ?review8: eight deliberately long review candidates, for resize/reflow proof without touching live memory.
+    if (q.has('review8')) Object.assign(s, {
+      reviewQueue: Array.from({ length: 8 }, (_, i) => {
+        const skill = i % 2 === 0, n = i + 1;
+        const fact = `Xel prefers review item ${n} to keep its complete context visible while confirming it, including where the candidate came from, why Jarvis kept it, and exactly which long operational detail is being trusted`;
+        const steps = `1. Open the client's monthly operations workspace.\n2. Include every nested approval note, screenshot annotation and handoff comment for report ${n}.\n3. Save the finished export in the correct client folder and check the file before reporting back.`;
+        return skill
+          ? { id: `demo-long-${n}`, kind: 'skill', name: `Export client report ${n}`, description: 'When asked to export a recurring client operations report.', preview: steps, source: 'typed', why: 'resize proof fixture with intentionally long text', at: at - n * 60e3 }
+          : { id: `demo-long-${n}`, kind: 'fact', name: fact, description: '', preview: fact, source: 'voice-asked', why: 'resize proof fixture with intentionally long text', at: at - n * 60e3 };
+      }),
+      ruleStatus: { count: 2, tokens: 118, cap: 30, tokenCap: 2500, over: false },
+    });
     // ?problem: an error was shown earlier (General's Help gets Copy last error). ?note=bad: a failed save, with Copy details.
     // ?update=failed: the last check for updates failed (the button's tooltip says why).
     if (q.has('problem') || q.get('note') === 'bad') s.problem = { code: 'E30', at };
@@ -1579,8 +1591,7 @@
         setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
       }
       if (id === 'lite') { s.lite = !s.lite; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
-      if (id === 'selfedit') { s.selfEdit = !s.selfEdit; if (!s.selfEdit) s.selfEditSession = null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
-      if (id === 'selfedit_revoke') { s.selfEditSession = null; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
+      if (id === 'selfedit') { s.selfEdit = !s.selfEdit; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'hybrid') { s.hybrid.on = !s.hybrid.on; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'backups') { s.fallbacks.on = !s.fallbacks.on; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id.startsWith('effort_')) { const at = id.indexOf(':'); s.efforts[id.slice(7, at)] = id.slice(at + 1); setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

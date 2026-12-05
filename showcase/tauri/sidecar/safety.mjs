@@ -53,13 +53,15 @@ const NO_WRITE = [
 // Jarvis's own runtime data & skills folders: classified as `self_write` (blocked unless in-house edits are enabled
 // and explicitly operator-approved). `Jarvis/Data/secrets.json` stays in SECRET and is NEVER readable or writable.
 const SELF_DATA_WRITE = [/(^|\/)Jarvis\/(Skills|Data)(\/|$)/i];
-// Safety policy & enforcement files: changes require once-only operator approval and revoke all session grants.
+// Safety policy & enforcement files: changes always require a trusted operator yes card.
 const SAFETY_POLICY_PATTERNS = [
-  /(^|\/)showcase\/tauri\/sidecar\/(safety|selfedit|ccguard|agentpolicy)\.mjs$/i,
+  /(^|\/)showcase\/tauri\/sidecar\/(safety|selfedit|ccguard|agentpolicy|reviewqueue|tools|sidekick|agents|agentrun)\.mjs$/i,
+  /(^|\/)showcase\/tauri\/sidecar\/test\/(safety|selfedit|ccguard|agentpolicy|reviewqueue)\.test\.mjs$/i,
+  /(^|\/)\.git(\/|$)/i,
+  /(^|\/)\.githooks(\/|$)/i,
   /(^|\/)Jarvis\/Data\/agent-policies\.json$/i,
   /(^|\/)showcase\/tauri\/src-tauri\/hands-win\/src\/logic\.rs$/i,
   /(^|\/)showcase\/tauri\/src-tauri\/hands\/main\.swift$/i,
-  /(^|\/)\.githooks(\/|$)/i,
 ];
 const CRASH_DUMP_PATHS = [/(^|\/)AppData\/Local\/CrashDumps(\/|$)/i, /(^|\/)Library\/Logs\/DiagnosticReports(\/|$)/i];
 export const TEMP_DIAG_SUBDIR = 'jarvis-diag';
@@ -114,7 +116,6 @@ export function redactArgs(name, args = {}) {
   if (name === 'act_in_app') return { ...args, steps: Array.isArray(args.steps) ? args.steps.map((s) => (['type', 'set', 'fill'].includes(s?.do) ? { ...s, text: len(s.text) } : s)) : args.steps == null ? [] : `[${typeof args.steps}, ${len(typeof args.steps === 'string' ? args.steps : JSON.stringify(args.steps)).slice(1)}` };
   if (name === 'write_file') return { path: args.path, content: len(args.content) };
   if (name === 'edit_file') return { path: args.path, old_text: len(args.old_text), new_text: len(args.new_text), ...(args.replace_all ? { replace_all: true } : {}) };
-  if (name === 'request_self_edit_approval') return { files: args.files, reason: String(args.reason ?? '').slice(0, 120), test_command: args.test_command, scope: args.scope };
   // What goes to a connected app, a skill's steps and a job's brief can hold their words too.
   if (name === 'use_connection') return { ...args, args: len(args.args) };
   if (name === 'save_skill') return { ...args, steps: len(args.steps) };
@@ -151,6 +152,24 @@ export function isSelfPath(p, home, selfDirs = []) {
   if (all.some((a) => SELF_DATA_WRITE.some((re) => re.test(rel(a, home)) || re.test(a)))) return true;
   if (selfDirs?.length && inReadOnly(abs, home, selfDirs)) return true;
   return false;
+}
+
+// Read provenance is narrower than write protection: only Jarvis's program/source dirs count, never Data, Skills,
+// agents, reports, or a lookalike path with those names. Both the normalized lexical path and the fully resolved real
+// path must stay inside the same source root, so a junction inside the tree that points outside is still outside.
+const provenanceKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+const insidePath = (p, root) => p === root || p.startsWith(root + '/');
+/** True only when `p` is genuinely inside one of Jarvis's source/program dirs after every link is followed. */
+export function isJarvisSourcePath(p, home, sourceDirs = []) {
+  if (!sourceDirs?.length) return false;
+  home = slash(home);
+  const abs = norm(p, home), real = realOf(abs);
+  return sourceDirs.some((d) => {
+    const root = norm(d, home);
+    const roots = [...new Set([root, realOf(root)].map(provenanceKey))];
+    const inside = (x) => roots.some((r) => insidePath(provenanceKey(x), r));
+    return inside(abs) && inside(real);
+  });
 }
 
 /** True if `p` is a Jarvis self-inspection path (repo, build/PDBs, logs, data, skills, or OS crash dumps). */
@@ -194,7 +213,7 @@ export const inReadOnly = (p, home, readOnly = []) => !!readOnlyHit(p, home, rea
 /** Why `p` can't be written: the reason of the read-only folder it's in. */
 const roReason = (p, home, readOnly) => roWhy(readOnlyHit(p, home, readOnly));
 // When operator-controlled self-edits are enabled (`selfEdit: true`), Jarvis's own dirs in `readOnly` transition
-// to the explicit `self_write` approval gate (`selfEditGate`), while second-brain raw evidence (`READ_ONLY_REASON`)
+// to direct-operator-provenance self-write handling, while second-brain raw evidence (`READ_ONLY_REASON`)
 // and any non-self read-only folders stay unconditionally BLOCKed.
 const effectiveReadOnly = (readOnly, home, selfDirs, selfEdit) => {
   if (!selfEdit || !selfDirs?.length || !readOnly?.length) return readOnly;
@@ -231,7 +250,7 @@ function scriptsRun(word, args, cwd, home) {
 /** write_file / edit_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder
  *  that is the writer's own (an agent's folder), where overwriting needs no yes; only where the path really leads counts.
  *  `readOnly`: folders nothing may be written in (see inReadOnly). `selfDirs` + `selfEdit`: classifies Jarvis's own
- *  repo, data and skills as `self_write` (BLOCK when `selfEdit` is false; ASK with `requiresApproval` when true).
+ *  repo, data and skills as `self_write` (BLOCK when `selfEdit` is false; direct-operator gated when true).
  *  `tempDiag`: allows writing scratch diagnostic files under `<tmpDir>/jarvis-diag/`. */
 export function checkWrite(p, home, { exists = false, own = null, readOnly = [], selfDirs = [], selfEdit = false, tempDiag = false, tmpDir = os.tmpdir(), writableDirs = [] } = {}) {
   home = slash(home);
@@ -771,7 +790,7 @@ function unrollLoop(s) {
 
 /** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite);
  *  `selfDirs` + `selfEdit`: classifies read-only inspection as `self_execute_readonly` and mutations touching
- *  Jarvis's own repo/data/skills as `self_write` (BLOCK when `selfEdit` is false; ASK with `requiresApproval` when true). */
+ *  Jarvis's own repo/data/skills as `self_write` (BLOCK when `selfEdit` is false; ASK when true). */
 export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, readOnly = [], selfDirs = [], selfEdit = false, tempDiag = false, tmpDir = os.tmpdir(), writableDirs = [] } = {}) {
   home = slash(home);
   const s0 = String(cmd ?? '').trim();

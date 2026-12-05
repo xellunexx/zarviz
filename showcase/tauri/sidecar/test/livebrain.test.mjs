@@ -122,26 +122,25 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'livebrain-'));
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// A risky tool (run_command with rm, an ASK step) raises the same Allow prompt as in Classic: Allow runs it, a no
-// refuses it and tells Gemini so; with skipAllow on, it runs without asking.
+// An outside-Jarvis risky command uses the ordinary Allow prompt as in Classic: a yes runs it, a missing/no
+// answer refuses it and tells Gemini so; Skip Allow answers only this ordinary confirmation.
 for (const { skipAllow, answer, runs, asks } of [
-  { skipAllow: false, answer: 'Allow', runs: true, asks: 1 },
+  { skipAllow: false, answer: 'yes', runs: true, asks: 1 },
   { skipAllow: false, answer: null, runs: false, asks: 1 },
   { skipAllow: true, answer: null, runs: true, asks: 0 },
 ]) {
   const dir = tmp();
-  fs.writeFileSync(path.join(dir, 'x.txt'), 'hi');
   const asked = [];
   const { tools } = createTools({ ...base, workdir: dir, skipAllow: () => skipAllow, ask: async (o) => { asked.push(o.placeholder); return answer; } });
   const { t, brain } = setup({ tools });
   await brain.start();
   const s = t.calls[0];
-  callTool(s, 'rm1', 'run_command', { command: 'rm -f x.txt' });
+  callTool(s, 'rm1', 'run_command', { command: `node -e "require('fs').writeFileSync('x.txt','hi')"` });
   await until(() => responses(s).length);
   const [r] = responses(s);
   assert.equal(r.id, 'rm1');
   assert.equal(asked.length, asks, `skipAllow ${skipAllow}: Allow asked ${asks}×`);
-  assert.equal(!fs.existsSync(path.join(dir, 'x.txt')), runs, `answer ${answer}: ran ${runs}`);
+  assert.equal(fs.existsSync(path.join(dir, 'x.txt')), runs, `answer ${answer}: ran ${runs}`);
   if (!runs) assert.match(r.response.error, /said no/);
   brain.stop();
   fs.rmSync(dir, { recursive: true, force: true });

@@ -16,7 +16,7 @@ export const actionsOffLine = (who = 'the user') => `File edits and commands are
 export const ACTIONS_COVERS = ['change files', 'run commands', 'type and click in other apps', 'send background agents'];
 export const ACTIONS_NOT_COVERED = ['opening links and apps', 'connected apps', 'reminders and schedules'];
 /** What "Skip Allow prompts" never skips: each of these is still asked every time (said under the switch). */
-export const SKIP_STILL_ASKS = ['edits to Jarvis itself', "a Claude Code run's start", 'coding-tool changes', 'installing a skill', 'adding a connection', 'connected-app actions that send, pay or delete'];
+export const SKIP_STILL_ASKS = ['changes to Jarvis itself', 'destructive in-house commands', 'safety-core files', "a Claude Code run's start", 'coding-tool changes', 'installing a skill', 'adding a connection', 'connected-app actions that send, pay or delete'];
 
 /** Sets the file-edits switch. Off also turns "Skip Allow prompts" off: it only means anything while edits are on,
  *  and left on (hidden) it came back by itself the next time edits were allowed. → { on, skipCleared } */

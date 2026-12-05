@@ -176,7 +176,6 @@ const fallbackLine = (items) => items.map((i) => {
   if (i.kind === 'ask') return `${i.title} is waiting for your yes: ${i.question}`;
   if (i.kind === 'blocked') return `${i.title} is blocked: ${i.evidence ?? i.question ?? i.reason ?? 'needs input'}`;
   if (i.kind === 'quota') return `${i.title} hit quota/rate limit: ${i.evidence ?? i.reason ?? 'rate limited'}`;
-  if (i.kind === 'stale') return `${i.title} appears stale: ${i.evidence ?? i.reason ?? 'no output'}`;
   if (i.kind === 'timeout') return `${i.title} timed out: ${i.evidence ?? i.reason ?? 'timeout'}`;
   if (i.kind === 'stopped') return `${i.title} ended, and how it went was not measured: ${i.evidence ?? i.reason ?? 'it stopped'}`;
   if (i.kind === 'failed') return `${i.title} couldn't finish: ${i.reason}${i.left ? `${leftWords(i.left, { names: false })}.` : ''}`;
@@ -690,12 +689,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       // Nearly out of turns: said once, while there are turns left to act on it.
       else if (budgeted(a) && !p.warned.turns && a.turns >= Math.ceil((L.turns * L.warnPct) / 100) && a.turns < L.turns) { p.warned.turns = true; tellBudget(a, p, 'warn-turns', { used: a.turns, turns: L.turns }); }
     } else if (m.t === 'plan') { p.event = now(); a.lastEventAt = p.event; a.step = one(m.text, 60); update(a); }
-    else if (m.t === 'ask' && config.skipAllow?.()) {
-      // "Skip Allow prompts": the agent's yes/no is answered yes here, and nothing else changes (BLOCK verdicts never ask).
+    else if (m.t === 'ask' && config.skipAllow?.() && !m.trustedOnly) {
+      // "Skip Allow prompts" never answers a trusted-only/safety card; BLOCK verdicts never ask.
       if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value: true });
     } else if (m.t === 'ask') {
       if (a.state === 'working') { a.workMs += now() - a.workFrom; a.workFrom = null; }
-      a.state = 'waiting'; a.told = false; a.ask = { id: m.id, question: one(m.question, 300) };
+      a.state = 'waiting'; a.told = false; a.ask = { id: m.id, question: one(m.question, 300), trustedOnly: !!m.trustedOnly };
       tell('ask', a); saveState(a);
     } else if (m.t === 'ask_cancel') { if (a.ask?.id === m.id) resume(a); }
     else if (m.t === 'creds') {
@@ -797,11 +796,13 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const watch = checkEvery ? setInterval(check, checkEvery) : null;
   watch?.unref?.();
 
-  function answer(id, allow, { via = 'row' } = {}) {
+  function answer(id, allow, { via = 'row', trusted = false } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
     if (a?.ask?.start && a.state === 'waiting') return answerStart(a, !!allow, via);
     if (!a?.ask || !p) return false;
-    p.child.send({ t: 'reply', id: a.ask.id, value: !!allow });
+    if (a.ask.trustedOnly && via === 'chat') return { error: `${id} needs the trusted yes/no buttons on its row for this one.` };
+    const value = a.ask.trustedOnly ? { text: allow ? 'yes' : 'no', trusted: trusted === true } : !!allow;
+    p.child.send({ t: 'reply', id: a.ask.id, value });
     resume(a);
     return true;
   }

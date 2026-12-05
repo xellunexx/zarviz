@@ -337,15 +337,15 @@
       x.disabled = true; row.status.textContent = 'Stopping…';
       send({ type: 'agent_stop', id: row.id });
     });
-    const answer = (allow) => {
+    const answer = (allow, e) => {
       yes.disabled = no.disabled = true;
-      send({ type: 'agent_answer', id: row.id, allow });
+      send({ type: 'agent_answer', id: row.id, allow, trusted: e?.isTrusted === true });
       // Shown at once; the next update confirms it.
       row.agent = { ...row.agent, state: 'working', ask: null, step: allow ? 'Carrying on' : 'Carrying on without that' };
       paint(row);
     };
-    yes.addEventListener('click', () => answer(true));
-    no.addEventListener('click', () => answer(false));
+    yes.addEventListener('click', (e) => answer(true, e));
+    no.addEventListener('click', (e) => answer(false, e));
     rows.set(a.id, row);
     list.prepend(el);
     paint(row);

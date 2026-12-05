@@ -7,7 +7,6 @@ import { AGENT_TYPES, RETURNS } from './agents.mjs';
 import { DIR, nextOccurrence, parseDue, parseRepeat, readJson, repeatLabel, writeJson } from './store.mjs';
 
 const FILE = path.join(DIR, 'jobs.json');
-export const MAX_JOBS = 30;
 
 let jobs = null;
 const load = () => {
@@ -46,7 +45,6 @@ export async function addJob({ title, brief, type = 'researcher', returns, subag
   if (type === 'claude_code') throw new Error("A Claude Code run can't be scheduled: each one needs the user's yes when it starts.");
   if (!AGENT_TYPES.includes(type)) throw new Error(`type must be one of ${AGENT_TYPES.join(', ')}.`);
   if (returns != null && !RETURNS.includes(returns)) throw new Error(`returns must be one of ${RETURNS.join(', ')}.`);
-  if (load().jobs.length >= MAX_JOBS) throw new Error(`There are already ${MAX_JOBS} scheduled jobs, the most there can be. Remove one first.`);
   const r = repeatOf(repeat);
   const at = firstOn(r, dueOf(due, now));
   const j = { id: newId(), title, brief, type, returns: returns ?? null, subagent: subagent ? String(subagent).slice(0, 40) : null, due: at, repeat: r?.spec ?? null, repeatFrom: r ? at : null, paused: false, createdAt: now, lastRunAt: null, lastAgentId: null, lastError: null, runs: 0 };

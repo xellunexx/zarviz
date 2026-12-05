@@ -37,7 +37,7 @@ const mgr = createAgents({
     const { e } = m;
     events.push(e);
     // The yes from the row's Allow button.
-    if (e.type === 'ask') setTimeout(() => mgr.answer(e.agent.id, true), 50);
+    if (e.type === 'ask') setTimeout(() => mgr.answer(e.agent.id, true, { trusted: true }), 50);
     if (e.type === 'done' || e.type === 'fail' || e.type === 'gone') onEnd?.(e);
   },
 });

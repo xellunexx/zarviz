@@ -112,30 +112,11 @@
   R.agentPlugin = (k) => {
     const p = orig(k);
     if (!p) return p;
-    const trail = new Trail();
-    const shown = () => k.presence === 'shown' || (k.presence === 'in' && k.presU > 0.72);
-    const { over, update, quiet, extent } = p;
-    p.quiet = () => !!quiet?.() && !trail.open;
-    p.extent = () => {
-      const e = extent?.(), t = shown() ? trail.box() : null;
-      if (!t) return e ?? null;
-      return e ? [Math.min(e[0], t[0]), Math.min(e[1], t[1]), Math.max(e[2], t[2]), Math.max(e[3], t[3])] : t;
-    };
-    p.over = (ctx, env) => { over(ctx, env); if (shown()) trail.draw(ctx); };
-    p.update = (dt, env) => {
-      update(dt, env);
-      // The trail on the roomier side, away from a speech bubble beside it.
-      const S = R.safe ?? { left: 0, right: 0 }, mid = (S.left + innerWidth - S.right) / 2;
-      let side = k.m.x < mid ? 'right' : 'left';
-      const bs = p.api?.bubble && !p.api.bubble.closing ? p.api.bubble.side : null;
-      if (bs === side) side = side === 'right' ? 'left' : 'right';
-      trail.update(dt, k, side, 0);
-    };
+    // Item 3: the floating "your request" step card is disabled — never draw it or summon/attach anything to the pointer.
     if (p.api) {
-      const keep = () => p.api.show?.({ summoned: true });
       p.api.cards = {
-        trail: (e) => { keep(); trail.set(e, k); },
-        get open() { return trail.open; },
+        trail: () => {},
+        get open() { return false; },
       };
     }
     return p;

@@ -100,7 +100,7 @@ const FACT_RULES = (name) => `Facts are lasting things about ${name} worth knowi
 - Not small talk, passing moods, questions they asked, one-off tasks, or anything tied to a date or time (reminders and commitments are kept elsewhere).
 - Never secrets: no passwords, keys, codes, card, bank or account numbers.
 - Skip anything ${name} asked to forget or said was wrong.
-- One short sentence each, naming ${name}, under 200 characters.
+- One short sentence each, naming ${name}, under 200 characters. Every fact also needs keywords (at least one subject), memoryType (history, goal, idea, preference or rule), and context (one short sentence of full context).
 - Recurring work ("every time", "every day", "repo hygiene") is a scheduled job or a standing rule in words, never a skill. Do not turn it into steps for a skill.
 - Return only facts that are new, or that change a current fact: then set "replaces" to that fact's id. Already known: leave it out. Nothing new: an empty list.`;
 
@@ -112,7 +112,7 @@ summary: what a companion needs to carry on as if it remembered: what ${name} as
 facts: ${FACT_RULES(name)}`;
 
 export const memoryPrompt = (name) => `You read a conversation between ${name} and their desktop companion and pick out what to remember about ${name}. You never talk to ${name}; you only write JSON.
-Reply with one JSON object and nothing else: {"facts": [{"text": "...", "replaces": "f123"}]}.
+Reply with one JSON object and nothing else: {"facts": [{"text": "...", "keywords": ["subject"], "memoryType": "history", "context": "why this matters", "replaces": "f123"}]}.
 ${FACT_RULES(name)}`;
 
 export function foldInput({ facts, summary, turns, name }) {
@@ -147,7 +147,13 @@ export function parseBrain(text, { knownIds = [], wantSummary = false } = {}) {
     const t = cleanFact(typeof f === 'string' ? f : f?.text ?? '');
     if (!t) return [];
     const replaces = typeof f?.replaces === 'string' && known.has(f.replaces) ? f.replaces : undefined;
-    return [replaces ? { text: t, replaces } : { text: t }];
+    const out = { text: t, ...(replaces ? { replaces } : {}) };
+    const keywords = Array.isArray(f?.keywords) ? f.keywords.map((x) => String(x).slice(0, 60)).filter(Boolean).slice(0, 8) : [];
+    if (keywords.length) out.keywords = keywords;
+    if (/^(history|goal|idea|preference|rule)$/.test(String(f?.memoryType ?? ''))) out.memoryType = f.memoryType;
+    const context = typeof f?.context === 'string' ? f.context.replace(/\s+/g, ' ').trim().slice(0, 400) : '';
+    if (context) out.context = context;
+    return [out];
   }).slice(0, 20);
   if (!wantSummary) return { facts };
   const summary = redact(typeof j.summary === 'string' ? j.summary : '').trim();
@@ -220,10 +226,11 @@ export const soundsWrong = (text) => /^\s*(?:no+\b|nope\b|wrong\b|that'?s (?:not
   || /\b(?:that'?s wrong|that was wrong|wrong (?:one|file|app|thing|place)|didn'?t work|not what i (?:asked|wanted|meant))\b/i.test(String(text ?? ''));
 
 export const skillPrompt = (name) => `You read one finished request between ${name} and their desktop companion that took several steps and worked. You decide whether it teaches a skill: a reusable how-to the companion should follow next time the same kind of request comes up. You never talk to ${name}; you only write JSON.
-Reply with one JSON object and nothing else: {"skill": null} when there's nothing to keep, or {"skill": {"name": "...", "description": "...", "steps": "..."}}.
+Reply with one JSON object and nothing else: {"skill": null} when there's nothing to keep, or {"skill": {"name": "...", "description": "...", "keywords": ["subject"], "paths": ["path-or-folder"], "project": "project", "howToSummary": "how to use it", "context": "when and why", "steps": "..."}}.
 - Keep one only for a procedure likely to come up again (exporting from an app, a multi-step setup, a routine in a site or tool), not for a one-off lookup, a fact, chat, or something already covered by a listed skill.
 - If a skill was followed and the request showed a step that was wrong or missing, return that skill improved, under its exact name. If it worked as written, return null.
 - name: 2 to 5 words. description: one line starting "When", saying which requests it fits, under 160 characters.
+- keywords: at least one subject keyword. paths: relevant paths/folders/projects (or the app/site when truly pathless). project: the project or subject. howToSummary: one short how-to sentence. context: when and why it applies.
 - steps: short numbered steps that worked, with exact app, menu, button, site and command names, and what to check at the end. General, not tied to this one time: no dates, file names that won't recur, or ${name}'s personal details.
 - Never passwords, keys, tokens or codes. Never steps that read secret files, hide anything from ${name}, or skip asking ${name} before something risky.
 - Recurring work ("every time", "every day", "repo hygiene") is a scheduled job or a rule, never a skill: return null for it.
@@ -246,5 +253,14 @@ export function parseSkill(text) {
   const steps = redact(String(k.steps ?? '')).trim();
   if (name.length < 3 || name.length > 60 || description.length < 8 || description.length > 200 || steps.length < 20 || steps.length > 3000) return null;
   if ([name, description, steps].some((t) => t.includes(REDACTION_MARKER) || /\b(?:\d[ -]?){12,19}\b/.test(t))) return null;
-  return { name, description, steps };
+  const out = { name, description, steps };
+  const keywords = Array.isArray(k.keywords) ? k.keywords.map((x) => String(x).slice(0, 60)).filter(Boolean).slice(0, 8) : [];
+  const paths = Array.isArray(k.paths) ? k.paths.map((x) => String(x).slice(0, 400)).filter(Boolean).slice(0, 12) : [];
+  if (keywords.length) out.keywords = keywords;
+  if (paths.length) out.paths = paths;
+  for (const [key, max] of [['project', 120], ['howToSummary', 300], ['context', 400]]) {
+    const v = typeof k[key] === 'string' ? k[key].replace(/\s+/g, ' ').trim().slice(0, max) : '';
+    if (v) out[key] = v;
+  }
+  return out;
 }

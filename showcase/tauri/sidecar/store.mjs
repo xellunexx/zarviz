@@ -488,7 +488,6 @@ export async function applySynced({ commitments, facts }, basis) {
 
 // ---------- facts (long-term memory about the user) ----------
 
-const FACT_CAP = 150;
 export const listFacts = () => loadMemory().facts.slice();
 
 /** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up.
@@ -501,13 +500,6 @@ export async function addFact(text, { rule = false } = {}) {
   if (same) { same.updatedAt = Date.now(); if (rule) same.rule = true; await saveMemory(); return same; }
   const f = { id: newId('f'), text: t, createdAt: Date.now(), ...(rule ? { rule: true } : {}) };
   facts.push(f);
-  if (facts.length > FACT_CAP) { // oldest ordinary facts go first; pinned rules are never silently dropped
-    let over = facts.length - FACT_CAP;
-    for (let i = 0; i < facts.length && over > 0;) {
-      if (facts[i].rule === true) i++;
-      else { facts.splice(i, 1); over--; }
-    }
-  }
   await saveMemory();
   return f;
 }
@@ -534,8 +526,9 @@ export async function unpinRule(id) {
 // that share words with what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
 const STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '));
 const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
-export function pickFacts(context = '', limit = 40) {
-  const facts = loadMemory().facts;
+// The canonical base memory selection. Kept as a pure helper so keyword assembly uses the exact same algorithm
+// rather than a reimplementation; pickFacts remains the store-backed public form.
+export function selectFacts(facts, context = '', limit = 40) {
   const rules = facts.filter((f) => f.rule === true), ordinary = facts.filter((f) => f.rule !== true);
   if (ordinary.length <= limit) return [...rules, ...ordinary];
   const ctx = words(context), byNew = ordinary.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
@@ -546,6 +539,10 @@ export function pickFacts(context = '', limit = 40) {
   }).sort((a, b) => b.score - a.score);
   for (const { f } of scored) { if (chosen.size >= limit) break; chosen.add(f.id); }
   return [...rules, ...ordinary.filter((f) => chosen.has(f.id))];
+}
+
+export function pickFacts(context = '', limit = 40) {
+  return selectFacts(loadMemory().facts, context, limit);
 }
 
 /** Marks facts as used (they were in the prompt for a turn), so useful ones stay near the top. */

@@ -142,7 +142,10 @@ async function run({ agent: a, model: md, content }) {
     ...(agentPolicies ? { agentPolicies, agentRunsDir: a.agentPolicies.runsDir || '', allowPolicyMutate: false, policyConfirmInteractive: false, policyActor: `agent:${a.id}` } : {}),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
-    ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
+    ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300), trustedOnly: !!opts?.trustedOnly }, signal).then((answer) => {
+      if (opts?.trustedOnly) return answer && typeof answer === 'object' ? answer : null;
+      return answer ? 'yes' : null;
+    }),
     // web_search's side search runs on the same Anthropic sign-in as this agent; other providers use the keyless engines.
     sideSearch: async () => {
       if (md.provider !== 'anthropic') return null;

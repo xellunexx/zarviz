@@ -577,7 +577,7 @@ try {
     // Answered from the record alone, and what is old says so.
     now += 20 * MIN;
     text = await tool.execute({ refresh: false });
-    assert.match(text, /jarvis-agent:aaa1 "Build the page" \(maker\): running, STALE, seen 20 min ago/);
+    assert.match(text, /jarvis-agent:aaa1 "Build the page" \(maker\): running, outdated, seen 20 min ago/);
     assert.match(text, /agentops:run-1 .*finished 21 min ago/);
     // One lane by its id, or by an agent's id.
     assert.match(await tool.execute({ lane: 'aaa2', refresh: false }), /^LANE jarvis-agent:aaa2 "Find the numbers"/);

@@ -349,7 +349,10 @@ export function createCapabilityRegistry({
         mtimeMs: null,
       };
     }
-    const version = spec.versionCmd ? await execVersion(hit.path, spec.versionCmd, Math.min(2500, spec.timeoutMs)) : null;
+    let version = null;
+    if (spec.versionCmd) {
+      try { version = await execVersion(hit.path, spec.versionCmd, Math.min(2500, spec.timeoutMs)); } catch { /* best-effort metadata only */ }
+    }
     return {
       name: spec.name,
       found: true,

@@ -11,7 +11,7 @@ import { BLOCK, checkFetch, checkRead, checkSkill } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
 
 export const SKILLS_DIR = path.join(jarvisRoot(), 'Skills');
-export const MAX_SKILLS = 60, MAX_STEPS = 6000, MAX_DESC = 200;
+export const MAX_STEPS = 6000, MAX_DESC = 200;
 
 /** A name → its folder name: lower case, a-z 0-9 and dashes, at most 48 characters; '' when nothing is left. */
 export const slugOf = (name) => String(name ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '');
@@ -37,12 +37,12 @@ export const skillText = ({ name, description, steps }) => `---\nname: ${JSON.st
 
 const fileOf = (slug) => path.join(SKILLS_DIR, slug, 'SKILL.md');
 // Read-only skills from the second brain's <agents>/skills (secondbrain.mjs): listed after the user's own, all of them
-// (MAX_SKILLS caps only their own), by folder name; one with the same slug as their own is hidden. Never saved over or
+// by folder name; one with the same slug as their own is hidden. Never saved over or
 // removed here.
 // The folder, or a function giving it (the second brain's locations are looked at again when they change).
 let extraOf = () => '';
 export const setExtraSkillsDir = (dir) => { extraOf = typeof dir === 'function' ? dir : () => (dir ? String(dir) : ''); };
-function ownSkills() {
+export function ownSkills() {
   let names = [];
   try { names = readdirSync(SKILLS_DIR); } catch { return []; }
   const out = [];
@@ -77,9 +77,9 @@ function extraSkills(skip) {
   }
   return out;
 }
-/** Every skill: the user's own (at most MAX_SKILLS), newest change first, then all the second brain's (readonly: true). */
+/** Every skill: the user's own, newest change first, then all the second brain's (readonly: true). */
 export function listSkills() {
-  const own = ownSkills().slice(0, MAX_SKILLS);
+  const own = ownSkills();
   return [...own, ...extraSkills(new Set(own.map((s) => s.slug)))];
 }
 const findSkill = (slug) => listSkills().find((s) => s.slug === slug) ?? null;
@@ -123,7 +123,6 @@ export async function saveSkill({ name, description, steps }) {
   const v = checkSkill(`${name}\n${desc}\n${body}`);
   if (v.level === BLOCK) throw new Error(v.reason);
   const had = existsSync(fileOf(slug));
-  if (!had && ownSkills().length >= MAX_SKILLS) throw new Error(`There are already ${MAX_SKILLS} skills, the most there can be. Remove one first.`);
   const file = fileOf(slug);
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
@@ -282,7 +281,6 @@ export async function installSkill(sk) {
   const slug = slugOf(sk.slug);
   if (!slug) throw new Error('That skill has no name.');
   const had = existsSync(fileOf(slug));
-  if (!had && ownSkills().length >= MAX_SKILLS) throw new Error(`There are already ${MAX_SKILLS} skills, the most there can be. Remove one first.`);
   const dest = path.join(SKILLS_DIR, slug), tmp = path.join(SKILLS_DIR, `.${slug}.${process.pid}.${randomBytes(3).toString('hex')}`);
   await fs.mkdir(tmp, { recursive: true, mode: 0o700 });
   try {

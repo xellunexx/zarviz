@@ -1,7 +1,7 @@
 // Unified running-agents monitor and notification lane for Jarvis.
 // Reads internal Jarvis background agents (agents.mjs) and, read-only, external AgentOps runs
 // (e.g. ~/agentops/runs/*/run.json + stdout.log / stderr.log / DONE.txt / BLOCKED.txt).
-// Classifies active, finished, blocked/needs-input, failed, timeout, stale/no-output, and quota/rate-limit
+// Classifies active, finished, blocked/needs-input, failed, timeout, and quota/rate-limit
 // evidence using general signals, deduplicates unchanged events, tracks operator acknowledgement state,
 // preserves integration with the existing refreshing HTML AgentOps dashboard, and feeds structured
 // internal notifications to Jarvis's chat/live-state layer.
@@ -12,8 +12,6 @@ import path from 'node:path';
 import { isQuota, limitFrom } from './limits.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
 
-export const DEFAULT_STALE_NO_OUTPUT_MS = 5 * 60_000;
-export const DEFAULT_STALE_IDLE_MS = 10 * 60_000;
 export const DEFAULT_START_GRACE_MS = 20_000;
 export const DEFAULT_RECENT_WINDOW_MS = 24 * 3600_000;
 export const DEFAULT_RECENT_FINISH_GRACE_MS = 10 * 60_000;
@@ -22,11 +20,10 @@ const MAX_MARKER_BYTES = 8 * 1024;
 const MAX_STORED_ACKS = 200;
 const MAX_NOTIFICATIONS = 40;
 
-export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'stale', 'timeout', 'quota'];
+export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'timeout', 'quota'];
 
 const SEVERITY_FOR = {
   finished: 'info',
-  stale: 'warn',
   blocked: 'warn',
   quota: 'warn',
   timeout: 'error',
@@ -262,8 +259,6 @@ export function inspectExternalRun(runDir, meta, {
   isPidAlive = defaultIsPidAlive,
   processStarts = null,
   stoppable = false,
-  staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
-  staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
 } = {}) {
   if (!meta || typeof meta !== 'object') return null;
@@ -315,6 +310,7 @@ export function inspectExternalRun(runDir, meta, {
   let evidence = '';
   let latestActivity = oneLine(latestLogLine, 140);
   let dedupeDetail = '';
+  let quietMs = 0;
 
   if (blockedMarker.exists) {
     state = 'blocked';
@@ -461,7 +457,7 @@ export function inspectExternalRun(runDir, meta, {
       }
       latestActivity = evidence;
     } else {
-      // Live running process: classify active evidence (quota / blocked / stale / healthy running).
+      // Live running process: classify active evidence (quota / blocked / healthy running).
       active = true;
       effectiveStatus = rawStatus;
       const recentCombined = [...stderr.lines.slice(-6), ...stdout.lines.slice(-6)];
@@ -470,7 +466,7 @@ export function inspectExternalRun(runDir, meta, {
       const noOutput = stdout.bytes === 0 && stderr.bytes === 0;
       const refTime = noOutput ? startedAt : Math.max(lastLogMtime || 0, startedAt || 0);
       const silentMs = Math.max(0, now - refTime);
-      const isStale = (noOutput && silentMs >= staleNoOutputMs) || (!noOutput && silentMs >= staleIdleMs);
+      quietMs = silentMs;
 
       if (quotaHit) {
         state = 'quota';
@@ -488,17 +484,6 @@ export function inspectExternalRun(runDir, meta, {
         evidence = blockedHit.line;
         latestActivity = blockedHit.line;
         dedupeDetail = `blocked:${evidenceFingerprint(blockedHit.line)}`;
-      } else if (isStale) {
-        state = 'stale';
-        needsAttention = true;
-        attentionKind = 'stale';
-        attentionSeverity = SEVERITY_FOR.stale;
-        evidence = noOutput
-          ? `No output for ${formatDuration(silentMs)} (stdout 0 B, stderr 0 B)`
-          : `No log activity for ${formatDuration(silentMs)}${latestLogLine ? ` · last: ${oneLine(latestLogLine, 80)}` : ''}`;
-        latestActivity = evidence;
-        // Stable dedupe detail (ignores ticking duration) so stale does not re-alert every poll.
-        dedupeDetail = noOutput ? 'stale:no-output' : `stale:idle:${lastLogMtime}`;
       } else {
         state = 'running';
         needsAttention = false;
@@ -564,12 +549,13 @@ export function inspectExternalRun(runDir, meta, {
     canAnswer: false,
     askQuestion: null,
     canOpenFolder: true,
+    quietMs,
     dedupeDetail,
   };
 }
 
 /** Normalizes an internal Jarvis background agent (from agents.mjs) into the unified monitor shape. */
-export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFAULT_STALE_IDLE_MS } = {}) {
+export function normalizeInternalAgent(a, { now = Date.now() } = {}) {
   if (!a || !a.id) return null;
   const startedAt = Number(a.started) || now;
   const endedAt = Number(a.ended) || null;
@@ -584,6 +570,7 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
   let latestActivity = '';
   let evidence = '';
   let dedupeDetail = '';
+  const quietMs = a.lastEventAt ? Math.max(0, now - a.lastEventAt) : 0;
 
   if (rawState === 'working') {
     active = true;
@@ -597,14 +584,6 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
       evidence = quotaHit.line;
       latestActivity = quotaHit.line;
       dedupeDetail = `quota:${quotaHit.subtype}`;
-    } else if (a.lastEventAt && now - a.lastEventAt >= staleIdleMs) {
-      state = 'stale';
-      needsAttention = true;
-      attentionKind = 'stale';
-      attentionSeverity = SEVERITY_FOR.stale;
-      evidence = `No progress for ${formatDuration(now - a.lastEventAt)}`;
-      latestActivity = evidence;
-      dedupeDetail = `stale:${a.lastEventAt}`;
     } else {
       state = 'running';
       latestActivity = stepText;
@@ -708,6 +687,7 @@ export function normalizeInternalAgent(a, { now = Date.now(), staleIdleMs = DEFA
     canAnswer: rawState === 'waiting' && !!a.ask,
     askQuestion: a.ask?.question ?? null,
     canOpenFolder: !!a.dir,
+    quietMs,
     dedupeDetail,
   };
 }
@@ -764,13 +744,12 @@ function eventSummaryFor(agent) {
     case 'blocked': return `${who} needs input: ${oneLine(agent.evidence || 'blocked', 96)}`;
     case 'failed': return `${who} failed: ${oneLine(agent.evidence || 'error', 96)}`;
     case 'timeout': return `${who} timed out: ${oneLine(agent.evidence || 'timeout', 96)}`;
-    case 'stale': return `${who} appears stale: ${oneLine(agent.evidence || 'no recent output', 96)}`;
     case 'quota': return `${who} hit quota/rate limit: ${oneLine(agent.evidence || 'rate limited', 96)}`;
     default: return `${who}: ${oneLine(agent.evidence || agent.state, 96)}`;
   }
 }
 
-const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, stale: 2, failed: 3, running: 4, finished: 5, stopped: 6 };
+const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, failed: 3, running: 4, finished: 5, stopped: 6 };
 
 function sortAgents(list) {
   return [...list].sort((a, b) => {
@@ -815,7 +794,7 @@ function buildCompactSummary({ activeCount, unreadCount, attentionCount, agents 
  * - onNotification: (event) => void — called once for each newly emitted unacknowledged event.
  * - isPidAlive: (pid) => boolean — injectable for deterministic tests.
  * - now: () => epochMs — injectable clock for deterministic tests.
- * - staleNoOutputMs / staleIdleMs / startGraceMs / recentWindowMs
+ * - startGraceMs / recentWindowMs
  * - alertOnBaselineTerminal: boolean (default false: historical runs already finished before startup start acknowledged).
  */
 export function createAgentMonitor({
@@ -831,8 +810,6 @@ export function createAgentMonitor({
   isPidAlive = defaultIsPidAlive,
   processStarts = undefined,
   now = () => Date.now(),
-  staleNoOutputMs = DEFAULT_STALE_NO_OUTPUT_MS,
-  staleIdleMs = DEFAULT_STALE_IDLE_MS,
   startGraceMs = DEFAULT_START_GRACE_MS,
   recentWindowMs = DEFAULT_RECENT_WINDOW_MS,
   recentFinishGraceMs = DEFAULT_RECENT_FINISH_GRACE_MS,
@@ -915,8 +892,6 @@ export function createAgentMonitor({
           isPidAlive,
           processStarts: startsMap,
           stoppable: !!canStopRuns(runDir),
-          staleNoOutputMs,
-          staleIdleMs,
           startGraceMs,
         });
         if (!inspected) continue;
@@ -939,7 +914,7 @@ export function createAgentMonitor({
     const list = Array.isArray(internalAgents?.()) ? internalAgents() : [];
     const out = [];
     for (const a of list) {
-      const norm = normalizeInternalAgent(a, { now: t, staleIdleMs });
+      const norm = normalizeInternalAgent(a, { now: t });
       if (!norm) continue;
       const ref = norm.endedAt ?? norm.startedAt ?? t;
       if (!norm.active && t - ref > recentWindowMs) continue;
@@ -1164,7 +1139,7 @@ export function createAgentMonitor({
   /**
    * Structured internal news items for Jarvis's chat layer (newsDesk in sidekick.mjs).
    * Returns unreported events that agents.news() does not already cover (all external runs,
-   * plus internal quota/stale/timeout signals), without repeating unchanged events.
+   * plus internal quota/timeout signals), without repeating unchanged events.
    */
   function pendingNews() {
     const out = [];

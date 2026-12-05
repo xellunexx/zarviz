@@ -3,6 +3,7 @@
 import { actionsOffLine } from './toggles.mjs';
 import { handsSpec } from './windows.mjs';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -10,18 +11,20 @@ import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
-import { approvalChoices, formatApprovalPrompt } from './selfedit.mjs';
+import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isJarvisSourcePath, isRiskyClick, isSafetyPolicyPath, isYes, riskyKind } from './safety.mjs';
 import { PERMISSION_PROFILES, executePolicyLaunch, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { addCommitment, addFact, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
-import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
+import { reviewQueue } from './reviewqueue.mjs';
+import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
+import { dataPaths } from './datadir.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -249,6 +252,91 @@ export function sideSearchFor(route) {
 // Every request and redirect hop of web_fetch goes through safety.mjs, by name and by the addresses it resolves to.
 export const guardFetch = async (url) => { const v = await checkFetch(url); return v.level === BLOCK ? `Blocked for safety: ${v.reason}` : null; };
 
+// Outside-content results poison the rest of the operator's own turn for cardless in-house writes, whether they
+// succeed or reach the model as error text. Trust is inverse-by-default: every tool result is outside content except
+// a short set of results that only report Jarvis's own state, plus file inspection confined to Jarvis itself.
+const FILE_PROVENANCE_TOOLS = new Set(['read_file', 'search_files', 'list_files', 'find_files']);
+const JARVIS_INTERNAL_STATE_TOOLS = new Set([
+  'about_jarvis',
+  'remember_commitment', 'update_commitment', 'list_commitments', 'snooze_reminder',
+  'remember_fact', 'forget_fact', 'plan_steps', 'show_list',
+  'edit_file', 'write_file',
+  'schedule_job', 'update_job', 'list_jobs',
+  'save_skill', 'forget_skill', 'start_focus', 'stop_focus',
+]);
+const EXTERNAL_CONTENT_WRAP = Symbol('externalContentWrap');
+const TOOL_CALL_TICKET = Symbol('toolCallTicket');
+function createToolInFlightTracker() {
+  let next = 0;
+  let turn = 0;
+  const calls = new Set();
+  const turnWaiters = new Set();
+  return {
+    currentTurn() { return turn; },
+    advanceTurn() {
+      turn += 1;
+      for (const call of [...calls]) if (call.turn < turn) call.finish();
+      for (const wake of [...turnWaiters]) wake();
+      return turn;
+    },
+    begin(name, approval = null) {
+      let finish;
+      const promise = new Promise((resolve) => { finish = resolve; });
+      const call = { seq: ++next, name, turn, approval, promise, finish: null };
+      call.finish = () => { if (calls.delete(call)) finish(); };
+      calls.add(call);
+      return call;
+    },
+    async settleBefore(call, { timeoutMs = 30_000, signal } = {}) {
+      if (!call) return 'settled';
+      if (signal?.aborted) return 'aborted';
+      if (call.turn !== turn) return 'ended';
+      const earlier = [...calls].filter((c) => c.seq < call.seq && c.turn === call.turn).map((c) => c.promise);
+      if (!earlier.length) return 'settled';
+      const waitMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 30_000;
+      let timer, onAbort, onTurn;
+      try {
+        const waiting = [
+          Promise.allSettled(earlier).then(() => 'settled'),
+          new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), waitMs); timer.unref?.(); }),
+          new Promise((resolve) => { onTurn = () => resolve('ended'); turnWaiters.add(onTurn); }),
+        ];
+        if (signal) waiting.push(new Promise((resolve) => { onAbort = () => resolve('aborted'); signal.addEventListener('abort', onAbort, { once: true }); }));
+        return await Promise.race(waiting);
+      } finally {
+        clearTimeout(timer);
+        if (onTurn) turnWaiters.delete(onTurn);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
+export function markExternalContentTools(tools, onExternalContent = () => {}, isExternalFile = () => true, toolInFlight = createToolInFlightTracker(), approvalForCall = () => null) {
+  for (const t of tools ?? []) {
+    if (!t?.execute || t[EXTERNAL_CONTENT_WRAP]) continue;
+    const fileProvenance = FILE_PROVENANCE_TOOLS.has(t.name), jarvisInternal = JARVIS_INTERNAL_STATE_TOOLS.has(t.name);
+    const execute = t.execute;
+    t.execute = async (args, ctx) => {
+      const ticket = toolInFlight.begin(t.name, approvalForCall());
+      const innerCtx = { ...(ctx ?? {}), [TOOL_CALL_TICKET]: ticket };
+      const external = () => fileProvenance ? isExternalFile(args) : !jarvisInternal;
+      const stillOwnTurn = () => ticket.turn === toolInFlight.currentTurn() && approvalForCall() === ticket.approval;
+      try {
+        const out = await execute(args, innerCtx);
+        if (external() && stillOwnTurn()) onExternalContent(t.name, args);
+        return out;
+      } catch (e) {
+        if (external() && stillOwnTurn()) onExternalContent(t.name, args);
+        throw e;
+      } finally {
+        ticket.finish();
+      }
+    };
+    Object.defineProperty(t, EXTERNAL_CONTENT_WRAP, { value: true });
+  }
+  return tools;
+}
+
 // Tools run in parallel, but the overlay shows one yes/no at a time: a second one replaced the first and answered it
 // no, so the model retried and asked again. Yes/no questions wait their turn; one cancelled while waiting never shows.
 export function oneYesNoAtATime(ask) {
@@ -266,12 +354,14 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], allowSelfEdit = () => false, selfEditGate = null, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}) }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {} }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
   // readOnly: folders write_file and run_command never change (the second brain's _raw, safety.mjs).
   const at = (p) => resolveAt(p, fileDir() || workdir);
+  const externalContentFile = (args = {}) => !isJarvisSourcePath(at(args.path ?? args.dir ?? ''), HOME, sourceDirs());
+  const toolInFlight = createToolInFlightTracker();
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
@@ -361,11 +451,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
   }
-  // Anti-self-approval: while a self-edit or agent-policy approval prompt is open, refuse all UI automation
+  // Anti-self-approval: while an agent-policy approval prompt is open, refuse all UI automation
   // (click/type) so the agent can never drive its own approval UI.
   let pendingPolicyConfirm = false;
   function ensureNoPendingApproval() {
-    if (selfEditGate?.hasPending() || agentPolicies?.hasPending?.() || pendingPolicyConfirm) {
+    if (agentPolicies?.hasPending?.() || pendingPolicyConfirm) {
       throw new Error('Blocked for safety: an operator approval prompt is waiting for human input. Never click or type to approve your own edit.');
     }
   }
@@ -391,37 +481,59 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     if (!res.approved) throw new Error(`${userName} denied this agent policy change.`);
     return res;
   }
-  // Operator-controlled approval for Jarvis self_write mutations (`selfedit.mjs`).
-  // Never bypassed by `skipAllow`; always requires explicit trusted operator UI input (`trusted: true`).
-  async function ensureSelfEditApproval({ files, intendedChange, reason, testCommand, rollbackExpectation }, ctx) {
+  const answerText = (answer) => answer && typeof answer === 'object' ? answer.text : answer;
+  // A trusted-only yes card. Unlike confirm(), Skip Allow never answers this one; injected/model text cannot either.
+  async function confirmTrusted(question, ctx) {
+    const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"], trustedOnly: true }, ctx?.signal);
+    if (!answer || typeof answer !== 'object' || answer.trusted !== true) return false;
+    return isYes(answerText(answer));
+  }
+  const touchesSafetyCore = (v, fallbackPath = null) => v.policyFile === true
+    || (fallbackPath && isSafetyPolicyPath(fallbackPath, HOME))
+    || (Array.isArray(v.targetFiles) && v.targetFiles.some((f) => isSafetyPolicyPath(f, HOME)));
+  // Path-based in-house write gate: no natural-language intent parsing. Ordinary Jarvis files may be written with
+  // no card only in a turn started by the operator's own typed/spoken message; every non-direct turn, every turn that
+  // has since taken in outside content, and every safety-core target gets a trusted yes card, regardless of Skip Allow.
+  async function authorizeSelfWrite(action, f, v, ctx) {
     if (!allowSelfEdit()) {
       throw new Error('Blocked for safety: in-house edits are switched off. Tell the user to turn on "Allow Jarvis in-house edits" on the General page if they want this.');
     }
-    if (!selfEditGate) throw new Error('Blocked for safety: self-edit approval gate is not configured.');
-    const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
-    const existing = selfEditGate.authorize(list);
-    if (existing.ok) return existing.grant;
-    const prep = selfEditGate.prepareRequest({ files: list, intendedChange, reason, testCommand, rollbackExpectation });
-    if (!prep.ok) throw new Error(`Blocked for safety: ${prep.error}`);
-    const req = prep.request;
-    const { choices, choiceValues } = approvalChoices(req);
-    let ans = null;
+    const core = touchesSafetyCore(v, f);
+    const ticket = ctx?.[TOOL_CALL_TICKET];
+    const turnEnded = () => !!ctx?.signal?.aborted || (ticket && (ticket.turn !== toolInFlight.currentTurn() || operatorDirect(ctx) !== ticket.approval));
+    const refuseEnded = () => { throw new Error(`That turn stopped or ended, so I didn't ${action.toLowerCase()} ${f}.`); };
+    if (!core) {
+      if (turnEnded()) refuseEnded();
+      const waitMs = typeof selfWriteWaitMs === 'function' ? selfWriteWaitMs() : selfWriteWaitMs;
+      const waited = await toolInFlight.settleBefore(ticket, { timeoutMs: waitMs, signal: ctx?.signal });
+      if (waited === 'timeout') throw new Error(`The wait for earlier tool calls timed out, so I didn't ${action.toLowerCase()} ${f}.`);
+      if (waited !== 'settled' || turnEnded()) refuseEnded();
+    }
+    const direct = operatorDirect(ctx);
+    if (!core && direct?.trusted === true && direct.externalContent !== true) return;
+    const why = core
+      ? 'Safety-core files always need your explicit yes.'
+      : direct?.trusted === true
+        ? 'This turn has taken in outside content (a web page, screen text, connection or agent report, or a file outside Jarvis), so this Jarvis-file write needs your explicit yes.'
+        : `This turn was not started by ${userName}'s own typed or spoken message, so this Jarvis-file write needs your explicit yes.`;
+    if (!(await confirmTrusted(`${action} Jarvis ${core ? 'safety core ' : ''}file ${f}? ${why}`, ctx))) {
+      throw new Error(`${userName} said no, so I didn't ${action.toLowerCase()} ${f}.`);
+    }
+    if (turnEnded()) refuseEnded();
+  }
+  // Every approved/direct in-house write snapshots the previous bytes under Data/selfedit-backups first.
+  async function snapshotSelfEdit(f) {
     try {
-      ans = await ask({ placeholder: formatApprovalPrompt(req), choices, choiceValues, trustedOnly: true }, ctx?.signal);
-    } catch (e) {
-      selfEditGate.cancelRequest(req.id, 'error');
-      throw e;
-    }
-    if (ans == null) {
-      selfEditGate.cancelRequest(req.id, 'cancelled');
-      throw new Error(`${userName} did not approve this in-house edit.`);
-    }
-    const decision = typeof ans === 'object' ? ans.text : String(ans);
-    const trusted = typeof ans === 'object' && ans.trusted === true;
-    const res = selfEditGate.resolveDecision({ id: req.id, decision, trusted });
-    if (!res.ok) throw new Error(`Blocked for safety: ${res.error}`);
-    if (!res.approved) throw new Error(`${userName} denied this in-house edit.`);
-    return res.grant;
+      const st = await fs.stat(f);
+      if (!st.isFile()) return null;
+    } catch { return null; }
+    const dir = path.join(dataPaths().dir, 'selfedit-backups');
+    await fs.mkdir(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const hash = createHash('sha256').update(f).digest('hex').slice(0, 10);
+    const dest = path.join(dir, `${stamp}-${path.basename(f)}-${hash}.bak`);
+    await fs.copyFile(f, dest);
+    return dest;
   }
   // Fast tail reader for large logs: reads only the last chunk instead of loading multi-MB files into memory.
   async function readTailLines(filePath, n) {
@@ -1199,7 +1311,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     },
     {
-      name: 'edit_file', description: 'Apply an exact search-and-replace edit to an existing text file without rewriting the whole file. For Jarvis in-house files, requires explicit operator approval (provide reason, test_command and rollback).',
+      name: 'edit_file', description: `Apply an exact search-and-replace edit to an existing text file without rewriting the whole file. For Jarvis in-house files, ${userName}'s direct typed or spoken instruction is the approval unless outside content entered the same turn.`,
       parameters: z.object({
         path: z.string(),
         old_text: z.string().min(1),
@@ -1221,26 +1333,19 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         if (!replace_all && cur.indexOf(old_text, first + 1) >= 0) {
           throw new Error(`old_text appears more than once in ${f}. Provide more surrounding context or set replace_all: true.`);
         }
-        let grant = null;
-        if (v.requiresApproval) {
-          grant = await ensureSelfEditApproval({
-            files: [f],
-            intendedChange: `Edit ${path.basename(f)} (${old_text.length} -> ${new_text.length} chars${replace_all ? ', replace_all' : ''})`,
-            reason: reason || `Patch ${path.basename(f)}`,
-            testCommand: test_command,
-            rollbackExpectation: rollback,
-          }, ctx);
+        if (v.selfEdit) {
+          await authorizeSelfWrite('Edit', f, v, ctx);
+          await snapshotSelfEdit(f);
         } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
           throw new Error(`${userName} said no, so I didn't edit ${p}.`);
         }
         const next = replace_all ? cur.split(old_text).join(new_text) : cur.slice(0, first) + new_text + cur.slice(first + old_text.length);
         await fs.writeFile(f, next);
-        if (grant) selfEditGate.consume(grant.id, [f]);
         return `Edited ${f} (${cur.length} -> ${next.length} chars).`;
       },
     },
     {
-      name: 'write_file', description: 'Create or overwrite a text file with the given content (missing folders are made). Use edit_file for surgical edits and write_file for new files. For Jarvis in-house files, requires explicit operator approval (pass reason, test_command and rollback).',
+      name: 'write_file', description: `Create or overwrite a text file with the given content (missing folders are made). Use edit_file for surgical edits and write_file for new files. For Jarvis in-house files, ${userName}'s direct typed or spoken instruction is the approval unless outside content entered the same turn.`,
       parameters: z.object({
         path: z.string(),
         content: z.string(),
@@ -1255,26 +1360,19 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
         const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
         const f = allowed(v);
-        let grant = null;
-        if (v.requiresApproval) {
-          grant = await ensureSelfEditApproval({
-            files: [f],
-            intendedChange: `${exists ? 'Overwrite' : 'Create'} ${path.basename(f)} (${content.length} chars)`,
-            reason: reason || `${exists ? 'Update' : 'Create'} ${path.basename(f)}`,
-            testCommand: test_command,
-            rollbackExpectation: rollback,
-          }, ctx);
+        if (v.selfEdit) {
+          await authorizeSelfWrite('Write', f, v, ctx);
+          await snapshotSelfEdit(f);
         } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
           throw new Error(`${userName} said no, so I didn't write ${p}.`);
         }
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
-        if (grant) selfEditGate.consume(grant.id, [f]);
         return `Wrote ${content.length} characters to ${f}.`;
       },
     },
     {
-      name: 'run_command', description: `Run a shell command in ${where} (in the user's second brain instead, when one is set, or pass cwd). Read-only diagnostics on Jarvis (logs, git status/diff/show, symbolizers, version checks) run directly; mutating commands on Jarvis require explicit operator approval. Prefer edit_file/write_file for editing files and find_files/search_files/read_file for inspection.`,
+      name: 'run_command', description: `Run a shell command in ${where} (in the user's second brain instead, when one is set, or pass cwd). Read-only diagnostics on Jarvis (logs, git status/diff/show, symbolizers, version checks) run directly; mutating commands on Jarvis always use the trusted approval card. Prefer edit_file/write_file for editing files and find_files/search_files/read_file for inspection.`,
       parameters: z.object({
         command: z.string(),
         cwd: z.string().optional(),
@@ -1290,53 +1388,17 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
         // every other command still requires "Allow file edits and commands".
         if (!allowActions() && v.opClass !== OP_SELF_EXEC_RO) throw new Error(actionsOff);
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-        let grant = null;
-        if (v.requiresApproval) {
-          const targets = v.targetFiles?.length ? v.targetFiles : [cwd];
-          grant = await ensureSelfEditApproval({
-            files: targets,
-            intendedChange: `Run command: ${command.length > 140 ? `${command.slice(0, 137)}…` : command}`,
-            reason: reason || v.reason || 'Run in-house Jarvis command',
-            testCommand: test_command,
-            rollbackExpectation: rollback,
-          }, ctx);
-        } else if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
+        const question = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
+        if (v.level === ASK && !(await (v.selfEdit || v.policyFile ? confirmTrusted(question, ctx) : confirm(question, ctx)))) {
           throw new Error(`${userName} said no, so the command didn't run.`);
         }
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...process.env, ...GIT_SAFE } });
-        if (grant) selfEditGate.consume(grant.id, v.targetFiles?.length ? v.targetFiles : [cwd]);
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
         if (r.err && r.err.code !== 0) throw new Error(`Exit ${r.err.code ?? r.err.signal}\n${out}`);
         return out;
       },
     },
-    ...(selfEditGate ? [{
-      name: 'request_self_edit_approval',
-      description: 'Prepare a structured in-house edit plan and request explicit human operator approval (once-only or session-scoped) before modifying Jarvis source, config, data, or skills. Never self-approves; waits for trusted operator input.',
-      parameters: z.object({
-        files: z.array(z.string()).min(1).max(20),
-        intended_change: z.string().min(3).max(400),
-        reason: z.string().min(3).max(300),
-        test_command: z.string().min(2).max(200),
-        rollback: z.string().min(3).max(240),
-      }),
-      executionMode: 'sequential',
-      execute: async ({ files, intended_change, reason, test_command, rollback }, ctx) => {
-        const resolved = files.map((f) => expand(at(f)));
-        const grant = await ensureSelfEditApproval({
-          files: resolved,
-          intendedChange: intended_change,
-          reason,
-          testCommand: test_command,
-          rollbackExpectation: rollback,
-        }, ctx);
-        const exp = new Date(grant.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        return grant.scope === 'session'
-          ? `Approved for session under ${grant.scopeRoot} until ${exp} (grant ${grant.id}; excludes safety-policy files).`
-          : `Approved once-only for ${grant.files.join(', ')} until ${exp} (grant ${grant.id}${grant.policyEdit ? '; policy edit — all grants revoke immediately after applying' : ''}).`;
-      },
-    }] : []),
     ...(agentPolicies ? [{
       name: 'agent_policy',
       description: 'Manage structured, machine-local operator policies for local agent CLI automation (stored as validated JSON under ~/Jarvis/Data/agent-policies.json, separate from learned skills). Actions: list (list approved policies), get (read one policy by id), save (create/replace a policy; always requires trusted human operator UI approval), delete (remove a policy; requires trusted approval), import_agentops (preview an external AgentOps policies.json when id is omitted, or import one validated entry by id through trusted operator approval). External files are never trusted without validation and fresh operator approval.',
@@ -1702,29 +1764,27 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     },
     {
-      // Saved the moment they ask, on every model: the memory pass (brain.mjs) also learns facts in the background,
-      // but "remember this" mustn't wait for it.
+      // Even an explicit memory ask waits in the review queue; confirmation is the only write into trusted memory.
       name: 'remember_fact',
-      description: `Save a lasting fact about ${userName} for every future conversation: when they ask you to remember something, or tell you something lasting (who they are, the people they mention and who those are, their projects, apps and tools, their preferences and how they like to work). text: one short sentence naming ${userName}, under 200 characters. replaces: the id of a saved fact this one changes (ids are in the memory section of the <live-state> block). rule: true only when they say "rule" or "as a rule"; rules are pinned and loaded on every turn. One call per fact. Not for reminders or to-dos (remember_commitment), how to do something (save_skill), or secrets: passwords, keys, codes, card and account numbers are never kept.`,
-      parameters: z.object({ text: z.string().max(400), replaces: z.string().max(40).optional(), rule: z.boolean().optional() }),
-      execute: async ({ text, replaces, rule }) => {
+      description: `Queue a lasting fact about ${userName} for confirmation before it is used in future conversations: only when they ask you to remember something. text: one short sentence naming ${userName}, under 200 characters. keywords: at least one subject keyword. memoryType: history, goal, idea, preference or rule. context: one short sentence of full context. replaces: the id of a saved fact this one changes (ids are in the memory section of the <live-state> block). rule: true only when they say "rule" or "as a rule"; rules are pinned and loaded on every turn. One call per fact. Not for reminders or to-dos (remember_commitment), how to do something (save_skill), or secrets: passwords, keys, codes, card and account numbers are never kept.`,
+      parameters: z.object({ text: z.string().max(400), keywords: z.array(z.string().min(1).max(60)).min(1).max(8), memoryType: z.enum(["history","goal","idea","preference","rule"]), context: z.string().min(3).max(400), replaces: z.string().max(40).optional(), rule: z.boolean().optional() }),
+      execute: async ({ text, keywords, memoryType, context, replaces, rule }) => {
         const t = cleanFact(text);
-        if (!t) throw new Error('Not saved: a fact is one sentence of 3 to 240 characters, and never a password, key, code, card or account number.');
-        const old = replaces ? await forgetFact(replaces) : null;
-        const f = await addFact(t, { rule: rule === true });
-        onFacts([f]);
-        return `Saved ${f.id}${old ? ` in place of ${replaces}` : ''}${rule === true ? ' as a rule' : ''}: ${f.text}`;
+        if (!t) throw new Error('Not queued: a fact is one sentence of 3 to 240 characters, and never a password, key, code, card or account number.');
+        const q = await reviewQueue.queue('fact', { text: t, keywords, memoryType, context, ...(replaces ? { replaces } : {}), rule: rule === true }, { why: 'explicit', source: operatorDirect()?.byVoice ? 'voice' : 'typed' });
+        if (q.status === 'duplicate') return `Already in memory or waiting for confirmation: ${q.duplicate.name}`;
+        return `Queued for ${userName}'s confirmation${replaces ? ` (it will replace ${replaces})` : ''}${rule === true ? ' as a rule' : ''}: ${t}`;
       },
     },
     {
       name: 'forget_fact', description: 'Delete a saved fact that is wrong or that the user asks you to forget. Ids are in the memory section of the <live-state> block.',
       parameters: z.object({ id: z.string() }),
-      execute: async ({ id }) => { const f = await forgetFact(id); if (!f) throw new Error(`No fact with id ${id}.`); return `Forgot: ${f.text}`; },
+      execute: async ({ id }) => { const f = await forgetFact(id); if (!f) throw new Error(`No fact with id ${id}.`); await removeKnowledgeEntry('fact', id).catch(() => {}); return `Forgot: ${f.text}`; },
     },
     {
-      // The step trail on screen. Free to call: always alongside other tool calls, never in a turn of its own.
+      // Internal step ledger & bar status feed (no floating checklist card on screen). Always alongside other tool calls.
       name: 'plan_steps',
-      description: 'Shows the user a checklist of the parts of a request with 3 or more separate parts (do x, then y, then z). First call: steps, a few words each, in order, in the same turn as your first action. After that, in the same turn as the tool calls that do a part, call it with now: [that part\'s number(s), from 1]; it ticks off by itself when those calls succeed. A part you skip or can\'t do: skipped: [{step, why}], why in a few plain words, in the same turn as your next tool call. When background agents, AgentOps runs or Claude Code sessions are working on a part: lanes: [{step, lanes}], each lane by its id from lane_status or an agent\'s own id, at most 4 per part; they show on that part and stay on record with it. A lane works on one open part at a time: to move one, unwire: [its id] in the same call as the new lanes entry (unwire alone takes it off its part). Never call it in a turn on its own, and never for one- or two-part requests.',
+      description: 'Records the parts of a request with 3 or more separate parts (do x, then y, then z) in the ledger and status bar (no checklist card is shown on screen, so never promise one). First call: steps, a few words each, in order, in the same turn as your first action. After that, in the same turn as the tool calls that do a part, call it with now: [that part\'s number(s), from 1]; it marks itself done when those calls succeed. A part you skip or can\'t do: skipped: [{step, why}], why in a few plain words, in the same turn as your next tool call. When background agents, AgentOps runs or Claude Code sessions are working on a part: lanes: [{step, lanes}], each lane by its id from lane_status or an agent\'s own id, at most 4 per part; they stay on record with that part. A lane works on one open part at a time: to move one, unwire: [its id] in the same call as the new lanes entry (unwire alone takes it off its part). Never call it in a turn on its own, and never for one- or two-part requests.',
       parameters: z.object({
         steps: z.array(z.string()).min(2).max(8).optional(),
         now: z.array(z.number().int()).optional(),
@@ -1769,9 +1829,14 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       parameters: z.object({
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), due: z.string().max(40), repeat: z.string().max(60).optional(),
         type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
+        keywords: z.array(z.string().min(1).max(60)).min(1).max(8), context: z.string().min(3).max(400),
       }),
       execute: async (args) => {
+        const keywords = Array.isArray(args.keywords) ? args.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean) : [];
+        if (!keywords.length) throw new Error('schedule_job needs at least one subject keyword.');
+        if (!String(args.context ?? '').trim()) throw new Error('schedule_job needs context for the knowledge triangle.');
         const j = await addJob(args);
+        await upsertKnowledgeEntry('job', { id: j.id, keywords, context: args.context, why: String(args.brief).split(/[.!?]\s/)[0].slice(0, 240) || j.title, when: new Date(j.due).toISOString(), frequency: j.repeat ?? 'once', service: j.type ?? 'agent', accounts: [j.subagent ?? 'local Jarvis'], access: 'runs as a background Jarvis agent with its saved brief' });
         jobs.changed(j);
         return `Scheduled ${j.id} "${j.title}": first run ${fmtWhen(j.due)}${j.repeat ? `, then ${repeatLabel(j.repeat)}` : ''}. It shows on the Abilities page's Routines tab.${allowActions() ? '' : ' Agents need "Allow file edits and commands" (General page of the panel), which is off: tell them it won\'t run until they turn it on.'}`;
       },
@@ -1781,7 +1846,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       parameters: z.object({ id: z.string().max(12), action: z.enum(['pause', 'resume', 'run_now', 'remove']).optional(), due: z.string().max(40).optional(), repeat: z.string().max(60).optional(), type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional() }),
       execute: async ({ id, action, due, repeat, type }) => {
         if (!getJob(id)) throw new Error(`No scheduled job with id ${id}. Call list_jobs to see the ids.`);
-        if (action === 'remove') { const j = await removeJob(id); jobs.changed(null); return `Removed the job "${j.title}".`; }
+        if (action === 'remove') { const j = await removeJob(id); await removeKnowledgeEntry('job', id).catch(() => {}); jobs.changed(null); return `Removed the job "${j.title}".`; }
         if (action === 'run_now') {
           if (type !== undefined) jobs.changed(await updateJob(id, { type })); // switched first, so this run is the new type
           const a = await jobs.run(id); return `Started ${a.id} for "${getJob(id).title}"; it reports back when it's done. The schedule is unchanged.`;
@@ -1838,17 +1903,17 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     }, {
       name: 'save_skill',
-      description: `Save how to do something as a skill, so next time you can follow it: when ${userName} says "remember how to do this" (or "save that as a skill"), or when a skill you used had a step that was wrong or missing (save it again under the same name, corrected). name: 2 to 5 words; the same name replaces that skill. description: one line saying when to use it. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details. Recurring work ("every time", "every day", "repo hygiene") is never a skill: use schedule_job when it has a time, or remember_fact as a rule when it is a standing instruction.`,
-      parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), steps: z.string().min(1).max(6000) }),
+      description: `Queue how to do something as a skill for confirmation before you can follow it: when ${userName} says "remember how to do this" or "save that as a skill". name: 2 to 5 words; the same name queues a rewrite of that skill. description: one line saying when to use it. keywords: at least one subject keyword. paths: files/folders/projects it applies to. project: project or subject name. howToSummary: one short how-to sentence. context: full context for when/why it applies. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details. Recurring work ("every time", "every day", "repo hygiene") is never a skill: use schedule_job when it has a time, or remember_fact as a rule when it is a standing instruction.`,
+      parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), keywords: z.array(z.string().min(1).max(60)).min(1).max(8), paths: z.array(z.string().min(1).max(400)).min(1).max(12), project: z.string().min(1).max(120), howToSummary: z.string().min(3).max(300), context: z.string().min(3).max(400), steps: z.string().min(1).max(6000) }),
       execute: async (args) => {
-        const s = await saveSkill(args);
-        skills.changed?.(s);
-        return `${s.created ? 'Learned' : 'Updated'} the skill ${s.slug}. It shows on the Abilities page's Skills tab.`;
+        const q = await reviewQueue.queue('skill', args, { why: 'explicit', source: operatorDirect()?.byVoice ? 'voice' : 'typed' });
+        if (q.status === 'duplicate') return `Already in Skills or waiting for confirmation: ${q.duplicate.name}`;
+        return `Queued for ${userName}'s confirmation: ${q.item.name}. Nothing is learned until confirmed.`;
       },
     }, {
       name: 'forget_skill', description: 'Delete a learned skill that is wrong or that the user asks you to forget.',
       parameters: z.object({ name: z.string().min(1).max(60) }),
-      execute: async ({ name }) => { const s = await deleteSkill(name); if (!s) throw new Error(`No skill called "${name}".`); skills.changed?.(null); return `Removed the skill ${s.slug}.`; },
+      execute: async ({ name }) => { const s = await deleteSkill(name); if (!s) throw new Error(`No skill called "${name}".`); await removeKnowledgeEntry('skill', s.slug).catch(() => {}); skills.changed?.(null); return `Removed the skill ${s.slug}.`; },
     }] : []),
     ...(focus ? [{
       name: 'start_focus',
@@ -1882,5 +1947,6 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => ++turn };
+  markExternalContentTools(tools, onExternalContent, externalContentFile, toolInFlight, operatorDirect);
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => (turn = toolInFlight.advanceTurn()), toolInFlight };
 }

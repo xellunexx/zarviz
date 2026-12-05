@@ -268,9 +268,15 @@ export function desktopDir(home, { platform = process.platform, env = process.en
   let dir = '';
   try {
     if (platform === 'win32') {
-      const raw = String(run('reg', ['query', SHELL_FOLDERS, '/v', 'Desktop']) ?? '').match(/^\s*Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m)?.[1] ?? '';
-      const envOf = (k) => (k.toUpperCase() === 'USERPROFILE' ? home : Object.entries(env).find(([n]) => n.toUpperCase() === k.toUpperCase())?.[1]);
-      dir = raw.replace(/%([^%]+)%/g, (m, k) => envOf(k) ?? m);
+      // HKCU's shell-folder redirection belongs to the real logged-in profile only. Tests and sandboxes pass
+      // another home (often by overriding USERPROFILE), and must not inherit the operator's OneDrive path.
+      const same = (a, b) => a && b && p.normalize(a).toLowerCase() === p.normalize(b).toLowerCase();
+      const realProfile = (() => { try { return userInfo().homedir; } catch { return ''; } })();
+      if (run !== runText || same(home, realProfile)) {
+        const raw = String(run('reg', ['query', SHELL_FOLDERS, '/v', 'Desktop']) ?? '').match(/^\s*Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m)?.[1] ?? '';
+        const envOf = (k) => (k.toUpperCase() === 'USERPROFILE' ? home : Object.entries(env).find(([n]) => n.toUpperCase() === k.toUpperCase())?.[1]);
+        dir = raw.replace(/%([^%]+)%/g, (m, k) => envOf(k) ?? m);
+      }
     } else if (platform !== 'darwin') {
       dir = env.XDG_DESKTOP_DIR || String(read(p.join(env.XDG_CONFIG_HOME || p.join(home, '.config'), 'user-dirs.dirs')) ?? '').match(/^\s*XDG_DESKTOP_DIR="([^"]+)"/m)?.[1] || '';
       dir = dir.replace(/^\$HOME(?=\/|$)/, home);

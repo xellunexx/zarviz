@@ -284,7 +284,7 @@
     if (has('allow')) {
       const allowB = button('primary pcard-allow', 'Allow', `Allow ${m.name}`);
       const denyB = button('pcard-deny', "Don't allow", `Decline ${m.name}`);
-      const answer = (allow) => (e) => { e.stopPropagation(); allowB.disabled = denyB.disabled = true; st.pressed = true; send({ type: 'agent_answer', id: a.id, allow }); };
+      const answer = (allow) => (e) => { e.stopPropagation(); allowB.disabled = denyB.disabled = true; st.pressed = true; send({ type: 'agent_answer', id: a.id, allow, trusted: e.isTrusted === true }); };
       allowB.addEventListener('click', answer(true));
       denyB.addEventListener('click', answer(false));
       acts.append(allowB, denyB);

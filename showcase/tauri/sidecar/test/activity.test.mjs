@@ -54,4 +54,8 @@ a.start('5', 'web_search', {}); a.stopped(); assert.equal(a.doing(), null);
   assert.equal(b.doing(), null);
   assert.deepEqual(b.stopped(), [], 'nothing left after');
 }
+// Queued memory writes never claim to be learned or remembered before confirmation.
+assert.deepEqual(describe('remember_fact', {})[1], 'Queued for review');
+assert.deepEqual(describe('save_skill', { name: 'YouTube upload' })[1], 'Queued for review: YouTube upload');
+{ const q = createActivity(); q.learned('review: YouTube upload'); assert.equal(q.recent[0].text, 'Queued for review: review: YouTube upload'); }
 console.log('activity tests: passed');

@@ -134,7 +134,6 @@ export function runView(id, r, { processStart = null, identity = null } = {}) {
   const status = `status=${label(r.rawStatus, 40)}`;
   const alive = (why) => ({ alive: true, ...(identity ? { identity } : {}), ...(why ? { why } : {}) });
   if (r.state === 'running') return { ...base, state: 'running', detail: alive() };
-  if (r.state === 'stale') return { ...base, state: 'stale-process', detail: alive('no-output') };
   if (r.state === 'quota' && r.active) return { ...base, state: 'blocked', detail: alive('quota') };
   if (r.state === 'blocked' && (r.active || r.hasBlockedMarker)) return { ...base, state: 'blocked', detail: r.pidAlive ? alive(r.hasBlockedMarker ? 'marker' : 'needs-input') : { alive: false, why: r.hasBlockedMarker ? 'marker' : 'needs-input' } };
   // A DONE marker or an exit code is measured; a bare status field is someone's word.
@@ -595,7 +594,7 @@ export function createLanes({
   }
 
   // ---------- the view ----------
-  const LIVE = ['running', 'idle', 'planned'], STUCK = ['waiting-input', 'blocked', 'stale-process', 'orphaned', 'unknown'];
+  const LIVE = ['running', 'idle', 'planned'], STUCK = ['waiting-input', 'blocked', 'orphaned', 'unknown'];
   const toldOf = (st, l) => {
     const ns = Object.values(st.notifications).filter((n) => n.lane === l.id);
     return !ns.length ? 'not news' : ns.some((n) => n.deliveredAt == null) ? 'not told yet' : 'told';
@@ -605,7 +604,7 @@ export function createLanes({
     const head = `- ${l.id} "${l.title}"${l.engine ? ` (${l.engine})` : ''}: `;
     if (l.ended) return `${head}${l.ended.state} ${ago(Math.max(0, t - l.ended.at))}, evidence ${l.ended.evidence} (${l.ended.class}); ${toldOf(st, l)}`;
     const f = freshness(SOURCE_OF[l.kind] ?? l.registered.source, l.stateAt, t);
-    return `${head}${l.state}, ${f.stale ? 'STALE, ' : ''}seen ${ago(f.ageMs)}; ${serves(st, l)}`;
+    return `${head}${l.state}, ${f.stale ? 'outdated, ' : ''}seen ${ago(f.ageMs)}; ${serves(st, l)}`;
   }
   function oneLane(st, l, t, proc) {
     const L = [`LANE ${l.id} "${l.title}"`, `Kind: ${l.kind}${l.engine ? `, ${l.engine}` : ''}${l.model ? `, model ${l.model}` : ''}; launched by ${l.launchedBy}${l.adopted ? `; adopted from ${l.adoptedFrom} (history: nobody measured it while it ran)` : ''}`,
@@ -661,7 +660,7 @@ export function createLanes({
   const tools = [
     {
       name: 'lane_status',
-      description: `What the ledger has on record about every agent, run and session that is working, waiting or has ended: Jarvis's own agents, AgentOps runs and Claude Code sessions on this computer, whoever started them. Each with its state, how old that knowledge is, and the to-do step it serves. It looks again first (read-only, no network) unless it looked in the last minute. Use it when ${userName} asks who is working on what, before starting or handing off work that another lane may already own, and to get a lane's id for plan_steps. Where it says "not measured" or "STALE", say so too: never fill it in. lane: one lane's id, an agent's id, or a run or session id; leave out for all of them. refresh: true to look again whatever the age, false to answer from the record alone.`,
+      description: `What the ledger has on record about every agent, run and session that is working, waiting or has ended: Jarvis's own agents, AgentOps runs and Claude Code sessions on this computer, whoever started them. Each with its state, how old that knowledge is, and the to-do step it serves. It looks again first (read-only, no network) unless it looked in the last minute. Use it when ${userName} asks who is working on what, before starting or handing off work that another lane may already own, and to get a lane's id for plan_steps. Where it says "not measured" or "outdated", say so too: never fill it in. lane: one lane's id, an agent's id, or a run or session id; leave out for all of them. refresh: true to look again whatever the age, false to answer from the record alone.`,
       parameters: z.object({ lane: z.string().max(200).optional(), refresh: z.boolean().optional() }),
       execute: async ({ lane, refresh } = {}) => status(lane, { refresh }),
     },

@@ -22,9 +22,11 @@ for (const d of [BIN, DATA, path.join(AI, 'llama'), path.join(AI, 'models'), REP
 const isWin = process.platform === 'win32';
 const ext = isWin ? '.exe' : '';
 const fakeNode = path.join(BIN, `node${ext}`);
+const fakePython = path.join(BIN, `python${ext}`);
 const fakeGit = path.join(BIN, `git${ext}`);
 const fakeRg = path.join(BIN, `rg${ext}`);
 fs.writeFileSync(fakeNode, 'bin');
+fs.writeFileSync(fakePython, 'bin');
 fs.writeFileSync(fakeGit, 'bin');
 fs.writeFileSync(fakeRg, 'bin');
 fs.writeFileSync(path.join(AI, 'llama', `llama-server${ext}`), 'bin');
@@ -54,6 +56,7 @@ const execVersion = async (file, args) => {
   versionCalls++;
   const b = path.basename(file).toLowerCase();
   if (b.startsWith('node')) return 'v22.99.0';
+  if (b.startsWith('python')) throw new Error('spawn EPERM');
   if (b.startsWith('git')) return 'git version 2.99.0';
   if (b.startsWith('rg')) return 'ripgrep 14.1.0';
   return `mock ${args.join(' ')}`;
@@ -82,6 +85,8 @@ assert.equal(typeof data.tools.node.timeoutMs, 'number');
 assert.equal(typeof data.tools.node.cwdReq, 'string');
 assert.equal(typeof data.tools.node.projectScope, 'string');
 assert.equal(typeof data.tools.node.accessClass, 'string');
+assert.equal(data.tools.python.found, true, 'one unprobeable executable does not remove its discovery entry');
+assert.equal(data.tools.python.version, null, 'failed version probe is best-effort metadata, not a scan failure');
 assert.equal(data.tools.git.found, true);
 assert.equal(data.tools.ffmpeg.found, false, 'missing tool recorded as negative entry');
 assert.equal(data.tools['llama-server'].found, true, 'local AI llama-server discovered');

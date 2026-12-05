@@ -102,7 +102,8 @@ async function prompt(id, params) {
     return;
   }
   if (text.includes('They just said:') && text.includes('"kind":"answer"|"note"|"interrupt"')) {
-    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"kind":"answer","say":"Side lane heard you."}' } });
+    const reply = process.env.FAKE_DEVIN_SIDE_REPLY || '{"kind":"answer","say":"Side lane heard you."}';
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } });
     out({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 8 } } });
     return;
   }

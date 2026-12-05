@@ -26,7 +26,7 @@ const tool = (n) => tools.find((t) => t.name === n);
   const s = resolveToolSchema(tool('schedule_job'));
   assert.deepEqual(s.properties.type.enum, ['maker', 'researcher', 'organizer', 'operator'], 'an operator can be scheduled');
   assert.match(tool('schedule_job').description, /operator for a job that works another app on the screen/, 'the description says when to pick one');
-  const said = await tool('schedule_job').execute({ title: 'Watch Figma', brief: 'Look at the Figma tab and fix what is wrong.', due: 'in 10m', repeat: 'every 15 minutes', type: 'operator' });
+  const said = await tool('schedule_job').execute({ title: 'Watch Figma', brief: 'Look at the Figma tab and fix what is wrong.', due: 'in 10m', repeat: 'every 15 minutes', type: 'operator', keywords: ['figma'], context: 'Recurring screen-check routine for the Figma tab.' });
   const j = J.listJobs().find((x) => x.title === 'Watch Figma');
   assert.equal(j.type, 'operator', 'stored as an operator');
   assert.match(said, /Scheduled j[0-9a-f]+ "Watch Figma"/);

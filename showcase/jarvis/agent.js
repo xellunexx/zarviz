@@ -353,7 +353,7 @@
 
     // A new request (talking, typing, summoning): come over to the cursor if it's somewhere else now.
     const comeToCursor = () => {
-      if (R.sidebar?.on) return; // game mode: it stays in its panel
+      if (R.sidebar?.on || R.notch?.enabled) return; // game mode / bar mode: never hover beside the cursor
       const p = presence.ptr;
       if (!p || !visible() || pen.held || m.dragging || m.flung) return;
       if (station.byCursor && Math.hypot(p[0] - station.byCursor[0], p[1] - station.byCursor[1]) < k.R * 2.5) return;
@@ -908,9 +908,13 @@
           await api.pen.jump(x, y);
           if (handHolds()) await api.pen.tap(x, y);
         } else if (!hand.want && handHolds()) {
-          const [hx, hy] = penHome(), [ox, oy] = tipOff();
-          await api.pen.jump(hx - ox, hy - oy);
-          if (handHolds()) await api.pen.release();
+          if (R.notch?.enabled) {
+            if (handHolds()) await api.pen.release();
+          } else {
+            const [hx, hy] = penHome(), [ox, oy] = tipOff();
+            await api.pen.jump(hx - ox, hy - oy);
+            if (handHolds()) await api.pen.release();
+          }
         } else return;
       }
     };
@@ -1004,6 +1008,12 @@
         async release() {
           if (!pen.held) return;
           pen.idle = null;
+          if (R.notch?.enabled) {
+            penRelease();
+            if (k.userForm && k.userForm !== k.form) await k.morph?.(k.userForm);
+            api.hide();
+            return;
+          }
           const [hx, hy] = penHome(), [ox, oy] = tipOff();
           await penFly(hx - ox, hy - oy);
           if (!pen.held) return;
@@ -1309,8 +1319,8 @@
             if (u >= 1) { pen.tw.shift(); tw.res(); }
           } else if (pen.idle) pen.tip = pen.idle(now - pen.idleAt);
         }
-        // Popping up beside the cursor keeps up with it too, so it never sits still while appearing.
-        const popping = k.presence === 'in' && station.byCursor && !pen.held && !m.dragging;
+        // Popping up beside the cursor keeps up with it too, so it never sits still while appearing (not in bar mode).
+        const popping = !R.notch?.enabled && k.presence === 'in' && station.byCursor && !pen.held && !m.dragging;
         if (k.presence !== 'shown' && !popping && m.drive && !pen.held) { m.drive = null; fol.on = false; }
         if (k.presence !== 'shown' && (nat.on || nat.ask)) { R.buddy?.hide(); nat.on = false; nat.ask = 0; m.native = false; }
         if (env.mouse?.active || presence.cursor == null) presence.cursor = [env.mouse?.x ?? W / 2, env.mouse?.y ?? H / 2];
@@ -1353,9 +1363,9 @@
             const [x, y] = pickSpot(presence.cursor?.[0], presence.cursor?.[1], m.x, m.y);
             setStation(x, y); m.goTo(x, y); station.moving = true; station.flee = 0;
           }
-          // Popped up beside the cursor: it goes where the cursor goes (until it's dragged somewhere).
+          // Popped up beside the cursor: it goes where the cursor goes (until it's dragged somewhere); never in bar mode.
           if (pen.held) { fol.on = false; m.drive = held ? null : penDrive; station.flee = 0; }
-          else if (!held && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
+          else if (!held && !R.notch?.enabled && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
           else { fol.on = false; m.drive = null; }
           nativeStep(dt, self);
           // While drawing, stay put: the user's cursor is supposed to come over here.

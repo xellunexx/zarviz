@@ -101,7 +101,11 @@ try {
 {
   const src = fs.readFileSync(SIDEKICK, 'utf8');
   assert.ok(!/state === 'listening'\) \{ interruptQuietly/.test(src), 'pressing the talk keys no longer aborts the running request');
-  assert.ok(!/byVoice: true[^\n]*interrupt: true|interrupt: true[^\n]*byVoice: true/.test(src), 'spoken text is never queued as an interruption');
+  const voiceInterrupts = [...src.matchAll(/enqueue\([^\n]*(?:byVoice:\s*true[^\n]*interrupt:\s*true|interrupt:\s*true[^\n]*byVoice:\s*true)[^\n]*\)/g)].map((m) => m[0]);
+  assert.deepEqual(voiceInterrupts, [
+    'enqueue(kw.point, { ...extra, interrupt: true, byVoice: true })',
+    'enqueue(text, { ...extra, interrupt: true, byVoice: true })',
+  ], 'only the two deliberate spoken focus paths may queue an interruption');
   assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(busy && currentJob\) return sideLane\.heard\(/, 'while a job runs, what is said goes to the side lane');
   assert.match(src, /if \(busy && currentJob\) void sideLane\.heard\(clean, \{ byVoice: false \}\)/, 'while a job runs, typed text goes to the same side lane as speech');
   assert.doesNotMatch(src, /enqueue\(clean, \{ interrupt: true/, 'typed text never aborts the running job by itself');

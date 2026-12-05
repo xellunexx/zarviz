@@ -15,7 +15,7 @@ mod voice;
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -44,6 +44,10 @@ static PANEL_CLOSING: AtomicBool = AtomicBool::new(false);
 const PANEL_SHUT_MS: u64 = 150;
 /// The panel sits above the icon (a taskbar at the bottom), so it opens from its bottom edge.
 static PANEL_FROM_BOTTOM: AtomicBool = AtomicBool::new(false);
+/// While folded to its header, resize/move events are not the user's full-panel placement.
+static PANEL_COMPACT: AtomicBool = AtomicBool::new(false);
+/// The full-panel size the compact bar restores to (physical pixels, as inner_size reports them).
+static PANEL_FULL_SIZE: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 fn panel_open_js() -> String {
     format!("window.__panelOpen&&__panelOpen({})", PANEL_FROM_BOTTOM.load(Ordering::SeqCst))
@@ -660,12 +664,40 @@ fn panel_hide(app: AppHandle) {
 }
 
 /// Folds the panel down to its compact header bar (compact: true) or restores its full height (compact: false).
+/// Compact keeps the user's width and restores the height they had, instead of snapping back to the default box.
 #[tauri::command]
 fn panel_compact(app: AppHandle, compact: bool) {
     let Some(w) = app.get_webview_window(PANEL_LABEL) else { return };
     let s = w.scale_factor().unwrap_or(1.0);
-    let h = if compact { 88.0 * s } else { PANEL_H * s };
-    set_panel_size(&w, PANEL_W * s, h, s);
+    if compact {
+        if let Ok(size) = w.inner_size() {
+            *PANEL_FULL_SIZE.lock().unwrap() = Some((size.width as f64, size.height as f64));
+        }
+        PANEL_COMPACT.store(true, Ordering::SeqCst);
+        let none: Option<tauri::Size> = None;
+        let _ = w.set_min_size(none);
+        let width = w.inner_size().map(|z| z.width as f64).unwrap_or(PANEL_W * s);
+        set_panel_size(&w, width, PANEL_COMPACT_H * s, s);
+    } else {
+        let (width, height) = PANEL_FULL_SIZE.lock().unwrap().take().unwrap_or((PANEL_W * s, PANEL_H * s));
+        set_panel_size(&w, width, height, s);
+        set_panel_min_size(&w, s);
+        PANEL_COMPACT.store(false, Ordering::SeqCst);
+        remember_window_placement(&app, PANEL_LABEL, &w);
+    }
+}
+
+/// Double-clicking the panel's custom header maximizes or restores it, like a normal window titlebar.
+#[tauri::command]
+fn panel_toggle_maximize(window: WebviewWindow) {
+    if window.label() != PANEL_LABEL {
+        return;
+    }
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    } else {
+        let _ = window.maximize();
+    }
 }
 
 /// The panel's "Choose folder…" (the second brain): the system's folder dialog, opened from Rust so the webview needs no
@@ -769,11 +801,108 @@ fn tray_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, n as u32, n as u32)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowPlacement {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    maximized: bool,
+}
+
+/// Window bounds are shell-owned UI state, separate from the sidecar's settings.json so neither process can
+/// overwrite the other's settings write.
+fn windows_state_path(home: &Path) -> PathBuf {
+    data_root(home).join("Data").join("windows-state.json")
+}
+
+fn read_window_placement(home: &Path, label: &str) -> Option<WindowPlacement> {
+    let text = std::fs::read_to_string(windows_state_path(home)).ok()?;
+    let root: Value = serde_json::from_str(&text).ok()?;
+    let o = root.get(label)?;
+    let num = |k: &str| o.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+    let (x, y, w, h) = (num("x")?, num("y")?, num("w")?, num("h")?);
+    if w < 1.0 || h < 1.0 || w > 16384.0 || h > 16384.0 {
+        return None;
+    }
+    Some(WindowPlacement { x, y, w, h, maximized: o.get("maximized").and_then(Value::as_bool).unwrap_or(false) })
+}
+
+fn write_window_placement(home: &Path, label: &str, at: WindowPlacement) {
+    let path = windows_state_path(home);
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    root[label] = json!({ "x": at.x, "y": at.y, "w": at.w, "h": at.h, "maximized": at.maximized });
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".into())).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn remember_window_placement(app: &AppHandle, label: &str, w: &WebviewWindow) {
+    if label == PANEL_LABEL && PANEL_COMPACT.load(Ordering::SeqCst) {
+        return;
+    }
+    let (Ok(size), Ok(pos)) = (w.inner_size(), w.outer_position()) else { return };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let Some(home) = app.path().home_dir().ok() else { return };
+    write_window_placement(&home, label, WindowPlacement {
+        x: pos.x as f64,
+        y: pos.y as f64,
+        w: size.width as f64,
+        h: size.height as f64,
+        maximized: w.is_maximized().unwrap_or(false),
+    });
+}
+
+fn watch_window_placement(app: &AppHandle, w: &WebviewWindow, label: &'static str) {
+    let app = app.clone();
+    w.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)) {
+            if let Some(window) = app.get_webview_window(label) {
+                remember_window_placement(&app, label, &window);
+            }
+        }
+    });
+}
+
+fn saved_window_placement(app: &AppHandle, label: &str) -> Option<WindowPlacement> {
+    let home = app.path().home_dir().ok()?;
+    let at = read_window_placement(&home, label)?;
+    // A monitor layout can change while Jarvis is closed. Accept the placement only when a useful part of it
+    // is still on a monitor; otherwise the window falls back to its normal place instead of opening off-screen.
+    let visible = app.available_monitors().ok()?.iter().any(|m| {
+        let (mp, ms) = (m.position(), m.size());
+        let (mx, my, mw, mh) = (mp.x as f64, mp.y as f64, ms.width as f64, ms.height as f64);
+        at.x < mx + mw - 24.0 && at.x + at.w > mx + 24.0 && at.y < my + mh - 24.0 && at.y + at.h > my + 24.0 && at.w <= mw * 1.1 && at.h <= mh * 1.1
+    });
+    visible.then_some(at)
+}
+
 // ---------- panel ----------
 
 // Wide enough for the sidebar beside a page as roomy as the old one-column panel.
 const PANEL_W: f64 = 560.0;
 const PANEL_H: f64 = 560.0;
+// Small enough for a tray panel, large enough for the sidebar plus a usable page.
+const PANEL_MIN_W: f64 = 560.0;
+const PANEL_MIN_H: f64 = 480.0;
+const PANEL_COMPACT_H: f64 = 88.0;
+const ONBOARDING_MIN_W: f64 = 640.0;
+const ONBOARDING_MIN_H: f64 = 420.0;
 
 /// Plays the panel's close animation, then hides it (unless it was opened again meanwhile). why: what closed it,
 /// for the log (blur, icon, esc, panel).
@@ -826,8 +955,9 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
             let b = WebviewWindowBuilder::new(app, PANEL_LABEL, WebviewUrl::App("panel/index.html".into()))
                 .title("Jarvis")
                 .inner_size(PANEL_W, PANEL_H)
-                .resizable(false)
-                .maximizable(false)
+                .min_inner_size(PANEL_MIN_W, PANEL_MIN_H)
+                .resizable(true)
+                .maximizable(true)
                 .minimizable(false)
                 .decorations(false)
                 // macOS: the first click acts even while another app is active, instead of only activating Jarvis.
@@ -844,6 +974,7 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
                 Ok(w) => {
                     #[cfg(target_os = "macos")]
                     over_fullscreen(&w);
+                    watch_window_placement(app, &w, PANEL_LABEL);
                     w
                 }
                 Err(e) => {
@@ -887,16 +1018,35 @@ fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) ->
     let margin = 8.0 * s;
     let h = (PANEL_H * s).min(ah - 2.0 * margin);
     let pw = PANEL_W * s;
-    set_panel_size(w, pw, h, s);
+    let placement = saved_window_placement(app, PANEL_LABEL);
+    let maximized = placement.is_some_and(|at| at.maximized);
+    let normal = placement.filter(|at| !at.maximized);
+    let (use_w, use_h) = normal.map_or((pw, h), |at| (at.w, at.h));
+    set_panel_size(w, use_w, use_h, s);
     let (cx, y, above) = match icon {
         Some((x, y, iw, ih)) if y + ih / 2.0 < ay + ah / 2.0 => (x + iw / 2.0, (y + ih).max(ay) + gap, false),
-        Some((x, y, iw, _)) => (x + iw / 2.0, y.min(ay + ah) - h - gap, true),
-        None => (ax + aw - pw / 2.0 - margin, ay + gap, false),
+        Some((x, y, iw, _)) => (x + iw / 2.0, y.min(ay + ah) - use_h - gap, true),
+        None => (ax + aw - use_w / 2.0 - margin, ay + gap, false),
     };
-    let x = (cx - pw / 2.0).clamp(ax + margin, (ax + aw - pw - margin).max(ax + margin));
-    let y = y.clamp(ay + margin.min(gap), (ay + ah - h - margin).max(ay));
-    set_panel_position(w, x, y, s);
+    let x = (cx - use_w / 2.0).clamp(ax + margin, (ax + aw - use_w - margin).max(ax + margin));
+    let y = y.clamp(ay + margin.min(gap), (ay + ah - use_h - margin).max(ay));
+    if let Some(at) = normal {
+        set_panel_position(w, at.x, at.y, s);
+    } else {
+        set_panel_position(w, x, y, s);
+    }
+    if maximized {
+        let _ = w.maximize();
+    }
     above
+}
+
+fn set_panel_min_size(w: &WebviewWindow, s: f64) {
+    #[cfg(target_os = "macos")]
+    let size = tauri::Size::Logical(tauri::LogicalSize::new(PANEL_MIN_W, PANEL_MIN_H));
+    #[cfg(not(target_os = "macos"))]
+    let size = tauri::Size::Physical(tauri::PhysicalSize::new((PANEL_MIN_W * s).round() as u32, (PANEL_MIN_H * s).round() as u32));
+    let _ = w.set_min_size(Some(size));
 }
 
 // macOS converts physical sizes with the scale of the screen the window is on now, not the one it's going to,
@@ -959,6 +1109,16 @@ fn set_dock(app: &AppHandle, visible: bool) {
     let _ = (app, visible);
 }
 
+fn restore_onboarding_placement(app: &AppHandle, w: &WebviewWindow) {
+    let Some(at) = saved_window_placement(app, ONBOARDING_LABEL) else { return };
+    if !at.maximized {
+        let _ = w.set_size(tauri::PhysicalSize::new(at.w.round() as u32, at.h.round() as u32));
+        let _ = w.set_position(tauri::PhysicalPosition::new(at.x.round() as i32, at.y.round() as i32));
+    } else {
+        let _ = w.maximize();
+    }
+}
+
 /// The setup guide, or (mode "chat") just its get-to-know-you chat. If it's already open, it's brought forward
 /// and told which part to show.
 fn open_onboarding(app: &AppHandle, mode: Option<&str>) {
@@ -977,9 +1137,10 @@ fn open_onboarding(app: &AppHandle, mode: Option<&str>) {
     let mut b = WebviewWindowBuilder::new(app, ONBOARDING_LABEL, WebviewUrl::App(url.into()))
         .title(if chat { "Get to know you" } else { "Welcome to Jarvis" })
         .inner_size(780.0, 540.0)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
+        .min_inner_size(ONBOARDING_MIN_W, ONBOARDING_MIN_H)
+        .resizable(true)
+        .maximizable(true)
+        .minimizable(true)
         .center()
         // macOS: the first click acts even while another app is active, instead of only activating Jarvis.
         .accept_first_mouse(true)
@@ -992,6 +1153,8 @@ fn open_onboarding(app: &AppHandle, mode: Option<&str>) {
     match b.build() {
         Ok(w) => {
             ONBOARDING.store(true, Ordering::Relaxed);
+            watch_window_placement(app, &w, ONBOARDING_LABEL);
+            restore_onboarding_placement(app, &w);
             let app2 = app.clone();
             w.on_window_event(move |e| {
                 if let tauri::WindowEvent::Destroyed = e {
@@ -1994,7 +2157,7 @@ fn main() {
         .manage(HighlightChord(Mutex::new(vec!["control".into(), "command".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, read_holo_asset, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_compact, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, read_holo_asset, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_compact, pick_folder, esc_watch, relaunch, focus_guide, guide_aside, drag_window, panel_toggle_maximize])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => quit_app(app),
             "restart" => spawn_sidecar(app),
@@ -2062,6 +2225,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_placement_round_trips_per_window_without_losing_other_windows() {
+        let home = std::env::temp_dir().join(format!("jarvis-window-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let panel = WindowPlacement { x: 10.0, y: 20.0, w: 640.0, h: 500.0, maximized: false };
+        let guide = WindowPlacement { x: 30.0, y: 40.0, w: 780.0, h: 540.0, maximized: true };
+        write_window_placement(&home, PANEL_LABEL, panel);
+        write_window_placement(&home, ONBOARDING_LABEL, guide);
+        assert_eq!(read_window_placement(&home, PANEL_LABEL), Some(panel));
+        assert_eq!(read_window_placement(&home, ONBOARDING_LABEL), Some(guide));
+        let text = std::fs::read_to_string(windows_state_path(&home)).unwrap();
+        assert!(text.contains(PANEL_LABEL) && text.contains(ONBOARDING_LABEL), "both windows share one state file");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bad_window_placement_is_ignored() {
+        let home = std::env::temp_dir().join(format!("jarvis-window-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Jarvis").join("Data")).unwrap();
+        std::fs::write(windows_state_path(&home), json!({ PANEL_LABEL: { "x": 0, "y": 0, "w": 0, "h": 100 } }).to_string()).unwrap();
+        assert_eq!(read_window_placement(&home, PANEL_LABEL), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn huge_window_placement_is_ignored() {
+        let home = std::env::temp_dir().join(format!("jarvis-window-huge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Jarvis").join("Data")).unwrap();
+        for (w, h) in [(1e30, 100.0), (100.0, 1e30)] {
+            std::fs::write(windows_state_path(&home), json!({ PANEL_LABEL: { "x": 0, "y": 0, "w": w, "h": h } }).to_string()).unwrap();
+            assert_eq!(read_window_placement(&home, PANEL_LABEL), None);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn a_second_launch_says_what_it_wants_with_one_flag() {

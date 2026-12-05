@@ -1,6 +1,6 @@
 // Unified running-agents monitor and notifications lane (agentmonitor.mjs):
 // Tests fixture AgentOps run metadata/logs across active, completed/finished, failed, exited-unread,
-// blocked/needs-input, stale/no-output, timeout, and quota/rate-limit evidence; verifies strict read-only
+// blocked/needs-input, timeout, and quota/rate-limit evidence; verifies strict read-only
 // behavior on external run artifacts, deduplication and acknowledgement persistence, internal Jarvis
 // agent merging + newsDesk/liveText signals, and backward-compatible refreshing HTML dashboard integration.
 // Run: npm test
@@ -208,11 +208,10 @@ try {
       mtimeMs: now - 6 * 60_000,
     });
     const rStaleNoOut = inspectExternalRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive });
-    assert.equal(rStaleNoOut.state, 'stale');
+    assert.equal(rStaleNoOut.state, 'running');
     assert.equal(rStaleNoOut.active, true);
-    assert.equal(rStaleNoOut.needsAttention, true);
-    assert.equal(rStaleNoOut.attentionKind, 'stale');
-    assert.match(rStaleNoOut.evidence, /No output for 6m/);
+    assert.equal(rStaleNoOut.needsAttention, false);
+    assert.equal(rStaleNoOut.attentionKind, null);
 
     // (g) Stale / idle run (had output, then silent past staleIdleMs)
     const staleIdleDir = writeFixtureRun(runsDir, 'agy-idle', {
@@ -221,9 +220,9 @@ try {
       mtimeMs: now - 11 * 60_000,
     });
     const rStaleIdle = inspectExternalRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive });
-    assert.equal(rStaleIdle.state, 'stale');
-    assert.equal(rStaleIdle.attentionKind, 'stale');
-    assert.match(rStaleIdle.evidence, /No log activity for 11m/);
+    assert.equal(rStaleIdle.state, 'running');
+    assert.equal(rStaleIdle.needsAttention, false);
+    assert.equal(rStaleIdle.attentionKind, null);
 
     // (h) Quota / rate-limit evidence on running process AND on failed process
     const quotaLiveDir = writeFixtureRun(runsDir, 'agy-quota', {
@@ -294,8 +293,6 @@ try {
       onNotification: (e) => emittedEvents.push(e),
       isPidAlive,
       now: () => clock,
-      staleNoOutputMs: 5 * 60_000,
-      staleIdleMs: 10 * 60_000,
     });
 
     // Initial poll: old-run-1 is baseline (no unread alert), live-run-1 is running cleanly.
@@ -328,40 +325,34 @@ try {
     mon.poll();
     assert.equal(updates.length, updatesBefore, 'unchanged poll must not flood UI updates');
 
-    // Advance clock to 6 minutes with 0 bytes output -> becomes STALE, emits 1 notification.
+    // Advance clock far beyond the old five-minute stale threshold: the lane stays visible as running,
+    // but silence is never an alert, a notification, or Jarvis news.
     clock += 6 * 60_000;
-    const sStale1 = mon.poll();
-    assert.equal(sStale1.summary.unreadCount, 1);
-    assert.equal(emittedEvents.length, 1);
-    assert.equal(emittedEvents[0].kind, 'stale');
-    assert.equal(mon.pendingNews().length, 1, 'stale event is available internally to Jarvis');
+    const sQuiet1 = mon.poll();
+    assert.equal(sQuiet1.summary.unreadCount, 0);
+    assert.equal(emittedEvents.length, 0);
+    assert.equal(mon.pendingNews().length, 0, 'silent running lanes are not Jarvis news');
+    assert.equal(sQuiet1.agents.find((a) => a.id === 'live-run-1').state, 'running');
 
-    // Poll again 2 minutes later while still stale (duration ticks from 6m to 8m): MUST DEDUPE!
     clock += 2 * 60_000;
-    const sStale2 = mon.poll();
-    assert.equal(sStale2.summary.unreadCount, 1, 'still 1 deduped stale alert');
-    assert.equal(emittedEvents.length, 1, 'must NOT emit duplicate stale notification as elapsed minutes tick');
+    const sQuiet2 = mon.poll();
+    assert.equal(sQuiet2.summary.unreadCount, 0, 'still no alert as silence grows');
+    assert.equal(emittedEvents.length, 0, 'no stale notification exists to dedupe');
 
-    // Operator acknowledges the stale alert -> unreadCount becomes 0 and stays 0 on further polls!
-    const ackRes = mon.acknowledge({ id: emittedEvents[0].id });
-    assert.equal(ackRes.acknowledged, 1);
-    assert.equal(ackRes.unreadCount, 0);
     clock += 60_000;
-    const sAfterAck = mon.poll();
-    assert.equal(sAfterAck.summary.unreadCount, 0, 'acknowledged stale alert must not re-blink');
-    assert.equal(emittedEvents.length, 1);
+    const sQuiet3 = mon.poll();
+    assert.equal(sQuiet3.summary.unreadCount, 0);
 
-    // Reload a fresh monitor pointing to the same stateFile -> acknowledgement persists!
+    // Reload a fresh monitor pointing to the same stateFile: quietness still creates no event.
     const mon2 = createAgentMonitor({
       runsDir,
       agentOpsRoot: root,
       stateFile,
       isPidAlive,
       now: () => clock,
-      staleNoOutputMs: 5 * 60_000,
     });
     const sReload = mon2.poll();
-    assert.equal(sReload.summary.unreadCount, 0, 'acknowledged alert stays acknowledged across restarts');
+    assert.equal(sReload.summary.unreadCount, 0, 'restart never manufactures a stale alert');
 
     // Run writes fresh output -> recovers to healthy running, then later writes DONE.txt -> NEW finished alert!
     fs.writeFileSync(path.join(runDir, 'stdout.log'), 'Back online, finishing build...\n');
@@ -374,8 +365,8 @@ try {
     fs.writeFileSync(path.join(runDir, 'DONE.txt'), 'All acceptance checks passed.\n');
     const sFin1 = mon.poll();
     assert.equal(sFin1.summary.unreadCount, 1);
-    assert.equal(emittedEvents.length, 2);
-    assert.equal(emittedEvents[1].kind, 'finished');
+    assert.equal(emittedEvents.length, 1);
+    assert.equal(emittedEvents[0].kind, 'finished');
 
     // Runner subsequently updates run.json to status: completed -> MUST NOT emit a second finished alert!
     const metaFin = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
@@ -386,7 +377,7 @@ try {
     clock += 2000;
     const sFin2 = mon.poll();
     assert.equal(sFin2.summary.unreadCount, 1, 'DONE.txt + status=completed must dedupe to one finished alert');
-    assert.equal(emittedEvents.length, 2);
+    assert.equal(emittedEvents.length, 1);
 
     // liveText stability across ticking seconds (prompt cache hygiene)
     const lt1 = mon.liveText();
@@ -452,12 +443,10 @@ try {
     const formatted = newsText([
       { id: 'e1', title: 'Devin', type: 'external · devin', kind: 'blocked', evidence: 'Need staging key' },
       { id: 'e2', title: 'Codex', type: 'external · codex', kind: 'quota', evidence: '429 rate limit exceeded' },
-      { id: 'e3', title: 'Antigravity', type: 'external · agy', kind: 'stale', evidence: 'No output for 6m' },
       { id: 'e4', title: 'Claude', type: 'external · claude', kind: 'timeout', evidence: 'ETIMEDOUT' },
     ], 'Alex');
     assert.match(formatted, /blocked \/ needs input: Need staging key/);
     assert.match(formatted, /hit quota\/rate limit: 429 rate limit exceeded/);
-    assert.match(formatted, /appears stale \(no recent output\): No output for 6m/);
     assert.match(formatted, /timed out: ETIMEDOUT/);
   }
 
