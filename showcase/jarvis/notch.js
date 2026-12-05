@@ -73,20 +73,12 @@
 .nc-bbtn[data-copied="true"] { background: var(--accent); color: #032722; border-color: var(--accent); }
 .nc-bbtn.danger, .nc-rbtn.danger { color: #ffb4a8; border-color: rgba(255, 138, 120, .38); background: rgba(255, 106, 47, .12); }
 .nc-bbtn.danger:hover, .nc-rbtn.danger:hover { background: rgba(255, 106, 47, .26); color: #fff; border-color: #ff8a78; }
-.nc-bbtn.has-alert, .nc-rbtn.has-alert { color: #ffcf86; border-color: rgba(255, 207, 134, .75); background: rgba(255, 184, 77, .22); animation: nc-alert-blink 1s ease-in-out infinite; }
+.nc-bbtn.has-alert, .nc-rbtn.has-alert { color: #ffcf86; border-color: rgba(255, 207, 134, .75); background: rgba(255, 184, 77, .22); }
 .nc-bbtn.has-alert[data-severity="error"], .nc-rbtn.has-alert[data-severity="error"] { color: #ffb4a8; border-color: rgba(255, 138, 120, .82); background: rgba(255, 106, 67, .26); }
 .nc-bbtn.has-alert[data-severity="info"], .nc-rbtn.has-alert[data-severity="info"] { color: #78ffe2; border-color: rgba(120, 255, 226, .8); background: rgba(94, 242, 168, .22); }
-.nc.has-alert { --glow-a: #ffcf86; --glow-b: #ff6a2f; box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(255, 207, 134, .65), 0 0 18px rgba(255, 184, 77, .38); animation: nc-alert-ring 1.15s ease-in-out infinite; }
-.nc.has-alert[data-alert-severity="error"] { --glow-a: #ff9c8a; --glow-b: #ff3b2f; }
-.nc.has-alert[data-alert-severity="info"] { --glow-a: #78ffe2; --glow-b: #28c4b8; }
-@keyframes nc-alert-blink {
-  0%, 100% { opacity: 1; filter: brightness(1.1); }
-  50% { opacity: .52; filter: brightness(.85); }
-}
-@keyframes nc-alert-ring {
-  0%, 100% { box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1px rgba(255, 207, 134, .45), 0 0 12px rgba(255, 184, 77, .22); }
-  50% { box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 2px rgba(255, 207, 134, .92), 0 0 24px rgba(255, 184, 77, .58); }
-}
+.nc.has-alert { --glow-a: #ffcf86; --glow-b: #ff6a2f; box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(255, 207, 134, .72), 0 0 16px rgba(255, 184, 77, .28); }
+.nc.has-alert[data-alert-severity="error"] { --glow-a: #ff9c8a; --glow-b: #ff3b2f; box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(255, 138, 120, .8), 0 0 16px rgba(255, 106, 67, .28); }
+.nc.has-alert[data-alert-severity="info"] { --glow-a: #78ffe2; --glow-b: #28c4b8; box-shadow: 0 12px 32px rgba(0, 0, 0, .38), 0 0 0 1.5px rgba(120, 255, 226, .75), 0 0 16px rgba(94, 242, 168, .24); }
 /* hidden means gone: the buttons and the agents strip set their own display, which otherwise beats the hidden
    attribute, so Cancel showed with nothing running and an empty agents bar sat in every output box. */
 .nc [hidden] { display: none !important; }
@@ -108,7 +100,6 @@
 .nc-activity-row[data-state="waiting"] { color: #ffcf86; }
 .nc-activity-row[data-state="failed"] { color: #ffb4a8; }
 .nc-a-mark { width: 12px; flex: none; color: var(--accent); text-align: center; }
-.nc-a-mark.pulse { animation: nc-alert-blink 1.1s ease-in-out infinite; }
 .nc-a-ms { margin-left: auto; padding-left: 8px; color: var(--ink-3); font-size: 10px; flex: none; }
 /* Folding back: no spring, it should look like it's being drawn in. */
 .nc.closing { transition: --w .34s cubic-bezier(.55, 0, .75, .2) .12s, --h .3s cubic-bezier(.5, 0, .7, .3), --r .3s ease-in,
@@ -119,10 +110,23 @@
 .nc.drop.compact, .nc.drop.full { box-shadow: 0 12px 32px rgba(0, 0, 0, .34), 0 2px 6px rgba(0, 0, 0, .3), 0 0 0 1px rgba(120, 190, 255, .07); }
 .nc.drop.hot { cursor: pointer; }
 .nc.drop.full.hot { cursor: default; }
-/* Drop: the name on the left glow, the globe in the middle like a camera lens, the status on the right glow. */
+/* Drop: the name + live process chain on the left, the globe in the middle like a camera lens, the status on the right. */
 .nc.drop .nc-row { display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; padding: 0 18px; }
+.nc-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.nc.drop .nc-left { justify-self: stretch; }
 .nc.drop .nc-mark { justify-self: start; }
 .nc.drop .nc-status { justify-self: end; color: #fff; }
+.nc-chain { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+  overflow: hidden; white-space: nowrap; font-size: 10.5px; line-height: 1.2; color: var(--ink-2);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%); }
+.nc-chain-item { flex: none; display: inline-flex; align-items: center; max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.nc-chain-item.old { opacity: .45; }
+.nc-chain-item.prev { opacity: .72; }
+.nc-chain-item.cur { color: var(--accent); opacity: 1; }
+.nc-chain-item[data-state="waiting"] { color: #ffcf86; opacity: 1; }
+.nc-chain-item[data-state="failed"] { color: #ffb4a8; opacity: 1; }
+.nc-chain-sep { flex: none; color: var(--ink-3); opacity: .55; }
 /* The pill never changes shape: the reply and Allow prompts open in their own card. Closed, the card is the pill's
    size, tucked under it; it slides down out of the pill as it widens and grows, and goes back up the same way. The
    text keeps its final width, so it doesn't re-wrap while the card grows. */
@@ -207,6 +211,7 @@
 .nc-wave { display: none; width: 64px; height: 24px; }
 .nc[data-mode="listen"] .nc-wave, .nc[data-mode="talk"] .nc-wave { display: block; }
 .nc[data-mode="talk"] .nc-label, .nc.drop[data-mode="listen"] .nc-label { display: none; }
+.nc.drop[data-mode="listen"][data-listen-lock="true"] .nc-label { display: inline-block; color: var(--accent); }
 /* Liquid: while it pours out of the notch or melts back in, a bridge of liquid glass (the goo layer below) joins the
    capsule to the notch; the capsule stays solid, its contents come in once it has split off. */
 .nc.drop.liquid .nc-row, .nc.drop.liquid .nc-skin { opacity: 0; transition: opacity .12s ease; }
@@ -257,6 +262,8 @@
    opens beside it, toward the middle of the screen, with its words the usual way round. Last in the sheet, so it
    wins over the flat pill's rules of the same weight. */
 .nc.side .nc-row { bottom: 0; height: auto; writing-mode: vertical-rl; padding: 18px 0; grid-template-columns: auto auto 1fr; }
+.nc.side .nc-left { max-height: 180px; }
+.nc.side .nc-chain { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%); }
 .nc.side .nc-status { max-width: none; max-height: 300px; min-height: 0; }
 .nc.side.full .nc-status { max-height: none; }
 .nc.side .nc-rbtns { margin: 6px 0 0; }
@@ -273,7 +280,6 @@
   .nc, .nc.closing { transition: opacity .18s ease; }
   .nc-goo { display: none !important; }
   .nc-row, .nc-body { transition: none; }
-  .nc.has-alert, .nc-bbtn.has-alert, .nc-rbtn.has-alert { animation: none; }
 }
 .nc-sr { position: fixed; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (forced-colors: active) { .nc { border: 2px solid CanvasText; } }
@@ -290,7 +296,7 @@
   sr.setAttribute('role', 'status');
   const announce = (t) => { sr.textContent = ''; setTimeout(() => { sr.textContent = String(t ?? '').replace(/\*\*|__|`|^#+\s*/gm, ''); }, 60); };
   el.innerHTML = '<div class="nc-skin" aria-hidden="true"><i class="nc-glow l"></i><i class="nc-glow r"></i></div>'
-    + '<div class="nc-row" title="Drag to move anywhere · Click to fold or restore"><span class="nc-mark">JARVIS</span><canvas class="nc-globe" aria-hidden="true"></canvas>'
+    + '<div class="nc-row" title="Drag to move anywhere · Click to fold or restore"><div class="nc-left"><span class="nc-mark">JARVIS</span><div class="nc-chain" aria-label="Process chain" hidden></div></div><canvas class="nc-globe" aria-hidden="true"></canvas>'
     + '<div class="nc-status"><canvas class="nc-wave" aria-hidden="true"></canvas><span class="nc-label"></span>'
     + '<span class="nc-rbtns">'
     + '<button type="button" class="nc-rbtn nc-rbtn-agents" hidden title="Show running agents">Agents</button>'
@@ -354,7 +360,7 @@
   document.fonts?.ready?.then(() => refit?.());
   document.fonts?.addEventListener?.('loadingdone', () => refit?.());
   const $ = (s) => el.querySelector(s);
-  const globe = $('.nc-globe'), label = $('.nc-label'), textEl = $('.nc-text'), choicesEl = $('.nc-choices'), wave = $('.nc-wave');
+  const globe = $('.nc-globe'), label = $('.nc-label'), textEl = $('.nc-text'), choicesEl = $('.nc-choices'), wave = $('.nc-wave'), chainEl = $('.nc-chain');
   const bodyEl = $('.nc-body'), btitleEl = $('.nc-btitle'), thoughtsEl = $('.nc-thoughts'), thoughtsBodyEl = $('.nc-thoughts-body'), agentsEl = $('.nc-agents');
   const activityEl = $('.nc-activity'), activityRowsEl = $('.nc-activity-rows'), planEl = $('.nc-aplan'), planRowsEl = $('.nc-aplan-rows'), planTitleEl = $('.nc-aplan-title'), planCloseEl = $('.nc-aplan-close');
   const btnAgents = $('.nc-btn-agents'), rbtnAgents = $('.nc-rbtn-agents');
@@ -381,7 +387,7 @@
     if (R.safe) R.safe.top = Math.max(R.safeTop0, px);
   };
   // The shape it should have now: open for a prompt, reply, pinned output, thoughts, or active agents (unless folded), else the slim one.
-  const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length)) || st.agents.length || (st.activityOn && st.activity.length) || st.plan);
+  const hasBody = () => !!(st.prompt || st.text || st.pinnedText || (st.showThoughts && (st.thoughts || st.toolsLog.length || (st.activityOn && st.activity.length))) || st.agents.length);
   const want = () => (!st.retractT && st.liq?.dir !== 'out' && hasBody() && !st.folded ? 'full' : 'compact');
   // Which side edge it is docked to ('left' | 'right'), or null.
   const sideNow = () => st.pos?.side ?? null;
@@ -499,14 +505,17 @@
     el.style.left = `calc(${Math.round(cx)}px - var(--w) / 2)`;
     el.style.setProperty('--row', `${row}px`);
     el.style.setProperty('--f', '0px');
+    const markW = $('.nc-mark').scrollWidth;
+    const chainW = chainEl && !chainEl.hidden && st.chain.length > 1 ? Math.min(chainEl.scrollWidth || 0, 260) : 0;
+    const leftW = markW + (chainW ? 8 + chainW : 0);
     const statusW = st.statusW ?? $('.nc-status').scrollWidth;
     let w = n.real ? n.w * 0.62 : 120, h = n.real ? Math.min(n.h, row) : row, r = h / 2, y = n.real ? 0 : -row - 12;
     if (s === 'compact') {
-      const side = Math.max($('.nc-mark').scrollWidth, statusW);
+      const side = Math.max(leftW, statusW);
       w = Math.max(220, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2;
       y = st.pos ? clamp(st.pos.y, 4, Math.max(4, innerHeight - row - 8)) : (n.h + GAP);
     } else if (s === 'full') {
-      const side = Math.max($('.nc-mark').scrollWidth, statusW);
+      const side = Math.max(leftW, statusW);
       w = Math.max(220, 2 * (side + 18 + 12) + 30, st.minW || 0); h = row; r = row / 2;
       y = st.pos ? clamp(st.pos.y, 4, Math.max(4, innerHeight - row - 8)) : (n.h + GAP);
       const bw = Math.round(Math.min(OPEN_W, innerWidth - 24));
@@ -558,55 +567,29 @@
     hover: false, closeT: 0, folded: false, px: null, py: null, g: 0.4, look: 'jarvis', liq: null, follow: true,
     pos: readPos(), bodyOff: null, baseStyle: 'drop', showThoughts: false, thoughts: '', toolsLog: [], agents: [],
     activity: [], activityOn: true, activityOpen: false, activityTickAt: 0, activityDoneAt: 0, plan: null, planDismissedTurn: null,
+    chain: [], chainVer: 0, listening: false, listenLock: false,
     monitor: { activeCount: 0, unreadCount: 0, attentionCount: 0, totalCount: 0, highestSeverity: null, compactText: '' },
   };
   const monitorBusy = () => (st.monitor?.activeCount || 0) > 0 || (st.monitor?.unreadCount || 0) > 0;
   let raf = 0, last = 0;
   const jst = { t: 0, dt: 0.016, mode: null, act: null, actA: 0, open: 1, look: [0, 0], sq: 0, wide: 0, dizzy: 0, happy: 0, sleepy: 0, voice: null, heard: 0 };
 
-  // The status slot (the waveform or the words) changes with a little motion: the old content lifts and blurs away,
-  // the pill starts resizing for the new content at once, and the new content settles in once there's room for it.
+  // The status slot (the waveform or the words) updates steadily in place — never fading or blurring the pill buttons.
   const statusEl = $('.nc-status');
-  const labelShown = (m) => m !== 'talk' && !(drop() && m === 'listen');
+  const labelShown = (m) => m !== 'talk' && !(drop() && m === 'listen' && !st.listenLock);
   const looks = (m, words) => `${m === 'listen' || m === 'talk' ? 'wave' : ''}|${labelShown(m) ? words : ''}`;
-  // The status width a mode and words would take (laid out once, never painted).
-  const statusWidthFor = (m, words) => {
-    const keepM = el.dataset.mode, keepW = label.textContent;
-    el.dataset.mode = m; label.textContent = words;
-    const w = along(statusEl);
-    el.dataset.mode = keepM; label.textContent = keepW;
-    return w;
-  };
-  let swapTo = null, swapN = 0;
   const settle = (to) => { el.dataset.mode = to.mode; label.textContent = to.words; };
   const setMode = (m, words) => {
     st.mode = m;
-    const cur = swapTo ?? { mode: el.dataset.mode ?? '', words: label.textContent };
+    const cur = { mode: el.dataset.mode ?? '', words: label.textContent };
     const to = { mode: m ?? '', words: words ?? cur.words };
     if (looks(to.mode, to.words) === looks(cur.mode, cur.words)) {
-      // Looks the same (the glow colour may still change): no motion.
-      if (swapTo) swapTo = to; else settle(to);
+      settle(to);
       return;
     }
-    swapN++; statusEl.getAnimations?.().forEach((a) => a.cancel());
-    if (!st.open || shape === 'rest' || reduced()) { swapTo = null; settle(to); st.statusW = null; if (st.open && shape !== 'rest') refit(); return; }
-    const tok = swapN, was = along(statusEl);
-    st.statusW = statusWidthFor(to.mode, to.words);
-    const grows = st.statusW > was + 2;
-    swapTo = to;
-    refit();
-    const settleIn = () => {
-      if (tok !== swapN) return;
-      swapTo = null; settle(to);
-      if (looks(to.mode, to.words) === '|') return;
-      // Growing: the pill gets a head start, so the words never spill past it.
-      statusEl.animate?.([{ opacity: 0, filter: 'blur(3px)', transform: 'translateY(5px)' }, { opacity: 1, filter: 'blur(0)', transform: 'translateY(0)' }],
-        { duration: 240, delay: grows ? 110 : 0, easing: 'cubic-bezier(.2, .8, .2, 1)', fill: 'backwards' });
-    };
-    if (looks(cur.mode, cur.words) === '|') { settleIn(); return; } // nothing showing to fade away
-    const out = statusEl.animate?.([{ opacity: 1, filter: 'blur(0)', transform: 'translateY(0)' }, { opacity: 0, filter: 'blur(3px)', transform: 'translateY(-5px)' }], { duration: 120, easing: 'ease-in', fill: 'forwards' });
-    if (!out) { settleIn(); return; }
-    out.onfinish = () => { if (tok !== swapN) return; out.cancel(); settleIn(); };
+    settle(to);
+    st.statusW = null;
+    if (st.open && shape !== 'rest') refit();
   };
   const show = () => {
     mount();
@@ -642,7 +625,7 @@
       apply('compact');
       return;
     }
-    st.open = false; st.prompt = null; st.lingerAt = 0;
+    st.open = false; st.prompt = null; st.lingerAt = 0; st.listening = false; st.listenLock = false; el.dataset.listenLock = '';
     R.trace?.('capsule_close', {});
     pour('in');
     hot(false); el.classList.remove('hov');
@@ -655,6 +638,7 @@
       el.classList.remove('on', 'closing');
       st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); st.folded = false; st.minW = 0; st.statusW = null;
       st.text = ''; st.heard = ''; st.follow = true; textEl.textContent = ''; choicesEl.hidden = true; choicesEl.textContent = ''; setMode(null, '');
+      clearChain();
     }, reduced() ? 200 : 760);
   };
   // Which ends of the text have more past them (they fade), and whether the newest line is in view.
@@ -678,7 +662,7 @@
   // One re-fit per frame at most, however fast the words stream in.
   let fitQ = 0;
   // Whether an answer is running or being spoken right now: what decides if Cancel shows.
-  const isBusy = () => !!(R.notch._busy?.() || st.mode === 'think' || st.mode === 'tool' || st.mode === 'reply' || st.mode === 'talk' || R.voiceOut?.playing?.());
+  const isBusy = () => !!(st.listenLock || R.notch._busy?.() || st.mode === 'think' || st.mode === 'tool' || st.mode === 'reply' || st.mode === 'talk' || R.voiceOut?.playing?.());
   let shownBusy = null;
   const syncControls = () => {
     const busyNow = isBusy();
@@ -759,33 +743,75 @@
     if (e.state === 'running' || e.state === 'waiting') return `${e.text} (${secs(now - (e.seenAt ?? now))})`;
     return e.text;
   };
-  const markFor = (e) => e.state === 'done' ? ['✓', ''] : e.state === 'failed' ? ['×', ''] : e.state === 'waiting' ? ['●', ''] : ['●', 'pulse'];
+  const markFor = (e) => e.state === 'done' ? ['✓', ''] : e.state === 'failed' ? ['×', ''] : ['●', ''];
+  // Item 2: live chronological process chain inside the black bar (.nc-chain), independent of the Thoughts toggle.
+  let renderedChainVer = -1;
+  const clearChain = () => {
+    if (!st.chain.length && renderedChainVer === st.chainVer) { if (chainEl) chainEl.hidden = true; return; }
+    st.chain = [];
+    st.chainVer++;
+    renderChain();
+  };
+  const pushChain = (text, state = 'running', { phase = '' } = {}) => {
+    const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    const prev = st.chain[st.chain.length - 1];
+    if (prev) {
+      if (prev.text.toLowerCase() === t.toLowerCase() && prev.state === state) return;
+      if (phase === 'thinking' && prev.phase === 'thinking' && prev.state === 'running' && state === 'running') {
+        if (t.length > prev.text.length) { prev.text = t; st.chainVer++; }
+        return;
+      }
+    }
+    st.chain.push({ text: t, state, phase });
+    if (st.chain.length > 24) st.chain.splice(0, st.chain.length - 24);
+    st.chainVer++;
+  };
+  const renderChain = () => {
+    if (!chainEl) return;
+    const showChain = st.activityOn && st.chain.length > 0;
+    chainEl.hidden = !showChain;
+    if (renderedChainVer === st.chainVer) return;
+    renderedChainVer = st.chainVer;
+    if (!showChain) { chainEl.replaceChildren(); return; }
+    const nodes = [];
+    const n = st.chain.length;
+    for (let i = 0; i < n; i++) {
+      if (i > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'nc-chain-sep';
+        sep.textContent = '›';
+        nodes.push(sep);
+      }
+      const item = st.chain[i];
+      const sp = document.createElement('span');
+      const age = i === n - 1 ? 'cur' : i === n - 2 ? 'prev' : 'old';
+      sp.className = `nc-chain-item ${age}`;
+      sp.dataset.state = item.state || 'running';
+      sp.textContent = item.text;
+      nodes.push(sp);
+    }
+    chainEl.replaceChildren(...nodes);
+  };
   const renderActivity = (now = performance.now()) => {
-    const rows = st.activityOn ? st.activity.slice(-6) : [];
-    activityRowsEl.replaceChildren(...rows.map((e, i) => {
-      const row = document.createElement('div');
-      row.className = `nc-activity-row${i < rows.length - 1 ? ' old' : ''}`;
-      row.dataset.state = e.state;
-      const [mark, pulse] = markFor(e);
-      const m = document.createElement('span'); m.className = `nc-a-mark ${pulse}`; m.textContent = mark;
-      const text = document.createElement('span'); text.textContent = e.text;
-      const ms = document.createElement('span'); ms.className = 'nc-a-ms';
-      ms.textContent = e.state === 'running' || e.state === 'waiting' ? secs(now - (e.seenAt ?? now)) : e.ms != null ? secs(e.ms) : '';
-      row.append(m, text, ms);
-      return row;
-    }));
-    if (st.plan) {
-      planTitleEl.textContent = st.plan.head || 'Plan';
-      planRowsEl.replaceChildren(...st.plan.steps.map((s) => {
-        const row = document.createElement('div'); row.className = 'nc-aplan-row';
-        const m = document.createElement('span'); m.className = 'nc-a-mark'; m.textContent = s.state === 'ok' ? '✓' : s.state === 'bad' ? '×' : s.state === 'now' ? '●' : '○';
-        const text = document.createElement('span'); text.textContent = s.text;
-        row.append(m, text);
+    const rows = (st.activityOn && st.showThoughts) ? st.activity.filter((e) => e.phase !== 'thought' || st.showThoughts).slice(-6) : [];
+    if (rows.length || activityRowsEl.children.length) {
+      activityRowsEl.replaceChildren(...rows.map((e, i) => {
+        const row = document.createElement('div');
+        row.className = `nc-activity-row${i < rows.length - 1 ? ' old' : ''}`;
+        row.dataset.state = e.state;
+        const [mark, pulse] = markFor(e);
+        const m = document.createElement('span'); m.className = `nc-a-mark ${pulse}`; m.textContent = mark;
+        const text = document.createElement('span'); text.textContent = e.text;
+        const ms = document.createElement('span'); ms.className = 'nc-a-ms';
+        ms.textContent = e.state === 'running' || e.state === 'waiting' ? secs(now - (e.seenAt ?? now)) : e.ms != null ? secs(e.ms) : '';
+        row.append(m, text, ms);
         return row;
       }));
     }
-    planEl.hidden = !st.plan;
-    activityEl.hidden = !st.plan && !rows.length;
+    // Item 3: never render the "your request" / plan checklist card on screen; st.plan feeds only the in-bar chain.
+    planEl.hidden = true;
+    activityEl.hidden = !rows.length;
   };
   planCloseEl?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -937,20 +963,17 @@
     drawGlobe(dt);
     if (drop()) dropStep();
     else if (st.liq || goo.style.display === 'block') { st.liq = null; goo.style.display = 'none'; el.classList.remove('liquid'); }
-    // The glows, one each end:
-    // listening: both breathe with the mic; thinking: a slow light drifting from one end to the other;
-    // responding: both follow the voice, or flick softly with each word as text streams in; waiting for an OK: a slow
-    // calm pulse; at rest after the answer: low and still.
+    // The glows, one each end: steady colour per state (voice/mic react to live audio level, never looping).
     {
-      const t = now / 1000, speak = R.voiceOut?.playing?.(), m = st.mode;
+      const speak = R.voiceOut?.playing?.(), m = st.mode;
       let l, r;
-      if (m === 'listen') { const v = 0.22 + st.mic * 0.78; l = v * (0.92 + 0.08 * Math.sin(t * 5)); r = v * (0.92 + 0.08 * Math.sin(t * 5 + 2)); }
+      if (m === 'listen') { const v = 0.22 + st.mic * 0.78; l = r = v; }
       else if (speak) { const v = 0.25 + (R.voiceOut.level?.() ?? 0.4) * 0.75; l = r = v; }
-      else if (m === 'think' || m === 'tool') { const p = 0.5 + 0.5 * Math.sin(t * 1.9); l = 0.3 + 0.6 * p; r = 0.3 + 0.6 * (1 - p); }
-      else if (m === 'reply') { const flick = Math.exp(-(now - (st.tokAt ?? 0)) / 220); l = r = 0.5 + 0.35 * flick; }
-      else if (m === 'ask') { l = r = 0.5 + 0.18 * Math.sin(t * 2.2); }
+      else if (m === 'think' || m === 'tool') { l = r = 0.6; }
+      else if (m === 'reply') { l = r = 0.55; }
+      else if (m === 'ask') { l = r = 0.55; }
       else if (m === 'error') { l = r = 0.55; }
-      else { l = r = 0.45 + 0.04 * Math.sin(t * 1.1); }
+      else { l = r = 0.45; }
       const k = Math.min(1, dt * (m === 'listen' || speak ? 8 : 5));
       st.gl = (st.gl ?? 0.3) + (l - (st.gl ?? 0.3)) * k;
       st.gr = (st.gr ?? 0.3) + (r - (st.gr ?? 0.3)) * k;
@@ -960,12 +983,12 @@
     // The waveform: the voice while it talks, the mic while it listens.
     const playing = R.voiceOut?.playing?.();
     // Gaps between voice chunks don't flip it back and forth: 'talk' holds for 400 ms of silence.
-    if (playing) { st.talkAt = now; if (st.mode !== 'listen' && st.mode !== 'talk' && st.mode !== 'error' && st.mode !== 'ask') setMode('talk', ''); }
+    if (playing) { st.talkAt = now; if (!st.listening && st.mode !== 'listen' && st.mode !== 'talk' && st.mode !== 'error' && st.mode !== 'ask') setMode('talk', ''); }
     else if (st.mode === 'talk' && now - (st.talkAt ?? 0) > 400) setMode('done', '');
     if (st.mode === 'listen' || st.mode === 'talk') drawWave(now / 1000);
     renderActivity(now);
     const curActivity = activityCurrent();
-    if (st.activityOn && curActivity && !playing && st.mode !== 'listen' && st.mode !== 'ask') {
+    if (st.activityOn && curActivity && !playing && !st.listening && st.mode !== 'listen' && st.mode !== 'ask') {
       if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) setMode('error', "Jarvis isn't responding");
       else if (curActivity.state === 'running' || curActivity.state === 'waiting') setMode(activityMode(curActivity), activityWords(now));
     }
@@ -1154,6 +1177,8 @@
     e.stopPropagation();
     st.showThoughts = false;
     syncThoughtViews();
+    renderActivity();
+    R.notch.onThoughtsOff?.();
     R.send?.({ type: 'set_thoughts', on: false });
   });
   let jtDrag = null;
@@ -1221,6 +1246,7 @@
     st.text = ''; st.pinnedText = ''; st.heard = ''; st.thoughts = ''; st.toolsLog = [];
     st.folded = false; st.lingerAt = 0; st.speech = null; st.bodyOff = null;
     textEl.textContent = '';
+    clearChain();
     syncThoughtViews();
     if (R.notch._busy?.() || st.agents.length > 0 || monitorBusy() || st.mode === 'listen') {
       apply(want());
@@ -1237,6 +1263,8 @@
     st.showThoughts = !st.showThoughts;
     if (st.showThoughts && st.folded) st.folded = false;
     syncThoughtViews();
+    renderActivity();
+    if (!st.showThoughts) R.notch.onThoughtsOff?.();
     if (st.open) apply(want());
     R.send?.({ type: 'set_thoughts', on: st.showThoughts });
   };
@@ -1442,6 +1470,7 @@
     else if (!keepPinned) setPinned('');
     st.text = ''; st.heard = ''; st.prompt = null; st.lingerAt = 0; st.speech = null; st.minW = 0; st.statusW = null; st.follow = true;
     st.thoughts = ''; st.toolsLog = [];
+    clearChain();
     if (!st.pinnedText) st.folded = false;
     choicesEl.hidden = true; choicesEl.textContent = '';
     render();
@@ -1480,30 +1509,70 @@
     },
     get active() { return st.open; },
     listen() {
-      // A job is running: talking is a side lane, so the pill says Listening and nothing in the box is touched (its
-      // text keeps streaming where it is; clearing it here split a reply in two).
-      if (R.notch._busy?.()) { st.heard = ''; setMode('listen', 'Listening'); show(); return; }
+      // A job is running (or an approval card is open): talking is a side lane, so the pill stays Listening for the
+      // whole hold without touching the running job's box or letting job updates overwrite 'listen'.
+      st.listening = true;
+      if (R.notch._busy?.() || st.prompt) { st.heard = ''; setMode('listen', 'Listening'); show(); return; }
       fresh({ keepPinned: true }); setMode('listen', 'Listening'); render(); show();
     },
+    listenEnd({ mode, words } = {}) {
+      if (st.listenLock) return;
+      if (!st.listening && st.mode !== 'listen') return;
+      st.listening = false;
+      if (mode != null) { setMode(mode, words ?? ''); return; }
+      if (st.prompt) { setMode('ask', 'Needs your OK'); return; }
+      const cur = activityCurrent();
+      if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) { setMode(activityMode(cur), activityWords()); return; }
+      if (R.notch._busy?.()) { setMode(st.text ? 'reply' : 'think', st.text ? '' : 'Thinking'); return; }
+      if (st.mode === 'listen') setMode('done', '');
+    },
+    setListenLock(on, preview = '') {
+      st.listenLock = !!on;
+      el.dataset.listenLock = st.listenLock ? 'true' : '';
+      if (st.listenLock) {
+        st.listening = true;
+        st.lingerAt = 0;
+        if (preview) st.heard = String(preview);
+        setMode('listen', 'Listening');
+        syncControls();
+        show();
+        return;
+      }
+      st.listening = false;
+      syncControls();
+      if (st.prompt) { setMode('ask', 'Needs your OK'); return; }
+      if (R.notch._busy?.()) {
+        const cur = activityCurrent();
+        if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) setMode(activityMode(cur), activityWords());
+        else setMode(st.text ? 'reply' : 'think', st.text ? '' : 'Thinking');
+      } else if (!st.text && !st.pinnedText && !st.agents.length && !monitorBusy()) {
+        close();
+      } else {
+        setMode('done', '');
+      }
+    },
+    get listenLocked() { return st.listenLock; },
     level(v) { st.mic = clamp(+v || 0, 0, 1); },
     heard(text) { st.heard = String(text ?? ''); if (!st.text) render(); },
     // Where replies show: 'capsule' (default) or 'cursor' (the sidekick's bubble; the capsule shows the state only).
     replies: 'capsule',
     // Replies at the cursor: the capsule shows it's answering, the words are elsewhere.
-    replying() { st.tokAt = performance.now(); st.lingerAt = 0; if (st.mode !== 'talk') setMode('reply', 'Answering'); show(); },
+    replying() { st.tokAt = performance.now(); st.lingerAt = 0; if (!st.listening && st.mode !== 'talk') setMode('reply', 'Answering'); show(); },
     // The answer is being drawn on screen: the capsule folds its text away (one place for the answer) and says so.
     // A click on the pill still opens the text.
-    yieldTo(words) { st.folded = true; st.lingerAt = 0; setMode('tool', words || 'Showing you'); show(); refit(); },
+    yieldTo(words) { st.folded = true; st.lingerAt = 0; if (!st.listening) setMode('tool', words || 'Showing you'); show(); refit(); },
     // A new request: keeps previous output pinned until new reply tokens stream in, then thinks.
-    begin() { fresh({ keepPinned: true }); this.think(); },
+    begin() { st.listening = false; fresh({ keepPinned: true }); this.think(); },
     think(text) {
       if (closing()) fresh({ keepPinned: true });
       st.lingerAt = 0;
-      if (typeof text === 'string' && text.trim()) {
+      if (st.showThoughts && typeof text === 'string' && text.trim()) {
         st.thoughts += text;
         syncThoughtViews();
       }
-      if (st.mode !== 'tool' || text == null) setMode('think', 'Thinking');
+      pushChain('Thinking', 'running', { phase: 'thinking' });
+      renderChain();
+      if (!st.listening && (st.mode !== 'tool' || text == null)) setMode('think', 'Thinking');
       show();
     },
     tool(words) {
@@ -1515,8 +1584,10 @@
           st.toolsLog.push(w);
           syncThoughtViews();
         }
+        pushChain(w, 'running', { phase: 'tool' });
+        renderChain();
       }
-      setMode('tool', words || 'Working');
+      if (!st.listening) setMode('tool', words || 'Working');
       show();
     },
     text(chunk) {
@@ -1527,12 +1598,12 @@
         chunk = String(chunk).replace(/^\s+/, '');
       }
       st.text += chunk; st.heard = ''; st.tokAt = performance.now();
-      if (!st.folded && st.mode !== 'talk') setMode('reply', '');
+      if (!st.listening && !st.folded && st.mode !== 'talk') setMode('reply', '');
       render(); show();
     },
     done({ speech } = {}) {
       // A turn cut short by talking again ends while the mic is already on: the capsule stays listening.
-      if (st.mode === 'listen' && st.open) return;
+      if ((st.listening || st.mode === 'listen') && st.open) return;
       st.speech = speech ?? null;
       syncThoughtViews();
       if (!st.text && !st.pinnedText && !st.prompt && !st.showThoughts && st.agents.length === 0 && !monitorBusy() && !st.activity.length) { close(); return; }
@@ -1541,7 +1612,7 @@
       linger();
     },
     fail(message) {
-      if (st.mode === 'listen' && st.open) return;
+      if ((st.listening || st.mode === 'listen') && st.open) return;
       if (closing()) fresh({ keepPinned: false });
       setPinned('');
       st.text = String(message ?? 'Something went wrong.'); st.speech = null;
@@ -1558,10 +1629,12 @@
     setThoughts(on) {
       st.showThoughts = !!on;
       syncThoughtViews();
+      renderActivity();
+      if (!st.showThoughts) R.notch.onThoughtsOff?.();
       if (st.open) apply(want());
     },
     recordThought(text) {
-      if (typeof text === 'string' && text.trim()) {
+      if (st.showThoughts && typeof text === 'string' && text.trim()) {
         st.thoughts += text;
         syncThoughtViews();
       }
@@ -1583,22 +1656,26 @@
     setActivity(on) {
       st.activityOn = on !== false;
       renderActivity();
+      renderChain();
       if (!st.activityOn) setMode(null, '');
       if (st.open) apply(want());
     },
     activity(e) {
       if (!e || !Number.isFinite(e.seq)) return;
+      if (e.phase === 'thought' && !st.showThoughts) return;
       const ev = { ...e, seenAt: performance.now() };
-      if (ev.phase === 'heard') st.activity = [];
+      if (ev.phase === 'heard') { st.activity = []; st.chain = []; st.chainVer++; }
       st.activity.push(ev);
       st.activity.sort((a, b) => a.seq - b.seq);
       if (st.activity.length > 30) st.activity.splice(0, st.activity.length - 30);
+      pushChain(ev.text, ev.state, { phase: ev.phase });
       if (ev.phase === 'heard') { st.activityOpen = true; st.activityDoneAt = 0; st.plan = null; st.planDismissedTurn = null; }
       if (ev.phase === 'done' || ev.phase === 'refused' || ev.phase === 'stopped') { st.activityOpen = false; st.activityDoneAt = performance.now(); st.plan = null; st.planDismissedTurn = null; }
       st.activityTickAt = performance.now();
       renderActivity();
+      renderChain();
       if (!st.activityOn || !notchEnabled) return;
-      setMode(activityMode(ev), activityWords());
+      if (!st.listening) setMode(activityMode(ev), activityWords());
       show();
       refit();
     },
@@ -1608,10 +1685,18 @@
     setPlan(e) {
       if (!e || !Array.isArray(e.steps)) return;
       if (e.turn != null && e.turn === st.planDismissedTurn) return; // the × dismissed this turn's plan, not every later one
-      st.plan = { turn: e.turn ?? null, head: e.head || 'Plan', steps: e.steps.map((s) => ({ text: String(s.text ?? ''), state: String(s.state ?? '') })) };
-      renderActivity();
-      show();
-      refit();
+      const prevSteps = st.plan && st.plan.turn === (e.turn ?? null) ? st.plan.steps : [];
+      const nextSteps = e.steps.map((s) => ({ text: String(s.text ?? ''), state: String(s.state ?? '') }));
+      for (let i = 0; i < nextSteps.length; i++) {
+        const s = nextSteps[i], p = prevSteps[i];
+        if (!s.text) continue;
+        if (s.state === 'now' && p?.state !== 'now') pushChain(s.text, 'running', { phase: 'plan' });
+        else if ((s.state === 'ok' || s.state === 'bad') && p?.state !== s.state) pushChain(s.text, s.state === 'ok' ? 'done' : 'failed', { phase: 'plan' });
+      }
+      st.plan = { turn: e.turn ?? null, head: e.head || 'Plan', steps: nextSteps };
+      planEl.hidden = true;
+      renderChain();
+      if (st.open) refit();
     },
     // Background agents still working or waiting for a yes (host.js keeps the list): shown in the capsule with what
     // each is doing and its own Cancel. In capsule mode they bring the capsule out by themselves and hold it open;
@@ -1632,7 +1717,7 @@
       }
     },
     // Unified agent monitor & notifications state (internal Jarvis + external AgentOps runs):
-    // attaches a blinking attention/agents affordance directly to the active-screen thought/status bar.
+    // attaches a steady attention/agents affordance directly to the active-screen thought/status bar.
     setAgentMonitor(snap) {
       const had = monitorBusy();
       const sum = snap?.summary && typeof snap.summary === 'object' ? snap.summary : {};
@@ -1679,7 +1764,7 @@
       st.prompt = me; st.lingerAt = 0; st.folded = false;
       st.reply = st.text || st.pinnedText; // the reply so far comes back once it's answered
       st.text = String(question ?? '');
-      setMode('ask', 'Needs your OK');
+      if (!st.listening) setMode('ask', 'Needs your OK');
       announce(st.text);
       choicesEl.textContent = '';
       choices.forEach((c, i) => {
@@ -1699,6 +1784,7 @@
           if (st.prompt !== me) return; // already answered, or the capsule went away
           st.prompt = null; choicesEl.hidden = true;
           st.text = st.reply ?? ''; st.reply = null; render();
+          if (st.listening) return;
           if (outcome) { setMode('done', String(outcome)); if (!R.notch._busy?.()) linger(); }
           else if (R.notch._busy?.()) R.notch.think();
           else if (!st.text && !st.pinnedText) close();

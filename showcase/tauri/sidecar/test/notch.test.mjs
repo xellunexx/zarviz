@@ -223,5 +223,77 @@ console.log('notch tests: passed');
   R.notch.text(' more'); frames();
   q('.nc-btn-close').fire('click'); flush(); frames();
   assert.equal(q('.nc-text').textContent, '', 'closed: the text is gone');
+
+  // Item 1: no blinking or looping animations anywhere in the bar or its pills.
+  const injectedCss = document.head.children.map((c) => c.textContent || '').join('\n');
+  assert.doesNotMatch(injectedCss, /\binfinite\b/i, 'no infinite CSS animation in notch.js');
+  assert.doesNotMatch(injectedCss, /nc-alert-blink|nc-alert-ring/, 'alert blink/ring keyframes are gone');
+  R.notch.setAgentMonitor({ summary: { activeCount: 1, unreadCount: 2, highestSeverity: 'warn' } });
+  assert.equal(capsule.classList.contains('has-alert'), true, 'alert state still marks capsule steadily');
+  assert.equal(q('.nc-rbtn-agents').classList.contains('has-alert'), true, 'alert state still marks Agents pill steadily');
+  R.notch.setThoughts(true);
+  R.notch.activity({ seq: 1, phase: 'heard', state: 'running', text: 'Listening' });
+  R.notch.activity({ seq: 2, phase: 'tool', state: 'running', text: 'Reading file' });
+  const marks = q('.nc-activity-rows').children.map((r) => r.children[0]?.className || '');
+  assert.equal(marks.length, 2, 'activity marks rendered when thoughts are on');
+  assert.ok(marks.every((c) => !/\bpulse\b/.test(c)), 'activity marks never carry pulse animation');
+  R.notch.setThoughts(false);
+  R.notch.setAgentMonitor({ summary: { activeCount: 0, unreadCount: 0 } });
   console.log('notch controls tests: passed');
+}
+
+// Item 1 regression: with reduced-motion OFF, ticking activity status once a second must never animate .nc-status
+// (which wraps the Agents/Thoughts/Cancel/Restore pills and used to blink them every second).
+{
+  let statusAnimCalls = 0;
+  const els2 = [];
+  function node2(tag) {
+    const attrs = {}, kids = [], found = {};
+    const base = {
+      tag, attrs, style: { set: [], setProperty(k, v) { this.set.push([k, v]); } }, dataset: {}, textContent: '', hidden: false, isConnected: true, width: 0, height: 0,
+      classList: { set: new Set(), add(...c) { c.forEach((x) => this.set.add(x)); }, remove(...c) { c.forEach((x) => this.set.delete(x)); }, contains(c) { return this.set.has(c); }, toggle(c, on) { if (on ?? !this.set.has(c)) this.set.add(c); else this.set.delete(c); return this.set.has(c); } },
+      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute: (k) => attrs[k] ?? null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 500, bottom: 60, width: 500, height: 60 }),
+      querySelector(q) {
+        if (!found[q]) {
+          const n = node2('div');
+          if (q === '.nc-status') n.animate = () => { statusAnimCalls++; return { cancel: noop }; };
+          found[q] = n;
+        }
+        return found[q];
+      },
+      querySelectorAll(q) {
+        if (/g-drop/.test(q)) return [node2('i'), node2('i')];
+        if (/g-notch|g-tongue|g-pill/.test(q)) return [node2('i')];
+        return [];
+      }, appendChild: (c) => kids.push(c), append: (...c) => kids.push(...c),
+      replaceChildren(...c) { kids.length = 0; kids.push(...c); }, get children() { return kids; },
+      on: {}, addEventListener(t, f) { (this.on[t] ??= []).push(f); }, animate: () => ({ cancel: noop }), getAnimations: () => [], getContext: () => new Proxy({}, { get: () => noop }),
+      closest: () => null, setPointerCapture: noop, remove: noop,
+      scrollHeight: 0, scrollWidth: 80, offsetHeight: 0, offsetWidth: 0, scrollTop: 0, clientHeight: 0,
+    };
+    els2.push(base);
+    return base;
+  }
+  const doc2 = { head: node2('head'), body: node2('body'), createElement: node2, addEventListener: noop, fonts: null };
+  let fakeNow = 1000;
+  const rafs2 = [];
+  const ctx2 = {
+    window: {}, document: doc2, Math, performance: { now: () => fakeNow }, innerWidth: 1512, innerHeight: 982, devicePixelRatio: 2,
+    matchMedia: () => ({ matches: false, addEventListener: noop }), addEventListener: noop,
+    requestAnimationFrame: (f) => { rafs2.push(f); return rafs2.length; }, cancelAnimationFrame: noop, setTimeout: noop, clearTimeout: noop,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  };
+  ctx2.window.Jarvis = { safe: { top: 38, notch: { x: 666, w: 180, h: 38 } }, wake: noop };
+  vm.runInNewContext(fs.readFileSync(new URL('../../../jarvis/notch.js', import.meta.url), 'utf8'), ctx2);
+  const R2 = ctx2.window.Jarvis;
+  R2.notch.enabled = true;
+  R2.notch.activity({ seq: 1, phase: 'heard', state: 'running', text: 'Thinking' });
+  R2.notch.activity({ seq: 2, phase: 'tool', state: 'running', text: 'Reading file' });
+  for (let s = 0; s < 5; s++) {
+    fakeNow += 1000;
+    rafs2.splice(0).forEach((f) => f(fakeNow));
+  }
+  assert.equal(statusAnimCalls, 0, 'status slot / pill buttons never run fade/blink animation on activity ticks');
+  console.log('notch no-blink tests: passed');
 }

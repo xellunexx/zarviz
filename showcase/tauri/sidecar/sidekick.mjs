@@ -68,7 +68,7 @@ import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred,
 import { EL_CHOICES, EL_DEFAULT_VOICE, EL_MODEL, elevenlabsVoices, validVoiceId, whenElevenVoices } from './elevenlabs.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
-import { createSideLane } from './sidelane.mjs';
+import { createSideLane, matchVoiceKeyword, parseListenDone } from './sidelane.mjs';
 import { gameModeNow, setActions } from './toggles.mjs';
 import { createWindowRegistry } from './windows.mjs';
 import { createInflight, resumeNote, resumeQuestion } from './inflight.mjs';
@@ -1181,7 +1181,7 @@ After using a tool, never repeat what you already said; only add what's new.
 Speed: ${userName} is waiting, so get them the result in the fewest, quickest steps. Act straight away rather than announcing a plan or asking whether to start. Every tool call is a round trip: calls that don't depend on each other go in the same turn (they run in parallel), and a whole task in one act_in_app or draw call. Take the direct route: open a link (a search results page, a deep link into an app) instead of clicking through menus or typing into a search box. To point at or click something whose exact words you know (the user said them, or you've seen them), use draw or act_in_app click_text with that text right away, with no read_window or screenshot first; don't guess words you haven't seen ("the settings icon"), look first. Read pages from read_window and act_in_app results; screenshot only for what words can't show (images, layout, colours), and only the app you need ("my browser", "Figma"), not the whole screen. Check that things worked from the results you already have, not with extra calls, and stop when the request is done: no extra steps, offers or recaps. After a click that sends something (Reply, Send, Post, Comment, Submit), take_screenshot and check the result (the text is posted, the box is cleared) before you say it's done; never say you replied, sent or posted without that look.
 On screen or in an app: when asked to do something there, use the screen tools (take_screenshot, read_window, open, act_in_app, draw) directly; never read, search or run commands on Jarvis's own code or tool definitions to work out how they behave (even when that code is in their files): each tool's description is all you need.${MAC ? ' On a Mac, shortcuts use cmd (cmd+a, cmd+right), never control.' : ''}${HANDS_OK ? `
 Filling something in from what you know about ${userName} ("fill this in", "based on what you know about me", a form or a doc with blank lines): read_window that app once to list the blank fields by their labels (a screenshot only if it shows no words). Answer each from the memory section first, else from their second brain with read_file and search_files (its index first, then the note it points to; not run_command), never a guess. Type the exact value as you found it, never shortened or made up; when notes give different names, use the one on their business context card. Then fill them yourself, without asking about each field: a form field with fill; a line in a document like "Name:" with click_text on the label, key end, then type a space and the value; an answer that goes on the line below its question (a question, then a "-" or empty line) with click_text on the question, key down, key end, then type the value; never click_text a single character like "-" (every dash on the page matches it): click the question, then key down; if click_text can't find the words, take_screenshot once and click_at that spot instead; one field per act_in_app call, and check its result shows the value before the next (no screenshot needed, except on a page drawn without readable text like Google Docs, where one take_screenshot at the end checks them all). Never select all or delete what's already there to fill it in. At the end, ask only for the fields you couldn't find, in one short question.` : ''}
-Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Parallel calls are listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, also show them with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time. Before your final reply, check from the tool results that each step was really done.
+Several things in one request ("do x, then y, then z", numbered steps): do every one, in the order given. Parallel calls are listed in the order given (calls that change things, like opening a page or app or acting in one, run in the order you list them). If a step is blocked, refused or fails, still do the ones after it that don't depend on it, then say which step didn't happen and why. With 3 or more parts, you can record them in the ledger and status bar with plan_steps (see its description): it only ever rides along with other tool calls, so it costs no extra time, and do not promise a checklist card on screen. Before your final reply, check from the tool results that each step was really done.
 A cookie or consent banner, sign-up pop-up or "open in app" prompt in the way of the task: close it and carry on (for cookies pick the reject or essential-only option, else close; never accept on their behalf), and mention it in a few words. Don't stop to ask about it.
 Personality: ${LOOK_STYLE[config.look] ?? LOOK_STYLE.jarvis} In your own way, you're in ${userName}'s corner and hold them to what they said they'd do (the body tags above are for those moments).
 Name apps and things the way ${userName} knows them (Gmail, the Downloads folder, "that button"), never your tools or steps (no "read_window", "act_in_app", "I'll take a screenshot").
@@ -2025,7 +2025,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
-    let fresh = false, answered = false, thoughtSent = false; // the reply that matters is the last turn's text (after any tool calls)
+    let fresh = false, answered = false, thoughtSent = false, thinkingOpen = true; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
     const doneWriting = () => { clearTimeout(writing); writing = null; };
     // Nothing back from the model for a long while (a hung connection, Claude Code retrying out of sight): give up
@@ -2099,22 +2099,26 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
       else if (e.type === 'thinking_delta') {
-        if (config.showThoughts && !thoughtSent) { thoughtSent = true; activityStream.thought(turn, e.text); }
-        ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+        if (!thinkingOpen) { thinkingOpen = true; activityStream.thinking(turn, modelName(config.model)); }
+        if (config.showThoughts) {
+          if (!thoughtSent) { thoughtSent = true; activityStream.thought(turn, e.text); }
+          ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
+        }
       }
       // The opening line's last sentence waits for more text before it's spoken; a tool call starting means none is
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
         spoken?.flush();
-        // Still writing a tool call after a second with nothing said (a drawing on a slow model): a short beat.
-        writing ??= setTimeout(() => { if (busy && turnVoice === voice) voice?.beat(); }, 1000); // not after the request ended
+        // Still writing a tool call after a second with nothing said (a drawing on a slow model): a short beat (never over an open mic).
+        writing ??= setTimeout(() => { if (busy && !voiceBusy && turnVoice === voice) voice?.beat(); }, 1000); // not after the request ended
       }
       else if (e.type === 'tool_call_start') {
+        thinkingOpen = false; answered = false;
         if (e.name !== 'send_agent') release();
         doneWriting();
         spoken?.flush(); // a beat before a tool is said now, not after the tool
         releaseBeat(true);
-        if (SLOW_TOOLS.has(e.name)) voice?.beat(); // nothing said yet: "One sec." so it's never silent
+        if (SLOW_TOOLS.has(e.name) && !voiceBusy) voice?.beat(); // nothing said yet: "One sec." so it's never silent (never over an open mic)
         use.tools++;
         noteTool(e.name);
         logLine('tool', toolLog({ turn, id: e.toolCallId, name: e.name, args: e.args }));
@@ -3015,18 +3019,73 @@ const PRIVACY = { microphone: 'Privacy_Microphone', speech: 'Privacy_SpeechRecog
 // The mics the voice helper last listed (asked whenever the panel opens), and the pick sent to it ('' is automatic).
 let mics = { list: [], auto: '' };
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
+let voiceTakeSeq = 0, activeVoiceTake = 0, voiceTakeDelivered = false;
+// Hands-free "listen now" session (Item 6): buffers chunks with no silence timeout until "I'm done", Esc, or Cancel.
+const listenNow = { active: false, parts: [], area: null, timer: null };
+let focusWaiting = false, focusListenTimer = null;
+function scheduleHandsFreeListen(kind) {
+  const slot = kind === 'listen_now' ? listenNow : null;
+  if (slot) { clearTimeout(slot.timer); slot.timer = null; }
+  else { clearTimeout(focusListenTimer); focusListenTimer = null; }
+  const t = setTimeout(() => {
+    if (slot) slot.timer = null; else focusListenTimer = null;
+    if (kind === 'listen_now' && (!listenNow.active || voiceBusy)) return;
+    if (kind === 'focus' && (!focusWaiting || voiceBusy)) return;
+    send({ type: 'listen', wait: 15 });
+  }, 80);
+  t.unref?.();
+  if (slot) slot.timer = t; else focusListenTimer = t;
+}
+function cancelListenNow({ notifyHelper = true } = {}) {
+  const was = listenNow.active;
+  listenNow.active = false;
+  listenNow.parts = [];
+  listenNow.area = null;
+  clearTimeout(listenNow.timer);
+  listenNow.timer = null;
+  if (was) {
+    ui({ kind: 'listen_now', on: false });
+    logLine('listen_now_cancel', {});
+    if (notifyHelper) send({ type: 'listen_cancel' });
+  }
+  return was;
+}
+function cancelFocusWait() {
+  focusWaiting = false;
+  clearTimeout(focusListenTimer);
+  focusListenTimer = null;
+}
 function onVoice(m) {
-  if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
+  if (m.type === 'voice_state') {
+    if (m.state === 'listening') {
+      activeVoiceTake = ++voiceTakeSeq;
+      voiceTakeDelivered = false;
+      autoTurn = null;
+      clearTimeout(listenNow.timer); listenNow.timer = null;
+      clearTimeout(focusListenTimer); focusListenTimer = null;
+    } else if (m.state === 'idle') {
+      activeVoiceTake = 0;
+    }
+    voiceBusy = m.state === 'listening' || m.state === 'processing';
+    stir();
+  }
   // Talking over it hushes its voice (so the mic doesn't hear Jarvis) and nothing else: the job keeps running. Pressing
   // the talk keys used to abort the running request here (interruptQuietly('listening')): 23 a day in the logs.
   if (m.type === 'voice_state' && m.state === 'listening') { speech.stop(); warmUp(); if (VOICE_ON()) speech.prewarm(); }
   else if (m.type === 'voice_state' && m.state === 'processing') frontSoon = { at: Date.now(), p: whereNow() };
   else if (m.type === 'voice' && m.text?.trim()) {
+    // At most one delivery per take: never loop or double-fire a single take.
+    if (activeVoiceTake && voiceTakeDelivered) return;
+    if (activeVoiceTake) voiceTakeDelivered = true;
     // Key release to the words arriving (mic tail and the recogniser finishing), to see what that step costs.
     if (typeof m.ms === 'number') logLine('voice_final', { ms: m.ms, via: String(m.via ?? ''), chars: m.text.trim().length });
     onSpoken(m.text.trim(), m.area);
   }
-  else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
+  else if (m.type === 'voice_state' && m.state === 'idle') {
+    if (snap?.waitingVoice) snap.waitingVoice = false;
+    if (listenNow.active) scheduleHandsFreeListen('listen_now');
+    else if (focusWaiting) scheduleHandsFreeListen('focus');
+  }
   else if (m.type === 'voice_ready') { micPick(); liveCall.hangUp('helper'); voiceConfig(); } // a restarted helper has no call mic and none of the settings (the live mode among them)
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
@@ -3036,6 +3095,8 @@ function onVoice(m) {
       if (m.message) problem('hearing', `live_mic: ${m.message}`);
       return liveCall.fail(m.reason === 'permission' ? 'mic_permission' : 'mic', m.reason);
     }
+    if (m.code === 'nothing_heard' && listenNow.active) return; // no silence timeout while "listen now" is active
+    if (m.code === 'nothing_heard' && focusWaiting) { cancelFocusWait(); return; }
     if (m.code === 'nothing_heard' && snap) { snap.waitingVoice = false; return; }
     if (m.code === 'model_missing') startVoiceDownload();
     else if (m.code === 'permission' && !MAC) {
@@ -3133,7 +3194,7 @@ const uiWire = createUiWire({
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
-  else if (id === 'stop') { const cancelled = busy; if (busy) stoppedBy = 'stop'; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : via === 'button' ? 'button' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'stop') { cancelListenNow(); cancelFocusWait(); const cancelled = busy; if (busy) stoppedBy = 'stop'; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : via === 'button' ? 'button' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'thoughts') await uiWire.handle({ type: 'set_thoughts', on: config.showThoughts !== true });
   else if (id === 'new') {
     endIntro();
@@ -3424,32 +3485,107 @@ function heardByVoice(text, extra = {}) {
   if (busy && currentJob) return sideLane.heard(text, extra).catch((e) => { console.error('side lane', e); enqueue(text, { ...extra, interrupt: false, byVoice: true }); });
   return enqueue(text, { ...extra, interrupt: false, byVoice: true });
 }
-async function onSpoken(text, area) {
-  if (!area?.file) return heardByVoice(text, { image: takeSnap() });
+async function resolveVoiceExtra(area) {
+  if (!area?.file) return { image: takeSnap() };
   try {
     await fitImage(area.file);
     const image = await imageBlock(area.file, 'image/png');
     takeSnap(); // the drawing replaces an older ⌃⌥A snap
-    heardByVoice(text, { image, note: describeMarks(area.strokes, area.rect) });
+    return { image, note: describeMarks(area.strokes, area.rect) };
   } catch {
     fs.unlink(area.file).catch(() => {});
-    heardByVoice(text, { image: takeSnap() });
+    return { image: takeSnap() };
   }
+}
+async function onSpoken(text, area) {
+  // Active "listen now" session: keep buffering until "I'm done" / "im done" / "i am done", then send once.
+  if (listenNow.active) {
+    if (area?.file && !listenNow.area) listenNow.area = area;
+    const { done, before } = parseListenDone(text);
+    if (before) listenNow.parts.push(before);
+    if (!done) {
+      ui({ kind: 'listen_now', on: true, text: listenNow.parts.join(' ') });
+      if (!voiceBusy) scheduleHandsFreeListen('listen_now');
+      return;
+    }
+    const combined = listenNow.parts.join(' ').trim();
+    const savedArea = listenNow.area;
+    cancelListenNow({ notifyHelper: true });
+    if (!combined) return;
+    const extra = await resolveVoiceExtra(savedArea);
+    return heardByVoice(combined, extra);
+  }
+
+  // Spoken key words at start of take (after optional "Hey Jarvis"), case-insensitive.
+  const kw = matchVoiceKeyword(text, { wakeWord: wakeName(config) });
+  if (kw?.kind === 'listen_now') {
+    cancelFocusWait();
+    const { done, before } = parseListenDone(kw.rest);
+    if (done) {
+      if (!before) return;
+      const extra = await resolveVoiceExtra(area);
+      return heardByVoice(before, extra);
+    }
+    listenNow.active = true;
+    listenNow.parts = before ? [before] : [];
+    listenNow.area = area ?? null;
+    speech.stop();
+    autoTurn = null;
+    logLine('listen_now_start', { initialChars: before.length });
+    ui({ kind: 'listen_now', on: true, text: listenNow.parts.join(' ') });
+    scheduleHandsFreeListen('listen_now');
+    return;
+  }
+  if (kw?.kind === 'focus') {
+    cancelFocusWait();
+    // Stop foreground work immediately (speaking + running reply); background agents and scheduled jobs keep running.
+    speech.stop();
+    sideLane.clearPending();
+    autoTurn = null;
+    if (busy) interruptQuietly('focus');
+    logLine('voice_focus', { hasPoint: !!kw.point });
+    if (!kw.point) {
+      focusWaiting = true;
+      scheduleHandsFreeListen('focus');
+      return;
+    }
+    const extra = await resolveVoiceExtra(area);
+    return enqueue(kw.point, { ...extra, interrupt: true, byVoice: true });
+  }
+  if (focusWaiting) {
+    cancelFocusWait();
+    speech.stop();
+    sideLane.clearPending();
+    if (busy) interruptQuietly('focus');
+    const extra = await resolveVoiceExtra(area);
+    return enqueue(text, { ...extra, interrupt: true, byVoice: true });
+  }
+
+  const extra = await resolveVoiceExtra(area);
+  return heardByVoice(text, extra);
 }
 // An aside: what was said while a job runs, and the answer, shown beside the job (the overlay keeps it with the
 // pinned outputs until it is dismissed) and spoken when replies are.
 function aside(heard, text) {
   ui({ kind: 'aside', heard: String(heard ?? ''), text: String(text ?? '') });
-  if (config.replies === 'voice' && speech.on) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
+  if (config.replies === 'voice' && speech.on && !voiceBusy) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
 }
-// Something said would interrupt the running job: only the operator can let it. No answer in half a minute, or
-// anything but a real press on "Interrupt now", and it waits its turn.
-async function chooseInterrupt(question) {
+// Something said would interrupt the running job: only the operator can let it. At most ONE interrupt prompt may be
+// open at a time (a newer one replaces the unanswered earlier one rather than stacking in askQueued). No answer in
+// half a minute, or anything but a real press on "Interrupt now", and it waits its turn.
+let activeInterruptCtl = null;
+async function chooseInterrupt(question, signal) {
+  if (activeInterruptCtl) activeInterruptCtl.abort();
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30_000);
+  activeInterruptCtl = ctl;
+  const sig = signal ? AbortSignal.any([ctl.signal, signal]) : ctl.signal;
   try {
-    const r = await ask({ placeholder: question, choices: ['Queue it', 'Interrupt now', 'Never mind'], choiceValues: ['queue', 'interrupt', 'drop'], trustedOnly: true }, ctl.signal);
+    const r = await ask({ placeholder: question, choices: ['Queue it', 'Interrupt now', 'Never mind'], choiceValues: ['queue', 'interrupt', 'drop'], trustedOnly: true }, sig);
     return r?.trusted === true && ['queue', 'interrupt', 'drop'].includes(r.text) ? r.text : 'queue';
-  } catch { return 'queue'; } finally { clearTimeout(timer); }
+  } catch { return 'queue'; } finally {
+    clearTimeout(timer);
+    if (activeInterruptCtl === ctl) activeInterruptCtl = null;
+  }
 }
 const sideLane = createSideLane({
   userName, ask: async (o) => oneShot({ ...(await sideRoute()), ...o }),
@@ -3461,7 +3597,7 @@ const sideLane = createSideLane({
     agent.steer({ role: 'user', content: `(Said out loud by ${userName} while you work, about this job: ${t})` });
     return true;
   },
-  choose: ({ question }) => chooseInterrupt(question), enqueue, log: (ev, d) => logLine(ev, d),
+  choose: ({ question, signal }) => chooseInterrupt(question, signal), enqueue, log: (ev, d) => logLine(ev, d),
 });
 // Whatever was cut off (requests on record in inflight.mjs, agents that were running when Jarvis stopped): the
 // operator is asked, and only they can answer. It is a trusted question (a real press), so Skip Allow prompts never
@@ -3754,7 +3890,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     send({ type: 'listen', wait: autoListenOn() ? listenSecs() : 8 });
   }
   else if (m.type === 'reply_said') { if (!busy) { holdWake(false); saidPending = false; clearTimeout(saidCap); stir(); } }
-  else if (m.type === 'listen_cancel') { autoTurn = null; send({ type: 'listen_cancel' }); } // Esc while the mic is on
+  else if (m.type === 'listen_cancel') { cancelListenNow({ notifyHelper: false }); cancelFocusWait(); autoTurn = null; send({ type: 'listen_cancel' }); } // Esc while the mic is on
   // A link clicked on the research card: web and mail links only.
   else if (m.type === 'open_link') { const v = checkLink(m.url); if (v.level === SAFE) openUrl(String(m.url)); else console.error('open_link blocked:', v.reason); }
   else if (m.type === 'list_toggle') toggleItem(String(m.id)).catch((e) => console.error('list', e));
