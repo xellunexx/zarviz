@@ -8,12 +8,25 @@ import { DIR, readJson, writeJson } from './store.mjs';
 import { listSkills, readSkill, saveSkill, slugOf } from './skills.mjs';
 import { addFact, forgetFact, listFacts } from './store.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry, validateEntry } from './knowledge.mjs';
+import { normalizeWordsText, unicodeWords } from './textnorm.mjs';
 
 export const PENDING_DIR = path.join(DIR, 'pending');
 const KINDS = new Set(['skill', 'fact']);
 const clamp = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
-const norm = (s) => clamp(s, 2000).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-const words = (s) => new Set(norm(s).split(' ').filter((w) => w.length > 2));
+const norm = (s) => normalizeWordsText(clamp(s, 2000)) || clamp(s, 2000).normalize('NFKC').toLowerCase();
+const legacyNorm = (s) => clamp(s, 2000).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const legacyTombstoneCompatible = (s) => {
+  if (!legacyNorm(s)) return false;
+  const letters = clamp(s, 2000).normalize('NFKC').match(/\p{L}/gu) ?? [];
+  let accentedLatin = 0;
+  for (const ch of letters) {
+    if (/^[a-z]$/i.test(ch)) continue;
+    if (!/^\p{Script=Latin}$/u.test(ch)) return false;
+    accentedLatin++;
+  }
+  return letters.length === 0 || accentedLatin / letters.length <= 0.1;
+};
+const words = (s) => unicodeWords(s);
 const similarity = (a, b) => {
   const A = words(a), B = words(b);
   if (!A.size || !B.size) return 0;
@@ -82,6 +95,7 @@ export function createReviewQueue({
   const fileOf = (kind, id) => path.join(dirOf(kind), `${id}.json`);
   const tombFile = path.join(dir, 'denied.json');
   const tombKey = (kind, candidate) => createHash('sha256').update(`${kind}:${norm(kind === 'skill' ? skillText(candidate) : factText(candidate))}`).digest('hex').slice(0, 24);
+  const legacyTombKey = (kind, candidate) => createHash('sha256').update(`${kind}:${legacyNorm(kind === 'skill' ? skillText(candidate) : factText(candidate))}`).digest('hex').slice(0, 24);
   const tombstones = () => new Set(readJson(tombFile)?.keys ?? []);
   const addTombstone = async (kind, candidate) => {
     const keys = [...tombstones(), tombKey(kind, candidate)].slice(-500);
@@ -141,9 +155,13 @@ export function createReviewQueue({
       if (meta.allowIncomplete !== true) throw e;
       validationError = String(e?.message ?? e);
     }
-    const deniedKey = tombKey(kind, clean);
-    if (tombstones().has(deniedKey)) {
-      log('review_denied_repeat', { kind, name: labelOf(clean), at: new Date(now()).toISOString() });
+    const candidateText = kind === 'skill' ? skillText(clean) : factText(clean);
+    const newDeniedKey = tombKey(kind, clean);
+    const legacyDeniedKey = legacyTombstoneCompatible(candidateText) ? legacyTombKey(kind, clean) : null;
+    const denied = tombstones();
+    const via = (legacyDeniedKey && denied.has(legacyDeniedKey)) ? 'legacy' : denied.has(newDeniedKey) ? 'new' : null;
+    if (via) {
+      log('review_denied_repeat', { kind, name: labelOf(clean), via, at: new Date(now()).toISOString() });
       return { status: 'denied', denied: true };
     }
     const dupe = duplicateOf(kind, clean);

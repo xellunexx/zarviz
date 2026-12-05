@@ -16,7 +16,10 @@
     "build": "./bundle.sh",
     "test": "node test/run.mjs",
     "test:live": "node bench/memory.mjs",
-    "coverage": "c8 --all --src . --exclude \"test/**\" --exclude \"bench/**\" --exclude \"node_modules/**\" --exclude \"beats/**\" --exclude \"dist/**\" --reporter=text-summary --reporter=json-summary node test/run.mjs"
+    "coverage": "c8 --all --src . --exclude \"test/**\" --exclude \"bench/**\" --exclude \"node_modules/**\" --exclude \"beats/**\" --exclude \"dist/**\" --reporter=text-summary --reporter=json-summary node test/run.mjs",
+    "ctx:harvest": "node test/ctx/harvest.mjs",
+    "ctx:gate": "node test/ctx/gate.mjs",
+    "ctx:live": "node test/ctx/live.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.321",

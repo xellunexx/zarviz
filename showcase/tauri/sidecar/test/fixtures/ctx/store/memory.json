@@ -1,0 +1,848 @@
+{
+  "version": 1,
+  "commitments": [
+    {
+      "id": "c1",
+      "text": "Send the ERP invoice",
+      "due": 1700000000000,
+      "createdAt": 1700000000000,
+      "status": "open"
+    },
+    {
+      "id": "c2",
+      "text": "Gym",
+      "due": null,
+      "createdAt": 1700000001000,
+      "status": "open",
+      "repeat": "daily"
+    },
+    {
+      "id": "c3",
+      "text": "Call the accountant",
+      "due": null,
+      "createdAt": 1700000002000,
+      "status": "open"
+    }
+  ],
+  "facts": [
+    {
+      "id": "f98a93d",
+      "text": "Ochak wants to be called Xel, never sir.",
+      "memoryType": "preference",
+      "createdAt": 1
+    },
+    {
+      "id": "fid2",
+      "text": "Xel speaks English and Bulgarian; answer in the language he used.",
+      "memoryType": "preference",
+      "createdAt": 2
+    },
+    {
+      "id": "fid3",
+      "text": "Xel wants short, plain answers without filler.",
+      "memoryType": "preference",
+      "createdAt": 3
+    },
+    {
+      "id": "rule1",
+      "text": "Never queue a fact or skill from speech unless Xel explicitly asks.",
+      "memoryType": "rule",
+      "rule": true,
+      "createdAt": 4
+    },
+    {
+      "id": "rule2",
+      "text": "Every save goes through Xel's confirm card.",
+      "memoryType": "rule",
+      "rule": true,
+      "createdAt": 5
+    },
+    {
+      "id": "rule3",
+      "text": "Coding lanes use the Devin CLI only.",
+      "memoryType": "rule",
+      "rule": true,
+      "createdAt": 6
+    },
+    {
+      "id": "fsyn0",
+      "text": "synthetic memory fact 0",
+      "memoryType": "history",
+      "createdAt": 10
+    },
+    {
+      "id": "fsyn1",
+      "text": "synthetic memory fact 1",
+      "memoryType": "history",
+      "createdAt": 11
+    },
+    {
+      "id": "fsyn2",
+      "text": "synthetic memory fact 2",
+      "memoryType": "history",
+      "createdAt": 12
+    },
+    {
+      "id": "fsyn3",
+      "text": "synthetic memory fact 3",
+      "memoryType": "history",
+      "createdAt": 13
+    },
+    {
+      "id": "fsyn4",
+      "text": "synthetic memory fact 4",
+      "memoryType": "history",
+      "createdAt": 14
+    },
+    {
+      "id": "fsyn5",
+      "text": "synthetic memory fact 5",
+      "memoryType": "history",
+      "createdAt": 15
+    },
+    {
+      "id": "fsyn6",
+      "text": "synthetic memory fact 6",
+      "memoryType": "history",
+      "createdAt": 16
+    },
+    {
+      "id": "fsyn7",
+      "text": "synthetic memory fact 7",
+      "memoryType": "history",
+      "createdAt": 17
+    },
+    {
+      "id": "fsyn8",
+      "text": "synthetic memory fact 8",
+      "memoryType": "history",
+      "createdAt": 18
+    },
+    {
+      "id": "fsyn9",
+      "text": "synthetic memory fact 9",
+      "memoryType": "history",
+      "createdAt": 19
+    },
+    {
+      "id": "fsyn10",
+      "text": "synthetic memory fact 10",
+      "memoryType": "history",
+      "createdAt": 20
+    },
+    {
+      "id": "fsyn11",
+      "text": "synthetic memory fact 11",
+      "memoryType": "history",
+      "createdAt": 21
+    },
+    {
+      "id": "fsyn12",
+      "text": "Synthetic note with [synthetic-redacted-secret] inside",
+      "memoryType": "history",
+      "createdAt": 22
+    },
+    {
+      "id": "fsyn13",
+      "text": "synthetic memory fact 13",
+      "memoryType": "history",
+      "createdAt": 23
+    },
+    {
+      "id": "fsyn14",
+      "text": "synthetic memory fact 14",
+      "memoryType": "history",
+      "createdAt": 24
+    },
+    {
+      "id": "fsyn15",
+      "text": "synthetic memory fact 15",
+      "memoryType": "history",
+      "createdAt": 25
+    },
+    {
+      "id": "fsyn16",
+      "text": "synthetic memory fact 16",
+      "memoryType": "history",
+      "createdAt": 26
+    },
+    {
+      "id": "fsyn17",
+      "text": "synthetic memory fact 17",
+      "memoryType": "history",
+      "createdAt": 27
+    },
+    {
+      "id": "fsyn18",
+      "text": "synthetic memory fact 18",
+      "memoryType": "history",
+      "createdAt": 28
+    },
+    {
+      "id": "fsyn19",
+      "text": "synthetic memory fact 19",
+      "memoryType": "history",
+      "createdAt": 29
+    },
+    {
+      "id": "fsyn20",
+      "text": "synthetic memory fact 20",
+      "memoryType": "history",
+      "createdAt": 30
+    },
+    {
+      "id": "fsyn21",
+      "text": "synthetic memory fact 21",
+      "memoryType": "history",
+      "createdAt": 31
+    },
+    {
+      "id": "fsyn22",
+      "text": "synthetic memory fact 22",
+      "memoryType": "history",
+      "createdAt": 32
+    },
+    {
+      "id": "fsyn23",
+      "text": "synthetic memory fact 23",
+      "memoryType": "history",
+      "createdAt": 33
+    },
+    {
+      "id": "fsyn24",
+      "text": "synthetic memory fact 24",
+      "memoryType": "history",
+      "createdAt": 34
+    },
+    {
+      "id": "fsyn25",
+      "text": "synthetic memory fact 25",
+      "memoryType": "history",
+      "createdAt": 35
+    },
+    {
+      "id": "fsyn26",
+      "text": "synthetic memory fact 26",
+      "memoryType": "history",
+      "createdAt": 36
+    },
+    {
+      "id": "fsyn27",
+      "text": "synthetic memory fact 27",
+      "memoryType": "history",
+      "createdAt": 37
+    },
+    {
+      "id": "fsyn28",
+      "text": "synthetic memory fact 28",
+      "memoryType": "history",
+      "createdAt": 38
+    },
+    {
+      "id": "fsyn29",
+      "text": "synthetic memory fact 29",
+      "memoryType": "history",
+      "createdAt": 39
+    },
+    {
+      "id": "fsyn30",
+      "text": "synthetic memory fact 30",
+      "memoryType": "history",
+      "createdAt": 40
+    },
+    {
+      "id": "fsyn31",
+      "text": "synthetic memory fact 31",
+      "memoryType": "history",
+      "createdAt": 41
+    },
+    {
+      "id": "fsyn32",
+      "text": "synthetic memory fact 32",
+      "memoryType": "history",
+      "createdAt": 42
+    },
+    {
+      "id": "fsyn33",
+      "text": "synthetic memory fact 33",
+      "memoryType": "history",
+      "createdAt": 43
+    },
+    {
+      "id": "fsyn34",
+      "text": "synthetic memory fact 34",
+      "memoryType": "history",
+      "createdAt": 44
+    },
+    {
+      "id": "fsyn35",
+      "text": "synthetic memory fact 35",
+      "memoryType": "history",
+      "createdAt": 45
+    },
+    {
+      "id": "fsyn36",
+      "text": "synthetic memory fact 36",
+      "memoryType": "history",
+      "createdAt": 46
+    },
+    {
+      "id": "fsyn37",
+      "text": "synthetic memory fact 37",
+      "memoryType": "history",
+      "createdAt": 47
+    },
+    {
+      "id": "fsyn38",
+      "text": "synthetic memory fact 38",
+      "memoryType": "history",
+      "createdAt": 48
+    },
+    {
+      "id": "fsyn39",
+      "text": "synthetic memory fact 39",
+      "memoryType": "history",
+      "createdAt": 49
+    },
+    {
+      "id": "fsyn40",
+      "text": "synthetic memory fact 40",
+      "memoryType": "history",
+      "createdAt": 50
+    },
+    {
+      "id": "fsyn41",
+      "text": "synthetic memory fact 41",
+      "memoryType": "history",
+      "createdAt": 51
+    },
+    {
+      "id": "fsyn42",
+      "text": "synthetic memory fact 42",
+      "memoryType": "history",
+      "createdAt": 52
+    },
+    {
+      "id": "fsyn43",
+      "text": "synthetic memory fact 43",
+      "memoryType": "history",
+      "createdAt": 53
+    },
+    {
+      "id": "fsyn44",
+      "text": "synthetic memory fact 44",
+      "memoryType": "history",
+      "createdAt": 54
+    },
+    {
+      "id": "fsyn45",
+      "text": "synthetic memory fact 45",
+      "memoryType": "history",
+      "createdAt": 55
+    },
+    {
+      "id": "fsyn46",
+      "text": "synthetic memory fact 46",
+      "memoryType": "history",
+      "createdAt": 56
+    },
+    {
+      "id": "fsyn47",
+      "text": "synthetic memory fact 47",
+      "memoryType": "history",
+      "createdAt": 57
+    },
+    {
+      "id": "fsyn48",
+      "text": "synthetic memory fact 48",
+      "memoryType": "history",
+      "createdAt": 58
+    },
+    {
+      "id": "fsyn49",
+      "text": "synthetic memory fact 49",
+      "memoryType": "history",
+      "createdAt": 59
+    },
+    {
+      "id": "fsyn50",
+      "text": "synthetic memory fact 50",
+      "memoryType": "history",
+      "createdAt": 60
+    },
+    {
+      "id": "fsyn51",
+      "text": "synthetic memory fact 51",
+      "memoryType": "history",
+      "createdAt": 61
+    },
+    {
+      "id": "fsyn52",
+      "text": "synthetic memory fact 52",
+      "memoryType": "history",
+      "createdAt": 62
+    },
+    {
+      "id": "fsyn53",
+      "text": "synthetic memory fact 53",
+      "memoryType": "history",
+      "createdAt": 63
+    },
+    {
+      "id": "fsyn54",
+      "text": "synthetic memory fact 54",
+      "memoryType": "history",
+      "createdAt": 64
+    },
+    {
+      "id": "fsyn55",
+      "text": "synthetic memory fact 55",
+      "memoryType": "history",
+      "createdAt": 65
+    },
+    {
+      "id": "fsyn56",
+      "text": "synthetic memory fact 56",
+      "memoryType": "history",
+      "createdAt": 66
+    },
+    {
+      "id": "fsyn57",
+      "text": "synthetic memory fact 57",
+      "memoryType": "history",
+      "createdAt": 67
+    },
+    {
+      "id": "fsyn58",
+      "text": "synthetic memory fact 58",
+      "memoryType": "history",
+      "createdAt": 68
+    },
+    {
+      "id": "fsyn59",
+      "text": "synthetic memory fact 59",
+      "memoryType": "history",
+      "createdAt": 69
+    },
+    {
+      "id": "fsyn60",
+      "text": "synthetic memory fact 60",
+      "memoryType": "history",
+      "createdAt": 70
+    },
+    {
+      "id": "fsyn61",
+      "text": "synthetic memory fact 61",
+      "memoryType": "history",
+      "createdAt": 71
+    },
+    {
+      "id": "fsyn62",
+      "text": "synthetic memory fact 62",
+      "memoryType": "history",
+      "createdAt": 72
+    },
+    {
+      "id": "fsyn63",
+      "text": "synthetic memory fact 63",
+      "memoryType": "history",
+      "createdAt": 73
+    },
+    {
+      "id": "fsyn64",
+      "text": "synthetic memory fact 64",
+      "memoryType": "history",
+      "createdAt": 74
+    },
+    {
+      "id": "fsyn65",
+      "text": "synthetic memory fact 65",
+      "memoryType": "history",
+      "createdAt": 75
+    },
+    {
+      "id": "fsyn66",
+      "text": "synthetic memory fact 66",
+      "memoryType": "history",
+      "createdAt": 76
+    },
+    {
+      "id": "fsyn67",
+      "text": "synthetic memory fact 67",
+      "memoryType": "history",
+      "createdAt": 77
+    },
+    {
+      "id": "fsyn68",
+      "text": "synthetic memory fact 68",
+      "memoryType": "history",
+      "createdAt": 78
+    },
+    {
+      "id": "fsyn69",
+      "text": "synthetic memory fact 69",
+      "memoryType": "history",
+      "createdAt": 79
+    },
+    {
+      "id": "fsyn70",
+      "text": "synthetic memory fact 70",
+      "memoryType": "history",
+      "createdAt": 80
+    },
+    {
+      "id": "fsyn71",
+      "text": "synthetic memory fact 71",
+      "memoryType": "history",
+      "createdAt": 81
+    },
+    {
+      "id": "fsyn72",
+      "text": "synthetic memory fact 72",
+      "memoryType": "history",
+      "createdAt": 82
+    },
+    {
+      "id": "fsyn73",
+      "text": "synthetic memory fact 73",
+      "memoryType": "history",
+      "createdAt": 83
+    },
+    {
+      "id": "fsyn74",
+      "text": "synthetic memory fact 74",
+      "memoryType": "history",
+      "createdAt": 84
+    },
+    {
+      "id": "fsyn75",
+      "text": "synthetic memory fact 75",
+      "memoryType": "history",
+      "createdAt": 85
+    },
+    {
+      "id": "fsyn76",
+      "text": "synthetic memory fact 76",
+      "memoryType": "history",
+      "createdAt": 86
+    },
+    {
+      "id": "fsyn77",
+      "text": "synthetic memory fact 77",
+      "memoryType": "history",
+      "createdAt": 87
+    },
+    {
+      "id": "fsyn78",
+      "text": "synthetic memory fact 78",
+      "memoryType": "history",
+      "createdAt": 88
+    },
+    {
+      "id": "fsyn79",
+      "text": "synthetic memory fact 79",
+      "memoryType": "history",
+      "createdAt": 89
+    },
+    {
+      "id": "fsyn80",
+      "text": "synthetic memory fact 80",
+      "memoryType": "history",
+      "createdAt": 90
+    },
+    {
+      "id": "fsyn81",
+      "text": "synthetic memory fact 81",
+      "memoryType": "history",
+      "createdAt": 91
+    },
+    {
+      "id": "fsyn82",
+      "text": "synthetic memory fact 82",
+      "memoryType": "history",
+      "createdAt": 92
+    },
+    {
+      "id": "fsyn83",
+      "text": "synthetic memory fact 83",
+      "memoryType": "history",
+      "createdAt": 93
+    },
+    {
+      "id": "fsyn84",
+      "text": "synthetic memory fact 84",
+      "memoryType": "history",
+      "createdAt": 94
+    },
+    {
+      "id": "fsyn85",
+      "text": "synthetic memory fact 85",
+      "memoryType": "history",
+      "createdAt": 95
+    },
+    {
+      "id": "fsyn86",
+      "text": "synthetic memory fact 86",
+      "memoryType": "history",
+      "createdAt": 96
+    },
+    {
+      "id": "fsyn87",
+      "text": "synthetic memory fact 87",
+      "memoryType": "history",
+      "createdAt": 97
+    },
+    {
+      "id": "fsyn88",
+      "text": "synthetic memory fact 88",
+      "memoryType": "history",
+      "createdAt": 98
+    },
+    {
+      "id": "fsyn89",
+      "text": "synthetic memory fact 89",
+      "memoryType": "history",
+      "createdAt": 99
+    },
+    {
+      "id": "fsyn90",
+      "text": "synthetic memory fact 90",
+      "memoryType": "history",
+      "createdAt": 100
+    },
+    {
+      "id": "fsyn91",
+      "text": "synthetic memory fact 91",
+      "memoryType": "history",
+      "createdAt": 101
+    },
+    {
+      "id": "fsyn92",
+      "text": "synthetic memory fact 92",
+      "memoryType": "history",
+      "createdAt": 102
+    },
+    {
+      "id": "fsyn93",
+      "text": "synthetic memory fact 93",
+      "memoryType": "history",
+      "createdAt": 103
+    },
+    {
+      "id": "fsyn94",
+      "text": "synthetic memory fact 94",
+      "memoryType": "history",
+      "createdAt": 104
+    },
+    {
+      "id": "fsyn95",
+      "text": "synthetic memory fact 95",
+      "memoryType": "history",
+      "createdAt": 105
+    },
+    {
+      "id": "fsyn96",
+      "text": "synthetic memory fact 96",
+      "memoryType": "history",
+      "createdAt": 106
+    },
+    {
+      "id": "fsyn97",
+      "text": "synthetic memory fact 97",
+      "memoryType": "history",
+      "createdAt": 107
+    },
+    {
+      "id": "fsyn98",
+      "text": "synthetic memory fact 98",
+      "memoryType": "history",
+      "createdAt": 108
+    },
+    {
+      "id": "fsyn99",
+      "text": "synthetic memory fact 99",
+      "memoryType": "history",
+      "createdAt": 109
+    },
+    {
+      "id": "fsyn100",
+      "text": "synthetic memory fact 100",
+      "memoryType": "history",
+      "createdAt": 110
+    },
+    {
+      "id": "fsyn101",
+      "text": "synthetic memory fact 101",
+      "memoryType": "history",
+      "createdAt": 111
+    },
+    {
+      "id": "fsyn102",
+      "text": "synthetic memory fact 102",
+      "memoryType": "history",
+      "createdAt": 112
+    },
+    {
+      "id": "fsyn103",
+      "text": "synthetic memory fact 103",
+      "memoryType": "history",
+      "createdAt": 113
+    },
+    {
+      "id": "fsyn104",
+      "text": "synthetic memory fact 104",
+      "memoryType": "history",
+      "createdAt": 114
+    },
+    {
+      "id": "fsyn105",
+      "text": "synthetic memory fact 105",
+      "memoryType": "history",
+      "createdAt": 115
+    },
+    {
+      "id": "fsyn106",
+      "text": "synthetic memory fact 106",
+      "memoryType": "history",
+      "createdAt": 116
+    },
+    {
+      "id": "fsyn107",
+      "text": "synthetic memory fact 107",
+      "memoryType": "history",
+      "createdAt": 117
+    },
+    {
+      "id": "fsyn108",
+      "text": "synthetic memory fact 108",
+      "memoryType": "history",
+      "createdAt": 118
+    },
+    {
+      "id": "fsyn109",
+      "text": "synthetic memory fact 109",
+      "memoryType": "history",
+      "createdAt": 119
+    },
+    {
+      "id": "fsyn110",
+      "text": "synthetic memory fact 110",
+      "memoryType": "history",
+      "createdAt": 120
+    },
+    {
+      "id": "fsyn111",
+      "text": "synthetic memory fact 111",
+      "memoryType": "history",
+      "createdAt": 121
+    },
+    {
+      "id": "fsyn112",
+      "text": "synthetic memory fact 112",
+      "memoryType": "history",
+      "createdAt": 122
+    },
+    {
+      "id": "fsyn113",
+      "text": "synthetic memory fact 113",
+      "memoryType": "history",
+      "createdAt": 123
+    },
+    {
+      "id": "fsyn114",
+      "text": "synthetic memory fact 114",
+      "memoryType": "history",
+      "createdAt": 124
+    },
+    {
+      "id": "fsyn115",
+      "text": "synthetic memory fact 115",
+      "memoryType": "history",
+      "createdAt": 125
+    },
+    {
+      "id": "fsyn116",
+      "text": "synthetic memory fact 116",
+      "memoryType": "history",
+      "createdAt": 126
+    },
+    {
+      "id": "fsyn117",
+      "text": "synthetic memory fact 117",
+      "memoryType": "history",
+      "createdAt": 127
+    },
+    {
+      "id": "fsyn118",
+      "text": "synthetic memory fact 118",
+      "memoryType": "history",
+      "createdAt": 128
+    },
+    {
+      "id": "fsyn119",
+      "text": "synthetic memory fact 119",
+      "memoryType": "history",
+      "createdAt": 129
+    },
+    {
+      "id": "fsyn120",
+      "text": "synthetic memory fact 120",
+      "memoryType": "history",
+      "createdAt": 130
+    },
+    {
+      "id": "fsyn121",
+      "text": "synthetic memory fact 121",
+      "memoryType": "history",
+      "createdAt": 131
+    },
+    {
+      "id": "fsyn122",
+      "text": "synthetic memory fact 122",
+      "memoryType": "history",
+      "createdAt": 132
+    },
+    {
+      "id": "fsyn123",
+      "text": "synthetic memory fact 123",
+      "memoryType": "history",
+      "createdAt": 133
+    },
+    {
+      "id": "fsyn124",
+      "text": "synthetic memory fact 124",
+      "memoryType": "history",
+      "createdAt": 134
+    },
+    {
+      "id": "fsyn125",
+      "text": "synthetic memory fact 125",
+      "memoryType": "history",
+      "createdAt": 135
+    },
+    {
+      "id": "fsyn126",
+      "text": "synthetic memory fact 126",
+      "memoryType": "history",
+      "createdAt": 136
+    },
+    {
+      "id": "fsyn127",
+      "text": "synthetic memory fact 127",
+      "memoryType": "history",
+      "createdAt": 137
+    },
+    {
+      "id": "fsyn128",
+      "text": "synthetic memory fact 128",
+      "memoryType": "history",
+      "createdAt": 138
+    },
+    {
+      "id": "fsyn129",
+      "text": "synthetic memory fact 129",
+      "memoryType": "history",
+      "createdAt": 139
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "subjects": {
+    "youtube": {
+      "label": "YouTube",
+      "aliases": [
+        "youtube",
+        "price tag"
+      ]
+    },
+    "jarvis": {
+      "label": "Jarvis",
+      "aliases": [
+        "jarvis repo",
+        "sidecar"
+      ]
+    }
+  },
+  "entries": {
+    "fact:fsyn1": {
+      "kind": "fact",
+      "id": "fsyn1",
+      "keywords": [
+        "youtube"
+      ],
+      "context": "Price Tag upload status",
+      "memoryType": "history"
+    },
+    "skill:demo": {
+      "kind": "skill",
+      "id": "demo",
+      "keywords": [
+        "jarvis"
+      ],
+      "context": "demo skill",
+      "paths": [
+        "C:/lab/jbuz/jarvis/showcase/tauri/sidecar"
+      ],
+      "project": "jarvis",
+      "howToSummary": "demo only"
+    }
+  }
+}

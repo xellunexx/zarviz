@@ -1,0 +1,20 @@
+{"id":"h01","lang":"en","src":"voice","text":"did the youtube video go live","expect":["youtube"],"ok":[]}
+{"id":"h02","lang":"en","src":"voice","text":"how many shorts did we render this week","expect":["shorts"],"ok":["youtube"]}
+{"id":"h03","lang":"bg","src":"voice","text":"кажи ми статуса на агентите","expect":["agents"],"ok":["status"]}
+{"id":"h04","lang":"bg","src":"voice","text":"отвори гмейл","expect":["outreach"],"ok":[]}
+{"id":"h05","lang":"en","src":"voice","text":"what's the weather like","expect":[],"ok":[]}
+{"id":"h06","lang":"bg","src":"voice","text":"колко е часът","expect":[],"ok":[]}
+{"id":"h07","lang":"en","src":"voice","text":"tell devin to stop","expect":["devin"],"ok":["agents"]}
+{"id":"h08","lang":"en","src":"voice","text":"open the erp staff page","expect":["erp"],"ok":[]}
+{"id":"h09","lang":"en","src":"typed","text":"push the ghostfaceos branch","expect":["ghostfaceos"],"ok":["git"]}
+{"id":"h10","lang":"en","src":"voice","text":"is the apex rig still running","expect":["apex"],"ok":[]}
+{"id":"h11","lang":"bg","src":"voice","text":"пусни бакъпа на сървъра","expect":["server"],"ok":[]}
+{"id":"h12","lang":"en","src":"voice","text":"paste it from the clipboard","expect":["clipboard"],"ok":[]}
+{"id":"h13","lang":"en","src":"voice","text":"what's my bounty balance","expect":["bounty"],"ok":[]}
+{"id":"h14","lang":"en","src":"voice","text":"nice work","expect":[],"ok":[]}
+{"id":"h15","lang":"en","src":"voice","text":"read me this","window":"README.md - docautomate - Visual Studio Code","expect":["docautomate"],"ok":[]}
+{"id":"h16","lang":"en","src":"voice","text":"what am I looking at","window":"Devin - Google Chrome","expect":[],"ok":["devin","chrome"]}
+{"id":"h17","lang":"bg","src":"voice","text":"затвори хрома","expect":["chrome"],"ok":[]}
+{"id":"h18","lang":"en","src":"voice","text":"rewrite the outreach email to the gym","expect":["outreach"],"ok":[]}
+{"id":"h19","lang":"en","src":"voice","text":"the claude-code session crashed","expect":["claude-code"],"ok":[]}
+{"id":"h20","lang":"bg","src":"voice","text":"направи нов промпт за дизайна","expect":["prompts"],"ok":["design"]}
