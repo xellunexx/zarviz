@@ -1,0 +1,94 @@
+// P0 context-layer Core assembly. Pure and deterministic: it selects only facts the operator already confirmed.
+// Identity, pinned rules and open commitment ids are never budget-trimmed.
+import { normalizeWordsText } from './textnorm.mjs';
+
+// Narrow identity phrases, not generic uses of "answer", "language", "tone", "formal", "nickname" or "never say".
+// Legacy production facts often have no memoryType, so missing metadata qualifies only for explicit naming/addressing.
+const PERSON_RE = /(?:\bcall\s+(?:him|her|them|me|the\s+user|the\s+operator)\b|\b(?:is|wants\s+to\s+be|be)\s+called\b|\baddress(?:ed)?\s+(?:him|her|them|me|as)\b|\b(?:my|his|her|their)\s+name\s+is\b|\b\w+\s+s\s+name\s+is\b|\b(?:my|user|operator)\s+nickname\b|\bnever\s+(?:call|say|address)\s+(?:me|him|her|them|the\s+user|the\s+operator)\b|\bnever\s+(?:sir|madam)\b)/iu;
+const STYLE_RE = /(?:\bspeaks?\s+(?:english|bulgarian)\b|\b(?:answer|reply|respond|speak|write)\s+in\s+(?:the\s+)?(?:english|bulgarian|language)\b|\btone\s+(?:of\s+voice|to\s+use|in\s+answers?)\b|\bformal\s+(?:tone|language|address)\b|\breply\s+style\b|\bshort\s+plain\s+answers?\b|\banswers?\s+(?:briefly|concisely|shortly)\b|\bwithout\s+filler\b)/iu;
+const IDENTITY_RE = new RegExp(`(?:${PERSON_RE.source}|${STYLE_RE.source})`, 'iu');
+const EXPLICIT_IDENTITY_RE = new RegExp(`(?:${PERSON_RE.source})`, 'iu');
+
+export function isIdentityFact(fact = {}) {
+  if (fact.identity === false) return false;
+  if (fact.identity === true) return true;
+  const type = String(fact.memoryType ?? (fact.rule === true ? 'rule' : '')).toLowerCase();
+  if (type && !['preference', 'rule'].includes(type)) return false;
+  const folded = normalizeWordsText(fact.text ?? '');
+  const raw = String(fact.text ?? '').toLowerCase();
+  if (type) return IDENTITY_RE.test(folded) || IDENTITY_RE.test(raw);
+  return EXPLICIT_IDENTITY_RE.test(folded) || EXPLICIT_IDENTITY_RE.test(raw);
+}
+
+export function markIdentityFacts(facts = []) {
+  // Tri-state: true/false are explicit or classified positives/operator exclusions; absence means "not determined",
+  // so improved future metadata can reclassify legacy facts instead of being frozen by an accidental false.
+  return facts.map((f) => {
+    if (f?.identity === false || f?.identity === true) return { ...f };
+    return isIdentityFact(f) ? { ...f, identity: true } : { ...f };
+  });
+}
+
+export function estTokens(text = '') {
+  const s = String(text);
+  const cyr = (s.match(/[\u0400-\u04ff]/g) ?? []).length;
+  return Math.ceil((s.length - cyr) / 3.6 + cyr / 2.4);
+}
+
+const cleanRow = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+const clip = (text, n) => {
+  const t = cleanRow(text);
+  return t.length > n ? `${t.slice(0, Math.max(0, n - 1))}…` : t;
+};
+
+/** Core layer: identity first, every rule verbatim, then every open commitment id. The budget may compress
+ *  commitment rows (60 then 32 chars) but may never omit identity, a rule, or a commitment id. Callers may pass
+ *  the existing fully rendered commitment rows so P0 does not lose due dates, repeat labels or reminder detail. */
+export function assembleCore({ facts = [], commitments = [], commitmentRows = null, budgetTokens = 2400, now = Date.now() } = {}) {
+  const marked = markIdentityFacts(facts);
+  const identity = marked.filter((f) => f.identity === true);
+  const identityIdSet = new Set(identity.map((f) => f.id));
+  const rules = marked.filter((f) => f.rule === true);
+  const ruleRows = rules.filter((f) => !identityIdSet.has(f.id));
+  const open = (commitments ?? []).filter((c) => !c.status || c.status === 'open');
+  let rowChars = Infinity;
+
+  const generatedRows = () => {
+    const ordered = open.slice().sort((a, b) => ((a.due ?? Infinity) - (b.due ?? Infinity)) || ((a.createdAt ?? 0) - (b.createdAt ?? 0)));
+    return ordered.map((c) => {
+      const overdue = c.due != null && c.due < now ? ' OVERDUE' : '';
+      return `- ${c.id}:${overdue ? `${overdue}:` : ''} ${cleanRow(c.text)}${c.repeat ? ` [repeats ${c.repeat}]` : ''}`;
+    });
+  };
+  const rows = Array.isArray(commitmentRows) && commitmentRows.length ? commitmentRows.map(cleanRow) : generatedRows();
+
+  const render = () => {
+    const lines = [];
+    if (identity.length) {
+      lines.push('Core identity (always current; never trimmed):');
+      for (const f of identity) lines.push(`- ${f.id}: ${cleanRow(f.text)}`);
+    }
+    if (ruleRows.length) {
+      lines.push('Standing rules (always current; verbatim):');
+      for (const f of ruleRows) lines.push(`- ${f.id}: ${cleanRow(f.text)}`);
+    }
+    if (open.length) {
+      lines.push('Open commitments (ids always present):');
+      for (const row of rows) lines.push(clip(row, rowChars));
+    }
+    return lines.join('\n');
+  };
+
+  let text = render();
+  if (estTokens(text) > budgetTokens) { rowChars = 60; text = render(); }
+  if (estTokens(text) > budgetTokens) { rowChars = 32; text = render(); }
+  return {
+    text,
+    identityIds: identity.map((f) => f.id),
+    ruleIds: rules.map((f) => f.id),
+    commitmentIds: open.map((c) => c.id),
+    chars: text.length,
+    tokens: estTokens(text),
+    over: estTokens(text) > budgetTokens,
+  };
+}

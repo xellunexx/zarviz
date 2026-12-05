@@ -1,0 +1,65 @@
+{"id":"t01","lang":"en","src":"typed","text":"hello","expect":[],"ok":[]}
+{"id":"t02","lang":"en","src":"voice","text":"thanks Jarvis","expect":[],"ok":[]}
+{"id":"t03","lang":"en","src":"voice","text":"Good morning Jarvis","expect":[],"ok":[]}
+{"id":"t04","lang":"bg","src":"voice","text":"добро утро","expect":[],"ok":[]}
+{"id":"t05","lang":"bg","src":"voice","text":"благодаря, това е всичко","expect":[],"ok":[]}
+{"id":"t06","lang":"en","src":"typed","text":"youtube Price Tag status","expect":["youtube","price-tag"],"ok":["status"]}
+{"id":"t07","lang":"en","src":"voice","text":"Hey Jarvis, what is the Price Tag status?","expect":["price-tag","youtube"],"ok":["status"]}
+{"id":"t08","lang":"en","src":"voice","text":"upload the neutron star short to the ognyan channel and make it public","expect":["youtube","shorts"],"ok":[]}
+{"id":"t09","lang":"bg","src":"voice","text":"качи шортса в ютюб","expect":["youtube","shorts"],"ok":[]}
+{"id":"t10","lang":"bg","src":"voice","text":"колко агенти работят в момента","expect":["agents"],"ok":[]}
+{"id":"t11","lang":"en","src":"voice","text":"what are the agents doing","expect":["agents"],"ok":[]}
+{"id":"t12","lang":"en","src":"voice","text":"is devin still running on the kmr lane","expect":["devin"],"ok":["agents"]}
+{"id":"t13","lang":"en","src":"typed","text":"open the docautomate project","expect":["docautomate"],"ok":[]}
+{"id":"t14","lang":"en","src":"voice","text":"doc automate tests failed again","expect":["docautomate"],"ok":[]}
+{"id":"t15","lang":"en","src":"voice","text":"check the server gate for tenderops","expect":["server"],"ok":["erp"]}
+{"id":"t16","lang":"en","src":"voice","text":"send the outreach emails in gmail","expect":["outreach"],"ok":[]}
+{"id":"t17","lang":"bg","src":"voice","text":"провери пощата в gmail","expect":["outreach"],"ok":[]}
+{"id":"t18","lang":"en","src":"voice","text":"copy that to the clipboard","expect":["clipboard"],"ok":[]}
+{"id":"t19","lang":"en","src":"voice","text":"run it in powershell","expect":["powershell"],"ok":["shell"]}
+{"id":"t20","lang":"en","src":"typed","text":"git status on the jarvis repo","expect":["git","jarvis"],"ok":["status"]}
+{"id":"t21","lang":"en","src":"voice","text":"what's the status","expect":[],"ok":["status"]}
+{"id":"t22","lang":"en","src":"voice","text":"review the design","expect":[],"ok":["review","design"]}
+{"id":"t23","lang":"en","src":"voice","text":"Jarvis, remember the memory layer design","expect":["memory"],"ok":["design","jarvis"]}
+{"id":"t24","lang":"en","src":"voice","text":"what did we decide about the apex fleet last time","expect":["apex"],"ok":[],"deep":true}
+{"id":"t25","lang":"en","src":"typed","text":"APEX 2027 fleet status","expect":["apex"],"ok":["status"]}
+{"id":"t26","lang":"en","src":"voice","text":"how is the bounty going","expect":["bounty"],"ok":[]}
+{"id":"t27","lang":"en","src":"voice","text":"close out the day","expect":["closeout"],"ok":[]}
+{"id":"t28","lang":"en","src":"voice","text":"xel wants the new thumbnails","expect":["xelz"],"ok":["youtube","design"]}
+{"id":"t29","lang":"en","src":"voice","text":"ghost face os build failed","expect":["ghostfaceos"],"ok":[]}
+{"id":"t30","lang":"en","src":"voice","text":"the project map is stale","expect":["projectmap"],"ok":[]}
+{"id":"t31","lang":"en","src":"voice","text":"use claude code for this","expect":["claude-code"],"ok":[]}
+{"id":"t32","lang":"bg","src":"voice","text":"пусни клод код","expect":["claude-code"],"ok":[]}
+{"id":"t33","lang":"bg","src":"voice","text":"какво прави девин","expect":["devin"],"ok":["agents"]}
+{"id":"t34","lang":"bg","src":"voice","text":"джарвис, какво става","expect":[],"ok":[]}
+{"id":"t35","lang":"bg-latin","src":"typed","text":"obnovi erp-a","expect":["erp"],"ok":[]}
+{"id":"t36","lang":"en","src":"typed","text":"ERP lifecycle for staff","expect":["erp"],"ok":[]}
+{"id":"t37","lang":"en","src":"voice","text":"schedule a job every morning","expect":["jobs"],"ok":[]}
+{"id":"t38","lang":"en","src":"voice","text":"the cron jobs are paused","expect":["jobs"],"ok":[]}
+{"id":"t39","lang":"en","src":"voice","text":"write a prompt for the agent","expect":["prompts","agents"],"ok":[]}
+{"id":"t40","lang":"en","src":"voice","text":"chrome keeps crashing","expect":["chrome"],"ok":[]}
+{"id":"t41","lang":"en","src":"voice","text":"windows update broke the mic","expect":[],"ok":["windows"]}
+{"id":"t42","lang":"en","src":"voice","text":"shell quoting is wrong again","expect":["shell"],"ok":[]}
+{"id":"t43","lang":"en","src":"voice","text":"orchestrate the lanes overnight","expect":["orchestration"],"ok":["agents"]}
+{"id":"t44","lang":"en","src":"voice","text":"what's this","window":"Price Tag | YouTube Studio - Google Chrome","expect":["youtube"],"ok":["price-tag","chrome"]}
+{"id":"t45","lang":"en","src":"voice","text":"fix this","window":"knowledge.mjs - jarvis - Visual Studio Code","expect":["jarvis"],"ok":[]}
+{"id":"t46","lang":"en","src":"voice","text":"summarize this page","window":"Inbox - Gmail - Google Chrome","expect":[],"ok":["outreach"]}
+{"id":"t47","lang":"en","src":"voice","text":"hmm","expect":[],"ok":[]}
+{"id":"t48","lang":"en","src":"voice","text":"what's on my list today","expect":[],"ok":[]}
+{"id":"t49","lang":"en","src":"voice","text":"the youtube shorts pipeline in the apex fleet","expect":["youtube","shorts","apex"],"ok":[]}
+{"id":"t50","lang":"en","src":"voice","text":"devin cli tokens","expect":["devin","cli"],"ok":[]}
+{"id":"t51","lang":"bg","src":"voice","text":"използвай повършел","expect":["powershell"],"ok":["shell"]}
+{"id":"t52","lang":"bg","src":"voice","text":"гит пуш","expect":["git"],"ok":[]}
+{"id":"t53","lang":"en","src":"voice","text":"prompts library cleanup","expect":["prompts"],"ok":[]}
+{"id":"t54","lang":"en","src":"voice","text":"remind me to call mum at 6","expect":[],"ok":[]}
+{"id":"t55","lang":"en","src":"voice","text":"status of the shorts renders","expect":["shorts"],"ok":["youtube","status"]}
+{"id":"t56","lang":"en","src":"voice","text":"the bounty cost ledger","expect":["bounty"],"ok":[]}
+{"id":"t57","lang":"en","src":"voice","text":"agent ops dashboard","expect":["agents"],"ok":[]}
+{"id":"t58","lang":"bg","src":"voice","text":"докаутомейт пак гърми","expect":["docautomate"],"ok":[]}
+{"id":"t59","lang":"bg","src":"voice","text":"какво решихме за апекс миналия път","expect":["apex"],"ok":[],"deep":true}
+{"id":"t60","lang":"en","src":"voice","text":"I'll do the ERP invoices tomorrow","expect":["erp"],"ok":[]}
+{"id":"s1a","lang":"en","src":"voice","seq":"s1","text":"check today's youtube upload","expect":["youtube"],"ok":[]}
+{"id":"s1b","lang":"en","src":"voice","seq":"s1","text":"make it public","expect":["youtube"],"ok":[]}
+{"id":"s1c","lang":"en","src":"voice","seq":"s1","text":"thanks","expect":[],"ok":["youtube"]}
+{"id":"s2a","lang":"bg","src":"voice","seq":"s2","text":"как е докаутомейт","expect":["docautomate"],"ok":[]}
+{"id":"s2b","lang":"bg","src":"voice","seq":"s2","text":"пусни тестовете пак","expect":["docautomate"],"ok":[]}

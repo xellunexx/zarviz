@@ -178,3 +178,13 @@ assert.match(side, /Built-in tools win: draw\/diagram\/show\/mark requests use d
 assert.match(side, /use_skill returns the whole skill: never read its SKILL\.md again with read_file/, 'no second read of a skill');
 assert.match(tools, /This is the whole skill: don\\?'t read its SKILL\.md with read_file\./, 'use_skill says it returns everything');
 console.log('prompt rules for sends and skills ok');
+
+// CTX P0 wiring regressions: recall keywords come from the operator's raw words, not stamped app notes (B5),
+// and the new Core layer is inert unless config.ctxLayers is exactly "on".
+assert.match(side, /turnProvenance\.set\(provenanceKey\(content\), config\.ctxLayers === 'on' \? \{ byVoice, rawText: text \} : \{ byVoice \}\)/, 'raw words are recorded before stamps and notes only when ctx layers are on');
+assert.match(side, /livePrompt\(sourceMeta\?\.rawText \?\? textOf\(clean\)\)/, 'memory recall uses raw words when provenance knows them');
+assert.match(side, /const ctxOn = config\.ctxLayers === 'on';/, 'ctx layers are explicitly opt-in');
+assert.match(side, /assembleCore\(\{ facts: layeredFacts, commitments: openCommitments\(\), commitmentRows: openText \? openText\.split\('\\n'\) : \[\] \}\)/, 'Core assembles confirmed facts and open commitments with their existing detailed rows');
+assert.match(side, /const live = config\.ctxLayers === 'on'\s*\n\s*\? livePrompt\(sourceMeta\?\.rawText \?\? textOf\(clean\)\)\s*\n\s*: livePrompt\(textOf\(clean\)\)/, 'off-path recall uses the stamped text exactly as 5c761a9 did');
+assert.match(side, /const persistedMeta = \{ \.\.\.meta \};\s*\n\s*delete persistedMeta\.rawText;\s*\n\s*session\.provenance\[key\] = persistedMeta;/, 'raw words are never written into persisted provenance');
+console.log('prompt ctx wiring tests: passed');

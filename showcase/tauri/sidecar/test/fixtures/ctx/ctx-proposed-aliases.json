@@ -1,0 +1,15 @@
+{
+  "_note": "Proposed subject aliases. None of these is live: each would reach knowledge-index.json only through ochak's confirm card (review queue kind 'alias'). Grouped by subject key from the KMR migration index.",
+  "youtube": ["ютюб", "ютуб", "youtube studio"],
+  "shorts": ["шорт", "шортс"],
+  "agents": ["agentops", "agent ops", "lane", "lanes"],
+  "jarvis": ["jarvis repo", "jarvis code", "jarvis sidecar", "jarvis install", "jarvis build", "sidecar", "sidekick", "jbuz"],
+  "outreach": ["поща", "имейл", "email", "emails"],
+  "memory": ["memory layer", "context layer", "second brain"],
+  "server": ["tenderops", "server gate"],
+  "jobs": ["cron", "scheduled job"],
+  "closeout": ["close out", "приключи деня"],
+  "docautomate": ["докаутомейт"],
+  "erp": ["ерп"],
+  "apex": ["апекс", "apex fleet"]
+}

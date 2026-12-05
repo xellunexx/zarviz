@@ -2,6 +2,7 @@
 // Writes are atomic (temp file, fsync, rename) and serialised per file, files are private (0600),
 // and a file that fails to parse is kept aside as *.corrupt-<time> instead of being overwritten.
 import { dataPaths, jarvisDir } from './datadir.mjs';
+import { canonicalTextKey, unicodeWords } from './textnorm.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -494,9 +495,9 @@ export const listFacts = () => loadMemory().facts.slice();
  *  rule: pinned operator rule, sent on every turn rather than competing for relevance. */
 export async function addFact(text, { rule = false } = {}) {
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
-  const key = t.toLowerCase().replace(/[^a-z0-9 ]/g, '');
+  const key = canonicalTextKey(t);
   const facts = loadMemory().facts;
-  const same = facts.find((f) => f.text.toLowerCase().replace(/[^a-z0-9 ]/g, '') === key);
+  const same = facts.find((f) => canonicalTextKey(f.text) === key);
   if (same) { same.updatedAt = Date.now(); if (rule) same.rule = true; await saveMemory(); return same; }
   const f = { id: newId('f'), text: t, createdAt: Date.now(), ...(rule ? { rule: true } : {}) };
   facts.push(f);
@@ -525,7 +526,7 @@ export async function unpinRule(id) {
 // Picks which facts go into the prompt: pinned rules always, then the newest few ordinary facts, then the ones
 // that share words with what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
 const STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '));
-const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
+const words = (t) => unicodeWords(t, { stop: STOP });
 // The canonical base memory selection. Kept as a pure helper so keyword assembly uses the exact same algorithm
 // rather than a reimplementation; pickFacts remains the store-backed public form.
 export function selectFacts(facts, context = '', limit = 40) {

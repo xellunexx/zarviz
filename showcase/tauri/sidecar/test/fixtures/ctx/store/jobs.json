@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "j1",
+      "title": "Price Tag short",
+      "brief": "Upload the short",
+      "type": "researcher",
+      "due": null,
+      "repeat": "daily",
+      "createdAt": 1,
+      "runs": 0
+    }
+  ]
+}
