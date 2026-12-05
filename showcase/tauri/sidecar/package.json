@@ -14,6 +14,7 @@
   },
   "scripts": {
     "build": "./bundle.sh",
+    "codemap": "node codemap.mjs build",
     "test": "node test/run.mjs",
     "test:live": "node bench/memory.mjs",
     "coverage": "c8 --all --src . --exclude \"test/**\" --exclude \"bench/**\" --exclude \"node_modules/**\" --exclude \"beats/**\" --exclude \"dist/**\" --reporter=text-summary --reporter=json-summary node test/run.mjs"
