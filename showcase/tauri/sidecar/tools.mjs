@@ -1705,15 +1705,15 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       // Saved the moment they ask, on every model: the memory pass (brain.mjs) also learns facts in the background,
       // but "remember this" mustn't wait for it.
       name: 'remember_fact',
-      description: `Save a lasting fact about ${userName} for every future conversation: when they ask you to remember something, or tell you something lasting (who they are, the people they mention and who those are, their projects, apps and tools, their preferences and how they like to work). text: one short sentence naming ${userName}, under 200 characters. replaces: the id of a saved fact this one changes (ids are in the memory section of the <live-state> block). One call per fact. Not for reminders or to-dos (remember_commitment), how to do something (save_skill), or secrets: passwords, keys, codes, card and account numbers are never kept.`,
-      parameters: z.object({ text: z.string().max(400), replaces: z.string().max(40).optional() }),
-      execute: async ({ text, replaces }) => {
+      description: `Save a lasting fact about ${userName} for every future conversation: when they ask you to remember something, or tell you something lasting (who they are, the people they mention and who those are, their projects, apps and tools, their preferences and how they like to work). text: one short sentence naming ${userName}, under 200 characters. replaces: the id of a saved fact this one changes (ids are in the memory section of the <live-state> block). rule: true only when they say "rule" or "as a rule"; rules are pinned and loaded on every turn. One call per fact. Not for reminders or to-dos (remember_commitment), how to do something (save_skill), or secrets: passwords, keys, codes, card and account numbers are never kept.`,
+      parameters: z.object({ text: z.string().max(400), replaces: z.string().max(40).optional(), rule: z.boolean().optional() }),
+      execute: async ({ text, replaces, rule }) => {
         const t = cleanFact(text);
         if (!t) throw new Error('Not saved: a fact is one sentence of 3 to 240 characters, and never a password, key, code, card or account number.');
         const old = replaces ? await forgetFact(replaces) : null;
-        const f = await addFact(t);
+        const f = await addFact(t, { rule: rule === true });
         onFacts([f]);
-        return `Saved ${f.id}${old ? ` in place of ${replaces}` : ''}: ${f.text}`;
+        return `Saved ${f.id}${old ? ` in place of ${replaces}` : ''}${rule === true ? ' as a rule' : ''}: ${f.text}`;
       },
     },
     {
@@ -1838,7 +1838,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       },
     }, {
       name: 'save_skill',
-      description: `Save how to do something as a skill, so next time you can follow it: when ${userName} says "remember how to do this" (or "save that as a skill"), or when a skill you used had a step that was wrong or missing (save it again under the same name, corrected). name: 2 to 5 words; the same name replaces that skill. description: one line saying when to use it. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details.`,
+      description: `Save how to do something as a skill, so next time you can follow it: when ${userName} says "remember how to do this" (or "save that as a skill"), or when a skill you used had a step that was wrong or missing (save it again under the same name, corrected). name: 2 to 5 words; the same name replaces that skill. description: one line saying when to use it. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details. Recurring work ("every time", "every day", "repo hygiene") is never a skill: use schedule_job when it has a time, or remember_fact as a rule when it is a standing instruction.`,
       parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), steps: z.string().min(1).max(6000) }),
       execute: async (args) => {
         const s = await saveSkill(args);

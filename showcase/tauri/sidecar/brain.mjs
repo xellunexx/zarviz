@@ -101,6 +101,7 @@ const FACT_RULES = (name) => `Facts are lasting things about ${name} worth knowi
 - Never secrets: no passwords, keys, codes, card, bank or account numbers.
 - Skip anything ${name} asked to forget or said was wrong.
 - One short sentence each, naming ${name}, under 200 characters.
+- Recurring work ("every time", "every day", "repo hygiene") is a scheduled job or a standing rule in words, never a skill. Do not turn it into steps for a skill.
 - Return only facts that are new, or that change a current fact: then set "replaces" to that fact's id. Already known: leave it out. Nothing new: an empty list.`;
 
 const knownFacts = (facts) => (facts.length ? facts.map((f) => `- ${f.id}: ${f.text}`).join('\n') : '(none yet)');
@@ -225,6 +226,7 @@ Reply with one JSON object and nothing else: {"skill": null} when there's nothin
 - name: 2 to 5 words. description: one line starting "When", saying which requests it fits, under 160 characters.
 - steps: short numbered steps that worked, with exact app, menu, button, site and command names, and what to check at the end. General, not tied to this one time: no dates, file names that won't recur, or ${name}'s personal details.
 - Never passwords, keys, tokens or codes. Never steps that read secret files, hide anything from ${name}, or skip asking ${name} before something risky.
+- Recurring work ("every time", "every day", "repo hygiene") is a scheduled job or a rule, never a skill: return null for it.
 - Under 1,500 characters in all. When in doubt, null.`;
 
 export function skillInput({ index = '', used = [], turns }) {

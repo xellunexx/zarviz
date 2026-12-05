@@ -449,13 +449,38 @@
   // ---------------------------------------------------------------- Memory
   // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
   function memory() {
-    const on = ui.mtab === 'commits' || ui.mtab === 'sinks' ? ui.mtab : 'facts';
+    const on = ['commits', 'sinks', 'rules', 'review'].includes(ui.mtab) ? ui.mtab : 'facts';
     return [
       el('div', { className: 'mhead' },
-        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['commits', 'Commitments'], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
+        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['rules', 'Rules'], ['review', `Review${(state.reviewQueue ?? []).length ? ` (${(state.reviewQueue ?? []).length})` : ''}`], ['commits', 'Commitments'], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
-      ...(on === 'commits' ? commitList() : on === 'sinks' ? sinkList() : factList()),
+      ...(on === 'commits' ? commitList() : on === 'sinks' ? sinkList() : on === 'rules' ? ruleList() : on === 'review' ? reviewList() : factList()),
     ];
+  }
+  // Pinned rules: loaded on every turn. Unpin makes one an ordinary fact; Forget deletes it.
+  function ruleList() {
+    const list = state.rules ?? [], st = state.ruleStatus ?? {};
+    const { box, nav } = paged('rules', list, (x) => el('li', { className: 'item mem' },
+      el('span', { className: 'text', dir: 'auto', textContent: x.text, title: x.text }),
+      el('span', { className: 'row-btns' },
+        link('Unpin', () => act(`ruleunpin:${x.id}`), { k: `ruleunpin:${x.id}`, aria: `Unpin rule: ${x.text}` }),
+        armed('Forget', 'Confirm', `forget-rule:${x.id}`, `forget:${x.id}`, `Forget rule: ${x.text}`))), { label: 'Rules', empty: 'No pinned rules yet. Confirm a review fact with Rule, or ask me to remember something as a rule.' });
+    const warn = st.over ? el('div', { className: 'group' }, el('p', { className: 'late', textContent: `Rule budget exceeded: ${st.count}/${st.cap} rules, about ${st.tokens}/${st.tokenCap} tokens. Merge some; none are dropped silently.` })) : null;
+    return [warn, el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-rules' }, box), foot(list.length ? el('p', { className: 'usage', textContent: `${st.count ?? list.length}/${st.cap ?? 30} rules · about ${st.tokens ?? 0}/${st.tokenCap ?? 2500} tokens` }) : null, nav)];
+  }
+  // Everything automatic learning wants to keep waits here for the operator's yes or no.
+  function reviewList() {
+    const list = state.reviewQueue ?? [];
+    const { box, nav } = paged('reviewq', list, (x) => el('li', { className: 'item mem' },
+      el('span', { className: 'text', dir: 'auto', title: x.preview }, x.name,
+        el('small', { textContent: `${x.kind} · ${x.source}${x.why ? ` · ${x.why}` : ''}` }),
+        x.description || x.preview !== x.name ? el('small', { className: 'wrap', textContent: x.description || x.preview }) : null),
+      el('span', { className: 'row-btns' },
+        x.kind === 'fact' ? link('Rule', () => act(`review_confirm_rule:${x.id}`), { k: `review_confirm_rule:${x.id}`, aria: `Confirm as a rule: ${x.name}` }) : null,
+        link('Confirm', () => act(`review_confirm:${x.id}`), { k: `review_confirm:${x.id}`, aria: `Confirm: ${x.name}` }),
+        armed('Deny', 'Confirm', `reviewdeny:${x.id}`, `review_deny:${x.id}`, `Deny: ${x.name}`))), { label: 'Review queue', empty: 'Nothing waiting. Automatic learning puts candidates here, never straight into memory or skills.' });
+    return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-review' }, box),
+      foot(list.length ? el('span', { className: 'row-btns' }, btn('Confirm all', () => act('review_confirm_all'), { k: 'review_confirm_all' }), btn('Deny all', () => act('review_deny_all'), { k: 'review_deny_all', kind: 'danger' })) : null, nav)];
   }
   // ---------------------------------------------------------------- Abilities
   // What I can do beyond talking, a tab each: skills I know, apps I'm connected to, and what I do on my own.
@@ -1062,7 +1087,7 @@
         state.selfEdit && state.selfEditSession ? el('div', { className: 'setting' },
           el('span', {}, 'In-house edit session active', el('small', { className: 'wrap', textContent: `${state.selfEditSession.scopeRoot} · ${Math.max(1, Math.ceil((state.selfEditSession.remainingMs ?? 0) / 60000))}m left (safety policy always asks once)` })),
           link('Revoke', () => act('selfedit_revoke'), { k: 'selfedit_revoke', danger: true, aria: 'Revoke active Jarvis in-house edit session approval' })) : null,
-        state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, I keep the how-to for next time.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
+        state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, the how-to waits in the review queue. Nothing goes into Skills unless you confirm it there.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
         state.sync ? el('div', { className: 'setting' },
           el('span', {}, 'Sync memory', el('small', { title: state.sync.dir, textContent: !state.sync.dir ? 'Share reminders and memory with your other computer' : state.sync.error ? `Not syncing: ${state.sync.error}` : `Via ${state.sync.dir.split(/[\\/]/).filter(Boolean).pop()}${state.sync.at ? ` · ${new Date(state.sync.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : ''}` })),
@@ -1392,6 +1417,7 @@
       // The panel obeys the same see-through setting as everything else Jarvis shows (panel.css .frame).
       document.documentElement.style.setProperty('--jarvis-opacity', String(state.opacity ?? 1));
       if (ui.arm && !document.querySelector(`[data-k="${CSS.escape(ui.arm)}"]`)) ui.arm = null;
+      if (m.state.mtab) ui.mtab = m.state.mtab;
       render(null, first);
       if (m.state.tab) show(m.state.tab, true); // opened for a reason (asked with nothing signed in: the Model page)
     }
@@ -1498,6 +1524,14 @@
       s.commitments = Array.from({ length: 14 }, (_, i) => ({ id: `c${i}`, text: `Follow up on item ${i + 1}`, when: 'Fri 7 Nov, 10:00', overdue: i < 2 }));
       s.recent = Array.from({ length: 30 }, (_, i) => ({ ...s.recent[i % s.recent.length], at: at - i * 70e3 }));
     }
+    // ?review: two made-up review-queue items, for checking the Review card without touching live memory.
+    if (q.has('review')) Object.assign(s, {
+      reviewQueue: [
+        { id: 'demo-skill', kind: 'skill', name: 'Export a report', description: 'When asked to export a recurring report from an app', preview: '1. Open the app\n2. Choose Export\n3. Check the saved file', source: 'typed', why: 'the request used 6 tools and completed', at: at - 8 * 60e3 },
+        { id: 'demo-fact', kind: 'fact', name: 'Fact', description: 'Xel prefers concise handoffs', preview: 'Xel prefers concise handoffs.', source: 'voice-asked', why: 'memory pass', at: at - 5 * 60e3 },
+      ],
+      ruleStatus: { count: 2, tokens: 118, cap: 30, tokenCap: 2500, over: false },
+    });
     // ?problem: an error was shown earlier (General's Help gets Copy last error). ?note=bad: a failed save, with Copy details.
     // ?update=failed: the last check for updates failed (the button's tooltip says why).
     if (q.has('problem') || q.get('note') === 'bad') s.problem = { code: 'E30', at };

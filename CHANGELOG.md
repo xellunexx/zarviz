@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Memory and skill learning: operator review before anything is kept
+Local SKQ lane only; no live install was rebuilt or swapped.
+- Automatic skill and fact proposals now go to a durable review queue instead of being saved behind the operator's back. Typed input can produce candidates; speech can produce them only when it explicitly asks to queue/save/remember. Explicit `save_skill` and `remember_fact` asks still save directly.
+- The Memory page has a Review list with Confirm, Deny, Rule, Confirm all and Deny all. Confirm installs the item; Deny deletes it and writes an audit line; duplicates are dropped before queueing.
+- Memory now has pinned rules: they are included on every turn regardless of relevance, are exempt from the ordinary fact cap, and have a visible 30-rule / about-2,500-token warning budget. Rules are never silently dropped.
+- The learner prompts and `save_skill`/`remember_fact` tool descriptions now say recurring work is a scheduled job or a standing rule, never a skill.
+- Measured in `showcase/tauri/sidecar`: `node test/reviewqueue.test.mjs` passed; `node test/store.test.mjs` passed; `node test/brain.test.mjs` passed; `node test/prompt.test.mjs` passed; `node test/about.test.mjs` passed; `node test/safety.test.mjs` passed; `node test/selfedit.test.mjs` passed. `npm test` reached the same pre-existing environmental `brainsetup-sidecar.test.mjs` Desktop-path failure as the untouched baseline.
+
 ### Embedded AgentOps: the runner hardening put under test, and run records no reader can miss
 Folder `showcase/tauri/sidecar/agentops/` only; no sidecar module, overlay file or safety rule changed. Detail,
 with every measurement, is in that folder's own `CHANGELOG.md` (new in this commit).

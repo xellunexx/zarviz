@@ -35,9 +35,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold,
-  touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
+  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
+  ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
+import { isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
@@ -91,7 +92,7 @@ import { createMcp, createMcpTools } from './mcp.mjs';
 import { createMemorySinks } from './memsink.mjs';
 import { createLiveBrain } from './livebrain.mjs';
 import { guardTools } from './loopguard.mjs';
-import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
+import { deleteSkill, listSkills, readSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { z } from 'zod';
@@ -1504,6 +1505,7 @@ function watchWindows() {
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
+  if (!news && typeof text === 'string' && isShowQueueAsk(text)) { openPanel('memory', 'review'); logLine('review_open', { byVoice }); return running; }
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter)).catch((e) => console.error('prompt', e))
@@ -1662,13 +1664,21 @@ async function sideRoute() {
   return { provider: config.provider, model: config.provider === DEVIN_PROVIDER ? devinChatModel() : config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING,
     ...(config.provider === DEVIN_PROVIDER ? { devin: resolveDevin() } : {}) };
 }
-async function learnFacts(facts) {
+// Automatic memory never writes trusted memory by itself: its candidates wait in the review queue.
+// Explicit remember_fact calls still save directly because the operator's ask is the confirmation.
+let lastWrittenSource = { byVoice: false, text: '' };
+async function learnFacts(facts, meta = {}) {
   const added = [];
+  const src = meta.source ?? lastWrittenSource;
   for (const f of facts) {
-    if (f.replaces) await forgetFact(f.replaces);
-    added.push(await addFact(f.text));
+    if (!mayQueueSource({ byVoice: !!src?.byVoice, text: src?.text ?? '', on: true })) {
+      logLine('review_skipped_source', { kind: 'fact', text: f.text.slice(0, 80) });
+      continue;
+    }
+    const q = await reviewQueue.queue('fact', f, { turn: meta.turn ?? null, why: meta.why ?? 'memory', source: src?.byVoice ? 'voice-asked' : 'typed' });
+    if (q.status === 'queued') added.push(q.item);
   }
-  if (added.length) { menu(); sinks.soon(); }
+  if (added.length) { menu(); panel(); offerReviewQueue(); }
   return added;
 }
 // s: a Classic session, or a Live call's { id: 'live', messages } (livecall's onEnd). One pass at a time
@@ -1729,13 +1739,34 @@ function memorySoon({ wait = false } = {}) {
   memoryTimer = setTimeout(() => { memoryTimer = null; if (busy || memoryRunning) memorySoon({ wait: true }); else run('quiet'); }, MEMORY_QUIET_MS * 2 ** Math.min(memoryFailures, 4));
   memoryTimer.unref?.();
 }
+// ---------- the review queue ----------
+// Newly queued work is shown once Jarvis is idle: never while a request, the ask field, voice input, the setup
+// guide or a trusted question is open. The panel's Review tab is the card; it does not interrupt typed requests.
+let reviewOfferTimer = null, reviewOfferedAt = 0;
+function offerReviewQueue() {
+  clearTimeout(reviewOfferTimer);
+  reviewOfferTimer = setTimeout(() => {
+    reviewOfferTimer = null;
+    if (!reviewQueue.list().length || Date.now() - reviewOfferedAt < 10 * 60_000) return;
+    if (busy || queued || barAsk || pending.size || onboarding || intro || saidPending || voiceBusy || liveCall.busy()) return;
+    reviewOfferedAt = Date.now();
+    openPanel('memory', 'review');
+    logLine('review_open', { idle: true, count: reviewQueue.list().length });
+  }, 1500);
+  reviewOfferTimer.unref?.();
+}
+
 // ---------- the skill pass ----------
 // A request that took 5+ tools and worked may teach a skill (brain.mjs). It waits for their next message (or a few
 // quiet minutes): if that says it was wrong, nothing is learned. Kept skills show in the panel's Recent list.
 let pendingLearn = null;
-function queueLearn(messages, used) {
+function queueLearn(messages, used, meta = {}) {
   dropLearn();
-  pendingLearn = { messages, used, timer: setTimeout(() => runLearn('quiet'), 3 * 60_000) };
+  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {
+    logLine('skill_learn', { skipped: 'source' });
+    return;
+  }
+  pendingLearn = { messages, used, meta, timer: setTimeout(() => runLearn('quiet'), 3 * 60_000) };
   pendingLearn.timer.unref?.();
 }
 function dropLearn() { if (pendingLearn) { clearTimeout(pendingLearn.timer); pendingLearn = null; } }
@@ -1754,9 +1785,9 @@ async function runLearn(why) {
     const { text, model } = await oneShot({ ...(await sideRoute()), system: skillPrompt(userName), text: skillInput({ index: skillIndex(), used, turns: transcript(p.messages, userName, stripNote).slice(-12_000) }) });
     const k = parseSkill(text);
     if (!k) { logLine('skill_learn', { why, model, ms: Date.now() - t0, saved: false }); return; }
-    const s = await saveSkill(k); // checkSkill and key scrubbing happen here; an unsafe one throws
-    activity.learned(s.name, !s.created); panel();
-    logLine('skill_learn', { why, model, ms: Date.now() - t0, saved: s.slug, updated: !s.created });
+    const q = await reviewQueue.queue('skill', k, { turn: p.meta?.turn ?? null, why, source: p.meta?.byVoice ? 'voice-asked' : 'typed' });
+    if (q.status === 'queued') { activity.learned(`review: ${k.name}`, false); panel(); offerReviewQueue(); }
+    logLine('skill_learn', { why, model, ms: Date.now() - t0, queued: q.status === 'queued' ? q.item.id : false, duplicate: q.status === 'duplicate' });
   } catch (e) {
     logLine('skill_learn_failed', { why, ms: Date.now() - t0, error: String(e?.message ?? e).slice(0, 300) });
   }
@@ -1931,6 +1962,7 @@ const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
+  if (turnWords) lastWrittenSource = { byVoice, text: turnWords };
   turnAt = Date.now();
   turnFromInk = inkAsks.delete(String(text));
   nextMessageLearn(turnWords);
@@ -2222,7 +2254,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     stoppedBy = null; currentJob = null;
     syncSession();
     // This request's turns, once they're in the session: the skill pass may learn from them (after their next message).
-    if (learnAfter && session) { const from = session.messages.findLastIndex((m) => m.role === 'user'); if (from >= 0) queueLearn(session.messages.slice(from), [...skillsUsed]); }
+    if (learnAfter && session) { const from = session.messages.findLastIndex((m) => m.role === 'user'); if (from >= 0) queueLearn(session.messages.slice(from), [...skillsUsed], { byVoice, text: turnWords, turn }); }
     memorySoon(); // what they said this time is read for facts once they go quiet
     if (stalled) agent = null; // the next request starts on a fresh connection, from the saved conversation
     // No usage reported: estimate what the last call sent.
@@ -2827,6 +2859,7 @@ function menu() {
     { id: 'status', label: status, enabled: false },
     { sep: true },
     { id: 'panel', label: 'Open Panel…' },
+    { id: 'reviewqueue', label: `Review queue${reviewQueue.list().length ? ` (${reviewQueue.list().length})` : ''}…` },
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
@@ -2847,11 +2880,11 @@ let panelOpen = false, panelQueued = false, panelAt = 0;
 function panel() {
   if (!panelOpen || panelQueued) return;
   panelQueued = true;
-  setImmediate(() => { panelQueued = false; if (panelOpen) { send({ type: 'panel', msg: { kind: 'state', state: { ...panelState(), tab: panelTab } } }); panelTab = null; } });
+  setImmediate(() => { panelQueued = false; if (panelOpen) { send({ type: 'panel', msg: { kind: 'state', state: { ...panelState(), tab: panelTab?.tab, mtab: panelTab?.mtab } } }); panelTab = null; } });
 }
 // Opens the panel on a page (the one-time tab rides on its next state).
 let panelTab = null;
-function openPanel(tab) { panelTab = tab; send({ type: 'panel_show' }); if (panelOpen) panel(); }
+function openPanel(tab, mtab = null) { panelTab = { tab, mtab }; send({ type: 'panel_show' }); if (panelOpen) panel(); }
 const panelNote = (text, bad = false, p = null) => panelOpen && send({ type: 'panel', msg: { kind: 'note', text, bad, ...(p ? linked(p) : {}) } });
 // The Second brain page: what's saved, the locations in use (found in root where unset) and what's in them.
 function brainState() {
@@ -2929,7 +2962,9 @@ function panelState() {
     loggingIn,
     recent: activity.recent,
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
-    facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text })),
+    facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true })),
+    rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text })), ruleStatus: ruleStatus(),
+    reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
@@ -3140,6 +3175,14 @@ async function onMenu(id, via) {
     freshSession('new'); menu();
     say('Fresh start. What are we doing?', 'happy');
   } else if (id.startsWith('forget:')) { await forgetFact(id.slice(7)); menu(); }
+  else if (id.startsWith('rulepin:')) { await pinRule(id.slice(8)); menu(); panel(); }
+  else if (id.startsWith('ruleunpin:')) { await unpinRule(id.slice(10)); menu(); panel(); }
+  else if (id.startsWith('review_confirm_rule:')) { await reviewQueue.confirm(id.slice(20), { rule: true }); menu(); panel(); }
+  else if (id.startsWith('review_confirm:')) { await reviewQueue.confirm(id.slice(15)); menu(); panel(); }
+  else if (id.startsWith('review_deny:')) { await reviewQueue.deny(id.slice(12)); menu(); panel(); }
+  else if (id === 'review_confirm_all') { await reviewQueue.confirmAll(); menu(); panel(); }
+  else if (id === 'review_deny_all') { await reviewQueue.denyAll(); menu(); panel(); }
+  else if (id === 'reviewqueue') openPanel('memory', 'review');
   else if (id === 'panel') send({ type: 'panel_show' });
   else if (id === 'quit') send({ type: 'quit' });
   // The panel asks first in its own words, so this one doesn't ask again.

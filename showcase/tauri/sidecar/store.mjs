@@ -491,35 +491,61 @@ export async function applySynced({ commitments, facts }, basis) {
 const FACT_CAP = 150;
 export const listFacts = () => loadMemory().facts.slice();
 
-/** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up. */
-export async function addFact(text) {
+/** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up.
+ *  rule: pinned operator rule, sent on every turn rather than competing for relevance. */
+export async function addFact(text, { rule = false } = {}) {
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
   const key = t.toLowerCase().replace(/[^a-z0-9 ]/g, '');
   const facts = loadMemory().facts;
   const same = facts.find((f) => f.text.toLowerCase().replace(/[^a-z0-9 ]/g, '') === key);
-  if (same) { same.updatedAt = Date.now(); await saveMemory(); return same; }
-  const f = { id: newId('f'), text: t, createdAt: Date.now() };
+  if (same) { same.updatedAt = Date.now(); if (rule) same.rule = true; await saveMemory(); return same; }
+  const f = { id: newId('f'), text: t, createdAt: Date.now(), ...(rule ? { rule: true } : {}) };
   facts.push(f);
-  if (facts.length > FACT_CAP) facts.splice(0, facts.length - FACT_CAP); // oldest go first
+  if (facts.length > FACT_CAP) { // oldest ordinary facts go first; pinned rules are never silently dropped
+    let over = facts.length - FACT_CAP;
+    for (let i = 0; i < facts.length && over > 0;) {
+      if (facts[i].rule === true) i++;
+      else { facts.splice(i, 1); over--; }
+    }
+  }
   await saveMemory();
   return f;
 }
 
-// Picks which facts go into the prompt: the newest few always, then the ones that share words with
-// what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
+export const RULE_CAP = 30, RULE_TOKEN_CAP = 2500;
+export const listRules = () => loadMemory().facts.filter((f) => f.rule === true);
+/** Count and rough prompt cost of pinned rules. Exceeding the cap is a visible warning, never a silent drop. */
+export function ruleStatus() {
+  const rules = listRules(), tokens = Math.round(rules.reduce((n, f) => n + f.text.length, 0) / 3.6);
+  return { count: rules.length, tokens, cap: RULE_CAP, tokenCap: RULE_TOKEN_CAP, over: rules.length > RULE_CAP || tokens > RULE_TOKEN_CAP };
+}
+export async function pinRule(id) {
+  const f = loadMemory().facts.find((x) => x.id === id);
+  if (!f) return null;
+  f.rule = true; f.updatedAt = Date.now(); await saveMemory(); return f;
+}
+export async function unpinRule(id) {
+  const f = loadMemory().facts.find((x) => x.id === id);
+  if (!f) return null;
+  delete f.rule; f.updatedAt = Date.now(); await saveMemory(); return f;
+}
+
+// Picks which facts go into the prompt: pinned rules always, then the newest few ordinary facts, then the ones
+// that share words with what's being talked about, then the most recently used. Keeps the prompt small as memory grows.
 const STOP = new Set('the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '));
 const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.filter((w) => !STOP.has(w)) ?? []);
 export function pickFacts(context = '', limit = 40) {
   const facts = loadMemory().facts;
-  if (facts.length <= limit) return facts.slice();
-  const ctx = words(context), byNew = facts.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
+  const rules = facts.filter((f) => f.rule === true), ordinary = facts.filter((f) => f.rule !== true);
+  if (ordinary.length <= limit) return [...rules, ...ordinary];
+  const ctx = words(context), byNew = ordinary.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
   const chosen = new Set(byNew.slice(0, 8).map((f) => f.id));
-  const scored = facts.filter((f) => !chosen.has(f.id)).map((f) => {
+  const scored = ordinary.filter((f) => !chosen.has(f.id)).map((f) => {
     let hit = 0; for (const w of words(f.text)) if (ctx.has(w)) hit++;
     return { f, score: hit * 10 + ((f.usedAt ?? f.updatedAt ?? f.createdAt) / 1e12) };
   }).sort((a, b) => b.score - a.score);
   for (const { f } of scored) { if (chosen.size >= limit) break; chosen.add(f.id); }
-  return facts.filter((f) => chosen.has(f.id));
+  return [...rules, ...ordinary.filter((f) => chosen.has(f.id))];
 }
 
 /** Marks facts as used (they were in the prompt for a turn), so useful ones stay near the top. */
