@@ -5,7 +5,6 @@
 // evidence using general signals, deduplicates unchanged events, tracks operator acknowledgement state,
 // preserves integration with the existing refreshing HTML AgentOps dashboard, and feeds structured
 // internal notifications to Jarvis's chat/live-state layer.
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,6 +23,7 @@ const MAX_TAIL_BYTES = 32 * 1024;
 const MAX_MARKER_BYTES = 8 * 1024;
 const MAX_STORED_ACKS = 200;
 const MAX_NOTIFICATIONS = 40;
+const TERMINAL_RAW_STATUS_RE = /^(?:completed|done|succeeded|timeout|timed_out|stopped|cancelled|canceled|failed|error|runner-error|runner-lost|launch-error|crashed)$/;
 
 export const EVENT_KINDS = ['finished', 'blocked', 'failed', 'timeout', 'quota'];
 
@@ -217,27 +217,31 @@ function touchActivity(out, file, mtimeMs, now) {
   if (ms > out.mtimeMs) { out.mtimeMs = ms; out.path = file; }
 }
 
-/** Latest modification time anywhere in a run directory, read-only. */
-export function latestTreeActivity(rootDir, { now = Date.now() } = {}) {
-  const out = { mtimeMs: 0, path: null, entries: 0 };
+/** Latest modification time anywhere in a run directory, read-only, capped so one large tree cannot stall a poll. */
+export function latestTreeActivity(rootDir, { now = Date.now(), maxEntries = 2000, maxDepth = 3 } = {}) {
+  const out = { mtimeMs: 0, path: null, entries: 0, unknown: false };
   if (!rootDir) return out;
   try {
     const rootStat = fs.lstatSync(rootDir);
     touchActivity(out, String(rootDir), rootStat.mtimeMs, now);
   } catch {}
-  const stack = [String(rootDir)];
-  while (stack.length) {
-    const dir = stack.pop();
+  const stack = [{ dir: String(rootDir), depth: 0 }];
+  while (stack.length && !out.unknown) {
+    const { dir, depth } = stack.pop();
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const ent of entries) {
+      if (out.entries >= maxEntries) { out.unknown = true; break; }
       const p = path.join(dir, ent.name);
       let st;
       try { st = fs.lstatSync(p); } catch { continue; }
       if (st.isSymbolicLink()) continue;
       out.entries++;
       touchActivity(out, p, st.mtimeMs, now);
-      if (ent.isDirectory()) stack.push(p);
+      if (ent.isDirectory()) {
+        if (depth < maxDepth) stack.push({ dir: p, depth: depth + 1 });
+        else out.unknown = true;
+      }
     }
   }
   return out;
@@ -277,85 +281,6 @@ export function latestProgressActivity(meta, { now = Date.now() } = {}) {
     } catch {}
   }
   return out;
-}
-
-function normalizeProcessRows(rows) {
-  const out = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const pid = Number(row?.pid ?? row?.ProcessId ?? row?.Id);
-    const ppid = Number(row?.ppid ?? row?.parentPid ?? row?.ParentProcessId);
-    if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) out.push({ pid, ppid, name: String(row?.name ?? row?.Name ?? '') });
-  }
-  return out;
-}
-
-/** Every live descendant of any root pid in a process table. */
-export function descendantProcesses(rootPids, rows) {
-  const table = normalizeProcessRows(rows);
-  const children = new Map();
-  for (const row of table) {
-    if (!children.has(row.ppid)) children.set(row.ppid, []);
-    children.get(row.ppid).push(row);
-  }
-  const seen = new Set();
-  const queue = [];
-  for (const pid of Array.isArray(rootPids) ? rootPids : []) {
-    const n = Number(pid);
-    if (Number.isInteger(n) && n > 0 && !seen.has(n)) { seen.add(n); queue.push(n); }
-  }
-  const out = [];
-  while (queue.length) {
-    const pid = queue.shift();
-    for (const child of children.get(pid) ?? []) {
-      if (seen.has(child.pid)) continue;
-      seen.add(child.pid);
-      out.push(child);
-      queue.push(child.pid);
-    }
-  }
-  return out;
-}
-
-function parseWindowsProcessTable(text) {
-  try {
-    const parsed = JSON.parse(String(text ?? '').trim() || '[]');
-    return normalizeProcessRows(Array.isArray(parsed) ? parsed : [parsed]);
-  } catch {
-    return [];
-  }
-}
-
-function parsePsProcessTable(text) {
-  const rows = [];
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
-    if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), name: m[3] });
-  }
-  return rows;
-}
-
-let processTableCache = { at: 0, rows: null };
-/** Best-effort local process table, cached briefly so one monitor cycle never asks once per run. */
-export function systemProcessTable({ platform = process.platform, ttlMs = 5000 } = {}) {
-  const clock = Date.now();
-  if (processTableCache.rows && clock - processTableCache.at < ttlMs) return processTableCache.rows;
-  let rows = [];
-  try {
-    if (platform === 'win32') {
-      const r = spawnSync('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-Command',
-        'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name | ConvertTo-Json -Compress',
-      ], { encoding: 'utf8', timeout: 3500, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
-      if (!r.error) rows = parseWindowsProcessTable(r.stdout);
-    } else {
-      const r = spawnSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: 2500, maxBuffer: 2 * 1024 * 1024 });
-      if (!r.error) rows = parsePsProcessTable(r.stdout);
-    }
-  } catch {
-    rows = [];
-  }
-  processTableCache = { at: clock, rows };
-  return rows;
 }
 
 function resolveLogFile(metaPath, fallbackPath) {
@@ -410,7 +335,6 @@ export function inspectExternalRun(runDir, meta, {
   now = Date.now(),
   isPidAlive = defaultIsPidAlive,
   processStarts = null,
-  processTable = null,
   stoppable = false,
   startGraceMs = DEFAULT_START_GRACE_MS,
   activityWindowMs = DEFAULT_ACTIVITY_WINDOW_MS,
@@ -437,20 +361,23 @@ export function inspectExternalRun(runDir, meta, {
   const pidAlive = childRunning || runnerRunning;
   const pidReused = !pidAlive && (childCheck.reused || runnerCheck.reused);
   const pidIdentity = childCheck.alive ? childCheck.identity : runnerCheck.alive ? runnerCheck.identity : (pidReused ? 'mismatch' : 'gone');
+  const hasRecordedPid = !!(meta.processId || meta.runnerPid);
   const routing = inferExternalRouting(agent, meta);
 
   const createdAt = parseTimestamp(meta.createdAt) ?? runJsonMtime ?? now;
   const startedAt = parseTimestamp(meta.startedAt) ?? createdAt;
   const completedAt = parseTimestamp(meta.completedAt);
   const lastLogMtime = Math.max(stdout.mtimeMs || 0, stderr.mtimeMs || 0);
-  const treeActivity = latestTreeActivity(runDir, { now });
+  const terminalScan = doneMarker.exists || blockedMarker.exists || TERMINAL_RAW_STATUS_RE.test(rawStatus);
+  const treeActivity = terminalScan ? { mtimeMs: 0, path: null, entries: 0, unknown: false } : latestTreeActivity(runDir, { now });
+  const treeActivityAt = treeActivity.mtimeMs || 0;
   const progressActivity = latestProgressActivity(meta, { now });
   const fileActivityAt = Math.max(
     lastLogMtime,
     doneMarker.mtimeMs || 0,
     blockedMarker.mtimeMs || 0,
     runJsonMtime || 0,
-    treeActivity.mtimeMs || 0,
+    treeActivityAt,
     progressActivity.mtimeMs || 0,
   );
   const activitySinceStart = (ms) => (ms > 0 && ms >= startedAt - ACTIVITY_START_SLACK_MS ? ms : 0);
@@ -459,23 +386,18 @@ export function inspectExternalRun(runDir, meta, {
     activitySinceStart(doneMarker.mtimeMs || 0),
     activitySinceStart(blockedMarker.mtimeMs || 0),
     activitySinceStart(runJsonMtime || 0),
-    activitySinceStart(treeActivity.mtimeMs || 0),
+    activitySinceStart(treeActivityAt),
     activitySinceStart(progressActivity.mtimeMs || 0),
   );
-  const fileActivityFresh = runActivityAt > 0 && now - runActivityAt <= activityWindowMs;
+  const runActivityFresh = runActivityAt > 0 && now - runActivityAt <= activityWindowMs;
+  const fileActivityFresh = !hasRecordedPid && runActivityFresh;
   const lastActivityAt = Math.max(fileActivityAt, startedAt || 0);
 
   const combinedLines = [...stderr.lines, ...stdout.lines];
   const latestLogLine = stdout.lines.at(-1) || stderr.lines.at(-1) || '';
   const exitCode = meta.exitCode === undefined ? null : meta.exitCode;
   const activeRaw = rawStatus === 'created' || rawStatus === 'starting' || rawStatus === 'running';
-  const mayBeActive = activeRaw || blockedMarker.exists || rawStatus === 'blocked' || rawStatus === 'waiting' || rawStatus === 'needs-input';
-  const tableRows = !pidAlive && mayBeActive
-    ? (typeof processTable === 'function' ? processTable() : (processTable ?? systemProcessTable({ now })))
-    : [];
-  const descendants = descendantProcesses([meta.processId, meta.runnerPid], tableRows);
-  const childProcessBusy = descendants.length > 0;
-  const evidenceAlive = !pidReused && (pidAlive || fileActivityFresh || childProcessBusy);
+  const evidenceAlive = !pidReused && (pidAlive || fileActivityFresh);
 
   let state = 'running';
   let effectiveStatus = rawStatus;
@@ -596,10 +518,9 @@ export function inspectExternalRun(runDir, meta, {
     }
     latestActivity = evidence;
   } else if (activeRaw) {
-    const hasPid = !!(meta.processId || meta.runnerPid);
     const pastGrace = now - startedAt > startGraceMs;
-    if (!evidenceAlive && (hasPid || pastGrace)) {
-      // No verified process, fresh file activity, or busy descendant: the run vanished without a completion marker.
+    if (!evidenceAlive && (hasRecordedPid || pastGrace)) {
+      // No verified process or fresh no-PID file activity: the run vanished without a completion marker.
       active = false;
       needsAttention = true;
       effectiveStatus = 'exited-unread';
@@ -717,10 +638,9 @@ export function inspectExternalRun(runDir, meta, {
     pidAlive,
     activityAlive: evidenceAlive,
     fileActivityAt,
-    treeActivityAt: treeActivity.mtimeMs || 0,
+    treeActivityAt,
+    treeActivityUnknown: !!treeActivity.unknown,
     progressActivityAt: progressActivity.mtimeMs || 0,
-    childProcessBusy,
-    childProcessCount: descendants.length,
     pidReused,
     pidIdentity,
     exitCode,

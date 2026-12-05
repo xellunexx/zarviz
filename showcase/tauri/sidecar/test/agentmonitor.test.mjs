@@ -122,7 +122,7 @@ try {
     const runsDir = path.join(base, 'runs');
     fs.mkdirSync(runsDir, { recursive: true });
     const now = 1_700_000_600_000; // 10 minutes after 1_700_000_000_000
-    const alivePids = new Set([5001, 5002, 5003, 5004, 5005, 5006]);
+    const alivePids = new Set([5001, 5002, 5003, 5004, 5005, 5006, 9100, 9101, 9200, 9201]);
     const isPidAlive = (pid) => alivePids.has(Number(pid));
 
     // (a) Active healthy run
@@ -131,7 +131,7 @@ try {
       stdout: '\x1b[36m---\x1b[0m\nAnalyzing overlay architecture\nRunning unit tests (12/14)...\n',
       mtimeMs: now - 10_000,
     });
-    const rActive = inspectExternalRun(activeDir, JSON.parse(fs.readFileSync(path.join(activeDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rActive = inspectExternalRun(activeDir, JSON.parse(fs.readFileSync(path.join(activeDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rActive.state, 'running');
     assert.equal(rActive.active, true);
     assert.equal(rActive.needsAttention, false);
@@ -146,7 +146,7 @@ try {
       done: '# DONE\nImplemented parser refactor and verified 24 tests pass.\n',
       mtimeMs: now - 60_000,
     });
-    const rDone = inspectExternalRun(doneDir, JSON.parse(fs.readFileSync(path.join(doneDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rDone = inspectExternalRun(doneDir, JSON.parse(fs.readFileSync(path.join(doneDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rDone.state, 'finished');
     assert.equal(rDone.active, false);
     assert.equal(rDone.attentionKind, 'finished');
@@ -158,7 +158,7 @@ try {
       stderr: 'TypeError: Cannot read properties of undefined (reading "map")\n',
       mtimeMs: now - 20_000,
     });
-    const rFail = inspectExternalRun(failDir, JSON.parse(fs.readFileSync(path.join(failDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rFail = inspectExternalRun(failDir, JSON.parse(fs.readFileSync(path.join(failDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rFail.state, 'failed');
     assert.equal(rFail.active, false);
     assert.equal(rFail.needsAttention, true);
@@ -168,9 +168,9 @@ try {
 
     // (d) Exited-unread crash (status still "running" but PID dead, no DONE.txt)
     const unreadDir = writeFixtureRun(runsDir, 'agy-crashed', {
-      meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 9999, runnerPid: 9998, startedAt: new Date(now - 2 * 3600_000).toISOString() },
+      meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 9999, runnerPid: 9998, startedAt: new Date(now - 120_000).toISOString() },
       stderr: 'FATAL ERROR: Reached heap limit\n',
-      mtimeMs: now - 90 * 60_000,
+      mtimeMs: now - 30_000,
     });
     const rUnread = inspectExternalRun(unreadDir, JSON.parse(fs.readFileSync(path.join(unreadDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rUnread.state, 'failed');
@@ -178,7 +178,20 @@ try {
     assert.equal(rUnread.attentionKind, 'failed');
     assert.equal(rUnread.active, false);
 
-    // Regression: a quiet Devin lane whose stdout is empty is still alive when its lane PROGRESS log moves.
+    // Review probe 1: even a crash written 30 s ago is death evidence, not life evidence, once recorded PIDs are gone.
+    const freshCrashDir = writeFixtureRun(runsDir, 'agy-crash-30s', {
+      meta: { agent: 'agy', displayName: 'Antigravity CLI', status: 'running', processId: 9899, runnerPid: 9898, startedAt: new Date(now - 2 * 3600_000).toISOString() },
+      stdout: 'last line before dying\n',
+      stderr: 'FATAL ERROR: Reached heap limit\n',
+      mtimeMs: now - 2 * 3600_000,
+    });
+    fs.utimesSync(path.join(freshCrashDir, 'stderr.log'), (now - 30_000) / 1000, (now - 30_000) / 1000);
+    const rFreshCrash = inspectExternalRun(freshCrashDir, JSON.parse(fs.readFileSync(path.join(freshCrashDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    assert.equal(rFreshCrash.state, 'failed');
+    assert.equal(rFreshCrash.effectiveStatus, 'exited-unread');
+    assert.equal(rFreshCrash.active, false);
+
+    // Regression: quiet stdout with live recorded PIDs stays running.
     // The lane log lives beside the lane prompt, not inside the run dir.
     const laneDir = path.join(base, 'lane-progress');
     fs.mkdirSync(laneDir, { recursive: true });
@@ -187,19 +200,50 @@ try {
     fs.writeFileSync(promptFile, 'work the lane\n');
     fs.writeFileSync(progressFile, '04:00 still working\n');
     fs.utimesSync(progressFile, (now - 30_000) / 1000, (now - 30_000) / 1000);
-    const progressDir = writeFixtureRun(runsDir, 'devin-progress', {
+    const progressDir = writeFixtureRun(runsDir, 'devin-live-pids-quiet', {
       meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 9101, runnerPid: 9100, promptFile, startedAt: new Date(now - 6 * 60_000).toISOString() },
       stdout: '',
       stderr: '',
       mtimeMs: now - 6 * 60_000,
     });
     const rProgressAlive = inspectExternalRun(progressDir, JSON.parse(fs.readFileSync(path.join(progressDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
-    assert.equal(rProgressAlive.state, 'running', 'recent PROGRESS activity keeps a quiet lane alive');
+    assert.equal(rProgressAlive.state, 'running', 'quiet stdout with live recorded PIDs stays running');
     assert.equal(rProgressAlive.active, true);
     assert.equal(rProgressAlive.needsAttention, false);
     assert.equal(rProgressAlive.attentionKind, null);
 
-    // Regression: a release build can be silent for ten minutes while cargo/npm/node descendants are still busy.
+    // R4-R6: with no recorded PID and every run artifact older than the activity window,
+    // the lane PROGRESS log is the evidence that decides between running and failed.
+    const noPidProgressResult = (name, progressAgeMs) => {
+      const noPidLaneDir = path.join(base, `${name}-lane`);
+      fs.mkdirSync(noPidLaneDir, { recursive: true });
+      const noPidPromptFile = path.join(noPidLaneDir, 'PROMPT.txt');
+      const noPidProgressFile = path.join(noPidLaneDir, 'PROGRESS.log');
+      fs.writeFileSync(noPidPromptFile, 'work the lane\n');
+      if (progressAgeMs != null) {
+        fs.writeFileSync(noPidProgressFile, 'still working\n');
+        fs.utimesSync(noPidProgressFile, (now - progressAgeMs) / 1000, (now - progressAgeMs) / 1000);
+      }
+      const dir = writeFixtureRun(runsDir, name, {
+        meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: null, runnerPid: null, promptFile: noPidPromptFile, startedAt: new Date(now - 2 * 3600_000).toISOString() },
+        stdout: '',
+        stderr: '',
+        mtimeMs: now - 50 * 60_000,
+      });
+      fs.utimesSync(dir, (now - 50 * 60_000) / 1000, (now - 50 * 60_000) / 1000);
+      return inspectExternalRun(dir, JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    };
+    const rNoPidProgressFresh = noPidProgressResult('nopid-progress-fresh', 30_000);
+    assert.equal(rNoPidProgressFresh.state, 'running', 'R4: fresh PROGRESS keeps a no-PID quiet lane running');
+    assert.equal(rNoPidProgressFresh.active, true);
+    const rNoPidProgressAbsent = noPidProgressResult('nopid-progress-absent', null);
+    assert.equal(rNoPidProgressAbsent.state, 'failed', 'R5: without PROGRESS the same no-PID fixture is failed');
+    assert.equal(rNoPidProgressAbsent.active, false);
+    const rNoPidProgressOld = noPidProgressResult('nopid-progress-old', 2 * 3600_000);
+    assert.equal(rNoPidProgressOld.state, 'failed', 'R6: two-hour-old PROGRESS does not keep the same no-PID fixture running');
+    assert.equal(rNoPidProgressOld.active, false);
+
+    // Regression: a release build can be silent for ten minutes while its recorded PIDs are live.
     const buildDir = writeFixtureRun(runsDir, 'release-build', {
       meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 9201, runnerPid: 9200, startedAt: new Date(now - 12 * 60_000).toISOString() },
       stdout: 'Starting release build...\n',
@@ -210,15 +254,170 @@ try {
       now,
       isPidAlive,
       processTable: [
-        { pid: 9201, ppid: 9200, name: 'devin.exe' },
-        { pid: 9301, ppid: 9201, name: 'cargo.exe' },
-        { pid: 9302, ppid: 9301, name: 'rustc.exe' },
+        { pid: 9201, ppid: 9200, name: 'devin.exe', createdAtMs: now - 12 * 60_000 },
+        { pid: 9301, ppid: 9201, name: 'cargo.exe', createdAtMs: now - 11 * 60_000 },
+        { pid: 9302, ppid: 9301, name: 'rustc.exe', createdAtMs: now - 10 * 60_000 },
       ],
     });
-    assert.equal(rBuildAlive.state, 'running', 'busy descendants keep a quiet build alive');
+    assert.equal(rBuildAlive.state, 'running', 'live recorded PIDs keep a quiet build running');
     assert.equal(rBuildAlive.active, true);
     assert.equal(rBuildAlive.needsAttention, false);
     assert.equal(rBuildAlive.attentionKind, null);
+
+    // Review probe 2A: a descendant started by the run cannot keep it alive forever after the run's files go quiet.
+    const orphanDir = writeFixtureRun(runsDir, 'orphan-dev-server', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 7001, runnerPid: 7000, startedAt: new Date(now - 10 * 3600_000).toISOString() },
+      stdout: 'dev server started on :5173\n',
+      stderr: '',
+      mtimeMs: now - 10 * 3600_000,
+    });
+    const rOrphan = inspectExternalRun(orphanDir, JSON.parse(fs.readFileSync(path.join(orphanDir, 'run.json'), 'utf8')), {
+      now,
+      isPidAlive,
+      processTable: [
+        { pid: 7101, ppid: 7001, name: 'node.exe', createdAtMs: now - 9.5 * 3600_000 },
+        { pid: 7102, ppid: 7101, name: 'esbuild.exe', createdAtMs: now - 9 * 3600_000 },
+      ],
+    });
+    assert.equal(rOrphan.state, 'failed');
+    assert.equal(rOrphan.effectiveStatus, 'exited-unread');
+    assert.equal(rOrphan.active, false);
+
+    // Review probe 2B: an unrelated old process whose parent number collides with runnerPid is not this run's descendant.
+    const collisionDir = writeFixtureRun(runsDir, 'parent-pid-collision', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 7300, runnerPid: 7000, startedAt: new Date(now - 3 * 3600_000).toISOString() },
+      stdout: 'new run started\n',
+      stderr: '',
+      mtimeMs: now - 3 * 3600_000,
+    });
+    const rCollision = inspectExternalRun(collisionDir, JSON.parse(fs.readFileSync(path.join(collisionDir, 'run.json'), 'utf8')), {
+      now,
+      isPidAlive,
+      processTable: [{ ProcessId: 5555, ParentProcessId: 7000, Name: 'conhost.exe', CreationDate: `/Date(${now - 10 * 3600_000})/` }],
+    });
+    assert.equal(rCollision.state, 'failed');
+    assert.equal(rCollision.effectiveStatus, 'exited-unread');
+    assert.equal(rCollision.active, false);
+
+    // R1: a young process below an old parent-PID collision must not keep a crashed run alive.
+    const collisionYoungDir = writeFixtureRun(runsDir, 'collision-young-grandchild', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 7300, runnerPid: 7000, startedAt: new Date(now - 1 * 3600_000).toISOString() },
+      stdout: 'new run started\n',
+      stderr: 'FATAL ERROR: crashed\n',
+      mtimeMs: now - 1 * 3600_000,
+    });
+    fs.utimesSync(path.join(collisionYoungDir, 'stderr.log'), (now - 30_000) / 1000, (now - 30_000) / 1000);
+    const rCollisionYoung = inspectExternalRun(collisionYoungDir, JSON.parse(fs.readFileSync(path.join(collisionYoungDir, 'run.json'), 'utf8')), {
+      now,
+      isPidAlive,
+      processTable: [
+        { pid: 5555, ppid: 7000, name: 'explorer.exe', createdAtMs: now - 10 * 3600_000 },
+        { pid: 5600, ppid: 5555, name: 'notepad.exe', createdAtMs: now - 60_000 },
+      ],
+    });
+    assert.equal(rCollisionYoung.state, 'failed', 'old parent-PID collision descendants must not keep a dead run running');
+    assert.equal(rCollisionYoung.effectiveStatus, 'exited-unread');
+    assert.equal(rCollisionYoung.active, false);
+
+    // R2: the same death verdict holds when the rejected collision row has no CreationDate.
+    const collisionNoDateDir = writeFixtureRun(runsDir, 'collision-nodate-grandchild', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: 7300, runnerPid: 7000, startedAt: new Date(now - 1 * 3600_000).toISOString() },
+      stdout: 'new run started\n',
+      stderr: 'FATAL ERROR: crashed\n',
+      mtimeMs: now - 1 * 3600_000,
+    });
+    fs.utimesSync(path.join(collisionNoDateDir, 'stderr.log'), (now - 30_000) / 1000, (now - 30_000) / 1000);
+    const rCollisionNoDate = inspectExternalRun(collisionNoDateDir, JSON.parse(fs.readFileSync(path.join(collisionNoDateDir, 'run.json'), 'utf8')), {
+      now,
+      isPidAlive,
+      processTable: [
+        { pid: 5556, ppid: 7000, name: 'explorer.exe' },
+        { pid: 5601, ppid: 5556, name: 'notepad.exe', createdAtMs: now - 60_000 },
+      ],
+    });
+    assert.equal(rCollisionNoDate.state, 'failed', 'a dateless parent-PID collision must not keep a dead run running');
+    assert.equal(rCollisionNoDate.effectiveStatus, 'exited-unread');
+    assert.equal(rCollisionNoDate.active, false);
+
+    // R3: even a genuine young orphan is leftover work once the recorded PIDs are gone;
+    // an empty then full process table must not flip the verdict or multiply notifications.
+    const firstPollClock = Date.now();
+    const firstPollRoot = path.join(tmp, 'firstpoll');
+    const firstPollRuns = path.join(firstPollRoot, 'runs');
+    fs.mkdirSync(firstPollRuns, { recursive: true });
+    const firstPollDir = writeFixtureRun(firstPollRuns, 'live-orphan-no-flip', {
+      meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: process.ppid, runnerPid: null, startedAt: new Date(firstPollClock - 60_000).toISOString() },
+      stdout: 'compiling...\n',
+      stderr: '',
+      mtimeMs: firstPollClock - 60_000,
+    });
+    const firstPollMeta = JSON.parse(fs.readFileSync(path.join(firstPollDir, 'run.json'), 'utf8'));
+    const explicitEmpty = inspectExternalRun(firstPollDir, firstPollMeta, { now: firstPollClock, isPidAlive: () => false, processTable: [] });
+    assert.equal(explicitEmpty.state, 'failed', 'empty process table: dead recorded PID is failed');
+    const explicitFull = inspectExternalRun(firstPollDir, firstPollMeta, {
+      now: firstPollClock,
+      isPidAlive: () => false,
+      processTable: [{ pid: process.pid, ppid: process.ppid, name: 'node.exe', createdAtMs: firstPollClock - 20_000 }],
+    });
+    assert.equal(explicitFull.state, 'failed', 'full process table: dead recorded PID stays failed');
+    const firstPollEvents = [];
+    const firstPollMonitor = createAgentMonitor({
+      runsDir: firstPollRuns,
+      onNotification: (e) => firstPollEvents.push(e),
+      isPidAlive: () => false,
+    });
+    fs.appendFileSync(path.join(firstPollDir, 'stdout.log'), 'still compiling\n');
+    const firstPollNow = firstPollMonitor.poll();
+    assert.equal(firstPollNow.agents.find((a) => a.id === 'live-orphan-no-flip').state, 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    const firstPollLater = firstPollMonitor.poll();
+    assert.equal(firstPollLater.agents.find((a) => a.id === 'live-orphan-no-flip').state, 'failed', 'process-table arrival must not flip failed back to running');
+    assert.equal(firstPollEvents.filter((e) => e.agentId === 'live-orphan-no-flip' && e.kind === 'failed').length, 1, 'one failed notification only');
+
+    // R7-R9: hitting the tree-walk cap must not discard fresh evidence already seen,
+    // and recorded-PID death still outranks every file write.
+    const treeOldMs = now - 90 * 60_000;
+    const setTreeOld = (p) => fs.utimesSync(p, treeOldMs / 1000, treeOldMs / 1000);
+    const cappedTreeFixture = (name, { deep = false, oldFiles = 0, pids = null } = {}) => {
+      const dir = writeFixtureRun(runsDir, name, {
+        meta: { agent: 'devin', displayName: 'Devin CLI', status: 'running', processId: pids?.processId ?? null, runnerPid: pids?.runnerPid ?? null, startedAt: new Date(now - 2 * 3600_000).toISOString() },
+        stdout: 'old output\n',
+        stderr: '',
+        mtimeMs: treeOldMs,
+      });
+      const notesFile = path.join(dir, 'notes.md');
+      fs.writeFileSync(notesFile, 'working\n');
+      fs.utimesSync(notesFile, (now - 60_000) / 1000, (now - 60_000) / 1000);
+      if (deep) {
+        fs.mkdirSync(path.join(dir, 'a', 'b', 'c', 'd'), { recursive: true });
+        for (const p of ['a', 'a/b', 'a/b/c', 'a/b/c/d']) setTreeOld(path.join(dir, p));
+      }
+      if (oldFiles) {
+        const workDir = path.join(dir, 'work');
+        fs.mkdirSync(workDir, { recursive: true });
+        for (let i = 0; i < oldFiles; i++) {
+          const f = path.join(workDir, `f${i}.txt`);
+          fs.writeFileSync(f, 'x');
+          setTreeOld(f);
+        }
+        setTreeOld(workDir);
+      }
+      setTreeOld(dir);
+      return dir;
+    };
+    const r7Dir = cappedTreeFixture('nopid-cap-deep', { deep: true });
+    const r7 = inspectExternalRun(r7Dir, JSON.parse(fs.readFileSync(path.join(r7Dir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    const r8Dir = cappedTreeFixture('nopid-cap-many-files', { oldFiles: 2500 });
+    const r8 = inspectExternalRun(r8Dir, JSON.parse(fs.readFileSync(path.join(r8Dir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
+    assert.deepEqual([r7.state, r8.state], ['running', 'running'], 'R7/R8: capped tree walks keep fresh file mtimes already seen');
+    assert.equal(r7.treeActivityUnknown, true, 'R7 must really hit the depth cap');
+    assert.equal(r8.treeActivityUnknown, true, 'R8 must really hit the entry cap');
+
+    const r9Dir = cappedTreeFixture('pid-cap-deep', { deep: true, pids: { processId: 9501, runnerPid: 9500 } });
+    const r9Meta = JSON.parse(fs.readFileSync(path.join(r9Dir, 'run.json'), 'utf8'));
+    const r9Live = inspectExternalRun(r9Dir, r9Meta, { now, isPidAlive: (pid) => [9500, 9501].includes(Number(pid)), processTable: [] });
+    const r9Dead = inspectExternalRun(r9Dir, r9Meta, { now, isPidAlive: () => false, processTable: [] });
+    assert.deepEqual([r9Live.state, r9Dead.state], ['running', 'failed'], 'R9: live recorded PIDs survive a capped walk; dead recorded PIDs do not');
 
     // Regression: a scheduled job's clock belongs to the new run, not the lane's previous quiet period.
     const scheduledDir = writeFixtureRun(runsDir, 'scheduled-next-run', {
@@ -252,7 +451,7 @@ try {
       blocked: '# BLOCKED\nNeed API secret for staging verification.\n',
       mtimeMs: now - 15_000,
     });
-    const rBlocked = inspectExternalRun(blockedDir, JSON.parse(fs.readFileSync(path.join(blockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rBlocked = inspectExternalRun(blockedDir, JSON.parse(fs.readFileSync(path.join(blockedDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rBlocked.state, 'blocked');
     assert.equal(rBlocked.needsAttention, true);
     assert.equal(rBlocked.attentionKind, 'blocked');
@@ -263,7 +462,7 @@ try {
       stdout: 'Preparing migration plan...\nWaiting for operator confirmation before running DDL [y/N]\n',
       mtimeMs: now - 5_000,
     });
-    const rPromptBlocked = inspectExternalRun(promptBlockedDir, JSON.parse(fs.readFileSync(path.join(promptBlockedDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rPromptBlocked = inspectExternalRun(promptBlockedDir, JSON.parse(fs.readFileSync(path.join(promptBlockedDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rPromptBlocked.state, 'blocked');
     assert.equal(rPromptBlocked.active, true);
     assert.equal(rPromptBlocked.attentionKind, 'blocked');
@@ -275,7 +474,7 @@ try {
       stderr: '',
       mtimeMs: now - 6 * 60_000,
     });
-    const rStaleNoOut = inspectExternalRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rStaleNoOut = inspectExternalRun(staleNoOutDir, JSON.parse(fs.readFileSync(path.join(staleNoOutDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rStaleNoOut.state, 'running');
     assert.equal(rStaleNoOut.active, true);
     assert.equal(rStaleNoOut.needsAttention, false);
@@ -287,7 +486,7 @@ try {
       stdout: 'Starting long build...\n',
       mtimeMs: now - 11 * 60_000,
     });
-    const rStaleIdle = inspectExternalRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rStaleIdle = inspectExternalRun(staleIdleDir, JSON.parse(fs.readFileSync(path.join(staleIdleDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rStaleIdle.state, 'running');
     assert.equal(rStaleIdle.needsAttention, false);
     assert.equal(rStaleIdle.attentionKind, null);
@@ -298,7 +497,7 @@ try {
       stderr: 'WARN provider returned HTTP 429 Too Many Requests; rate limit exceeded, retry-after: 60\n',
       mtimeMs: now - 3_000,
     });
-    const rQuotaLive = inspectExternalRun(quotaLiveDir, JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rQuotaLive = inspectExternalRun(quotaLiveDir, JSON.parse(fs.readFileSync(path.join(quotaLiveDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rQuotaLive.state, 'quota');
     assert.equal(rQuotaLive.active, true);
     assert.equal(rQuotaLive.needsAttention, true);
@@ -309,7 +508,7 @@ try {
       stderr: 'Command timed out after 180s (ETIMEDOUT)\n',
       mtimeMs: now - 10_000,
     });
-    const rTimeout = inspectExternalRun(timeoutDir, JSON.parse(fs.readFileSync(path.join(timeoutDir, 'run.json'), 'utf8')), { now, isPidAlive });
+    const rTimeout = inspectExternalRun(timeoutDir, JSON.parse(fs.readFileSync(path.join(timeoutDir, 'run.json'), 'utf8')), { now, isPidAlive, processTable: [] });
     assert.equal(rTimeout.state, 'failed');
     assert.equal(rTimeout.attentionKind, 'timeout');
     assert.equal(rTimeout.attentionSeverity, 'error');

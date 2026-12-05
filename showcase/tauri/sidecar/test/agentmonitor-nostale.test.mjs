@@ -18,17 +18,17 @@ function fixture(id, { stdout = '', stderr = '', ageMs = 6 * 60_000, meta = {} }
 }
 const isPidAlive = () => true;
 const silent = fixture('silent-six-minutes');
-const r = inspectExternalRun(silent.dir, silent.meta, { now: silent.now, isPidAlive });
+const r = inspectExternalRun(silent.dir, silent.meta, { now: silent.now, isPidAlive, processTable: [] });
 assert.notEqual(r.state, 'stale', 'six silent minutes is not a stale state');
 assert.notEqual(r.attentionKind, 'stale');
 assert.equal(r.needsAttention, false, 'silence alone never needs operator attention');
 assert.equal(typeof r.quietMs, 'number', 'quiet duration remains as neutral metadata');
 
 const blocked = fixture('blocked-real', { stderr: 'BLOCKED: waiting for operator input\n' });
-const rb = inspectExternalRun(blocked.dir, blocked.meta, { now: blocked.now, isPidAlive });
+const rb = inspectExternalRun(blocked.dir, blocked.meta, { now: blocked.now, isPidAlive, processTable: [] });
 assert.equal(rb.attentionKind, 'blocked', 'blocked still alerts');
 const quota = fixture('quota-real', { stderr: 'HTTP 429 Too Many Requests: quota exceeded\n' });
-const rq = inspectExternalRun(quota.dir, quota.meta, { now: quota.now, isPidAlive });
+const rq = inspectExternalRun(quota.dir, quota.meta, { now: quota.now, isPidAlive, processTable: [] });
 assert.equal(rq.attentionKind, 'quota', 'quota still alerts');
 
 const events = [];

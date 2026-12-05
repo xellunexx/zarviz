@@ -35,7 +35,7 @@
   function stateLabel(agent) {
     if (!agent) return 'Unknown';
     if (agent.attentionKind === 'timeout') return 'Timed out';
-    if (agent.state === 'stale') return 'Running';
+    if (agent.state === 'stale') return 'Unknown';
     return STATE_LABELS[agent.state] || String(agent.state || 'Unknown');
   }
 
