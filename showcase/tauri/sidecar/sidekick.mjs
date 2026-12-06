@@ -41,7 +41,7 @@ import {
 } from './store.mjs';
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
-import { createConfigReloader, isResyncAsk, prepareTurnParity, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
+import { createConfigReloader, isResyncAsk, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, assembleDeepRecall, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
 import { createCtxSourceTool } from './rolling.mjs';
 import { closeByRef, createWorkingSetTool, deliverLaneNews, ingestOpenItems, listWorkingItems, reloadWorkingSet, syncPlanSteps } from './workingset.mjs';
@@ -261,6 +261,11 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
 }
 setAutoReloadEnabled(config.memAutoReload !== false);
 const reloadConfigIfChanged = createConfigReloader(CONFIG_PATH, config);
+reviewQueue.configure({
+  existingJobs: () => listJobs(),
+  routeCaptureEnabled: () => resolveCaptureSwitches(config).memCaptureRouter,
+});
+const listCanonEntries = () => readCanonEntries(config.canonFile || undefined);
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
 // found in root again (each new chat looks again; a saved one is never replaced). File tools, prompt and skills follow it.
 const brain = () => resolveBrain(config.secondBrain, HOME);
@@ -1263,6 +1268,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
     listJobs,
     listCommitments,
     listWorkingItems,
+    listCanonEntries,
     logLine,
   });
   const allFacts = listFacts(), knowledgeIndex = loadKnowledgeIndex();
@@ -1617,6 +1623,7 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     listCommitments,
     listInflightPending: () => inflight.pending(),
     listWorkingItems,
+    listCanonEntries,
     clearLiveBlocks: () => liveBlocks.clear(),
     config,
     logLine,

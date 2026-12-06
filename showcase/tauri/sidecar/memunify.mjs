@@ -520,6 +520,8 @@ export function buildCanonIndexEntry(entry, existing = null) {
   };
 }
 
+export const defaultCanonFile = () => path.join(dataPaths().dir, 'canon.json');
+
 export function loadCanonStaging(file) {
   if (!file || !existsSync(file)) return [];
   try {
@@ -529,6 +531,12 @@ export function loadCanonStaging(file) {
   } catch {
     return [];
   }
+}
+
+/** Reads the canonical Data/canon.json file when present; returns null if absent so parity never prunes manual canon entries. */
+export function readCanonEntries(file = defaultCanonFile()) {
+  if (!file || !existsSync(file)) return null;
+  return loadCanonStaging(file);
 }
 
 export function syncCanonEntriesToIndex(entries = [], indexFile = defaultIndexFile()) {

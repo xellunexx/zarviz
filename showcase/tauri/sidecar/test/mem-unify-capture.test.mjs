@@ -5,6 +5,7 @@
 // T22 (concurrent remote syncPass merge + local confirm write loses zero facts, writes *.before-merge.json, indexes both),
 // plus S6 canon staging loader into canonical knowledge-index.json.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s07-'));
 process.env.HOME = tmpHome;
@@ -250,12 +252,129 @@ async function testS6CanonStagingLoader() {
   console.log('S6 canon loader pass: canon entries loaded and synced into knowledge-index.json');
 }
 
+// S07-W1 (S07-A): Production reviewQueue singleton must be configurable with real listJobs() (no second instance, no cycle)
+// so auto-learned skill candidates see existing recurring jobs and reject cross-kind duplicates.
+async function testS07W1SingletonReviewQueueSeesExistingJobs() {
+  const { reviewQueue } = await import(modUrl('reviewqueue.mjs'));
+  assert.equal(typeof reviewQueue.configure, 'function', 'S07-W1: reviewQueue singleton exports configure()');
+
+  const job = await jobs.addJob({
+    title: 'Morning inbox triage',
+    brief: 'Check inbox every morning and summarize urgent mail.',
+    due: Date.now() + 3_600_000,
+    repeat: 'daily',
+  });
+  await store.flushWrites();
+
+  reviewQueue.configure({
+    existingJobs: () => jobs.listJobs(),
+    routeCaptureEnabled: () => true,
+  });
+
+  const res = await reviewQueue.queue('skill', {
+    name: 'Morning inbox triage skill',
+    description: 'Every morning check inbox and summarize urgent mail.',
+    steps: '1. Open inbox\n2. Summarize urgent mail',
+    keywords: ['inbox', 'triage'],
+    paths: ['inbox'],
+    project: 'mail',
+    howToSummary: 'Check inbox every morning and summarize urgent mail.',
+    context: 'Daily inbox routine',
+  }, { source: 'learn_skill' });
+  assert.equal(res.status, 'duplicate_job', `S07-W1: singleton reviewQueue must reject skill duplicating job ${job.id}, got ${res.status}`);
+  assert.equal(res.existingJob?.id, job.id, 'S07-W1: returned existingJob matches real jobs.listJobs() entry');
+
+  const sidekickSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(sidekickSrc, /reviewQueue\.configure\(\{[\s\S]{0,200}existingJobs:\s*\(\)\s*=>\s*listJobs\(\)/, 'S07-W1: sidekick.mjs wires real listJobs() into singleton reviewQueue.configure()');
+  console.log('S07-W1 pass: production reviewQueue singleton checks real listJobs() and rejects cross-kind job duplicate');
+}
+
+// S07-W2 (S07-B): Real sidekick.mjs live parity (resync + livePrompt prepareTurnParity) loads Data/canon.json
+// through readCanonEntries and syncs canon entries into knowledge-index.json automatically.
+async function testS07W2LiveParityReadsCanonEntriesInProduction() {
+  assert.equal(typeof memunify.readCanonEntries, 'function', 'S07-W2: memunify exports readCanonEntries()');
+
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s07-canon-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    fs.mkdirSync(skDataDir, { recursive: true });
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({
+      onboarded: true,
+      introDone: true,
+      ctxLayers: 'on',
+    }));
+    fs.writeFileSync(path.join(skDataDir, 'canon.json'), JSON.stringify({
+      version: 1,
+      entries: [
+        { id: 'canon-live-01', text: 'All memory, skills, rules, and routines form one canonical index.', keywords: ['canon', 'unify'], context: 'Production canon staging entry' },
+      ],
+    }, null, 2), 'utf8');
+
+    const env = { ...process.env, HOME: skHome, USERPROFILE: skHome, JARVIS_DATA_DIR: skDataRoot, JARVIS_DEVIN: path.join(skHome, 'no-devin.cmd') };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '', stderr = '';
+    const uiMsgs = [];
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let idx = buf.indexOf('\n'); idx >= 0; idx = buf.indexOf('\n')) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.type === 'ui' && msg.msg) uiMsgs.push(msg.msg);
+        } catch {}
+      }
+    });
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+    const waitFor = async (pred, label, ms = 10_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const hit = pred();
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.fail(`S07-W2: timed out waiting for ${label}\nuiMsgs=${JSON.stringify(uiMsgs.slice(-8))}\nstderr=${stderr.slice(-1000)}`);
+    };
+    try {
+      send({ type: 'ui_ready' });
+      await new Promise((r) => setTimeout(r, 300));
+      send({ type: 'write_tap' });
+      const askMsg = await waitFor(() => uiMsgs.find((m) => m.kind === 'ask' && m.bar === true), 'ask bar');
+      send({ type: 'answer', id: askMsg.id, text: 'Jarvis, resync', trusted: true });
+      await waitFor(() => uiMsgs.find((m) => m.kind === 'say' && typeof m.text === 'string' && m.text.includes('Resynced local state')), 'resync summary');
+
+      const idxPath = path.join(skDataDir, 'knowledge-index.json');
+      assert.ok(fs.existsSync(idxPath), 'S07-W2: live sidekick created knowledge-index.json');
+      const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      assert.ok(idx.entries['canon:canon-live-01'], 'S07-W2: live sidekick parity synced Data/canon.json entry into knowledge-index.json');
+      assert.equal(idx.entries['canon:canon-live-01'].kind, 'canon');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+
+    // Also verify prepareTurnParity inside livePrompt passes listCanonEntries.
+    const sidekickSrc = fs.readFileSync(SIDEKICK, 'utf8');
+    assert.match(sidekickSrc, /prepareTurnParity\(\{[\s\S]{0,400}listCanonEntries/, 'S07-W2: livePrompt prepareTurnParity passes listCanonEntries');
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S07-W2 pass: live sidekick.mjs parity (resync + livePrompt) reads Data/canon.json and syncs canon entries to knowledge-index.json');
+}
+
 try {
   await testT05ExpiryFilteringAndVerbatimArchive();
   await testT08LearnSkillsSplitAndVoiceGuard();
   await testT09CaptureRouterCrossKindDedupeAndUpdateJobParity();
   await testT22ConcurrentSyncMergeAndLocalWrite();
   await testS6CanonStagingLoader();
+  await testS07W1SingletonReviewQueueSeesExistingJobs();
+  await testS07W2LiveParityReadsCanonEntriesInProduction();
   console.log('mem-unify-capture tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

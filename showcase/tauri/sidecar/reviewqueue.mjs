@@ -232,6 +232,14 @@ export function createReviewQueue({
   log = reviewLog,
   now = () => Date.now(),
 } = {}) {
+  let getExistingJobs = existingJobs;
+  let getRouteCaptureEnabled = routeCaptureEnabled;
+  let getConfidenceEnabled = confidenceEnabled;
+  function configure(opts = {}) {
+    if (typeof opts.existingJobs === 'function') getExistingJobs = opts.existingJobs;
+    if (typeof opts.routeCaptureEnabled === 'function') getRouteCaptureEnabled = opts.routeCaptureEnabled;
+    if (typeof opts.confidenceEnabled === 'function') getConfidenceEnabled = opts.confidenceEnabled;
+  }
   const dirOf = (kind) => path.join(dir, kind === 'skill' ? 'skills' : 'facts');
   const fileOf = (kind, id) => path.join(dirOf(kind), `${id}.json`);
   const tombFile = path.join(dir, 'denied.json');
@@ -305,10 +313,10 @@ export function createReviewQueue({
     const routed = routeCapture({
       kind,
       candidate: clean,
-      jobs: existingJobs(),
+      jobs: getExistingJobs(),
       skills: existingSkills(),
       facts: existingFacts(),
-      enabled: routeCaptureEnabled(),
+      enabled: getRouteCaptureEnabled(),
     });
     if (routed.action === 'reject_existing_job') {
       log('review_duplicate_job', { kind, name: labelOf(clean), jobId: routed.existingJob?.id, at: new Date(now()).toISOString() });
@@ -330,7 +338,7 @@ export function createReviewQueue({
     }
     // C02 Contradiction detection runs BEFORE C01 block so opposing facts ("always X" vs "never X", port 7200 vs 7300)
     // are ALWAYS surfaced as a side-by-side disputed clash card, never silently dropped as duplicates.
-    const clash = (kind === 'fact' && confidenceEnabled())
+    const clash = (kind === 'fact' && getConfidenceEnabled())
       ? detectContradictions({ ...clean, contradicts: candidate.contradicts }, existingFacts())
       : null;
 
@@ -380,7 +388,7 @@ export function createReviewQueue({
         ...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {}),
       });
       if (targetReplaceId && saved?.id) {
-        if (confidenceEnabled()) {
+        if (getConfidenceEnabled()) {
           await supersedeOldFact(targetReplaceId, saved.id);
         } else {
           await removeFact(targetReplaceId);
@@ -431,7 +439,7 @@ export function createReviewQueue({
     for (const x of list()) out.push(await deny(x.id));
     return out;
   }
-  return { list, queue, confirm, deny, confirmAll, denyAll, dir };
+  return { list, queue, confirm, deny, confirmAll, denyAll, configure, dir };
 }
 
 export const reviewQueue = createReviewQueue();
