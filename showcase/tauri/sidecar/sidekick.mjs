@@ -42,7 +42,7 @@ import {
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
 import { createConfigReloader, isResyncAsk, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
-import { assembleCore, assembleDeepRecall, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
+import { assembleCore, assembleDeepRecall, assembleWorking, composeMemorySections, markIdentityFacts } from './ctxlayers.mjs';
 import { createCtxSourceTool } from './rolling.mjs';
 import { closeByRef, createWorkingSetTool, deliverLaneNews, ingestOpenItems, listWorkingItems, reloadWorkingSet, syncPlanSteps } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
@@ -1300,11 +1300,26 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
     ? assembleWorking({ workingItems: listWorkingItems({ status: 'open' }), pendingCount: reviewQueue.list().length })
     : null;
   const doneBlock = done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : '';
-  const memory = `${core?.text ? `Core memory (always current):\n${core.text}\n` : ''}${workingSetBlock?.text ? `${workingSetBlock.text}\n` : ''}${lastDeepRecall ? `${lastDeepRecall}\n` : ''}${openBlock}${doneBlock}
-${knowledge.text || `You don't know anything lasting about ${userName} yet.`}${working ? `
+  const coreText = core?.text ? `Core memory (always current):\n${core.text}` : '';
+  const workingSetText = workingSetBlock?.text || '';
+  const deepText = lastDeepRecall || '';
+  const commitText = `${openBlock}${doneBlock}`.trim();
+  const knowledgeText = knowledge.text || `You don't know anything lasting about ${userName} yet.`;
+  const workText = [working, monitored].filter(Boolean).join('\n');
+  const workSigInput = `${working}\n${agentMonitor.workSignature()}`;
+  const sections = [
+    ...(coreText ? [{ key: 'core', label: 'Core memory', text: coreText }] : []),
+    ...(workingSetText ? [{ key: 'working', label: 'Working set', text: workingSetText }] : []),
+    ...(deepText ? [{ key: 'deep', label: 'Deep recall', text: deepText }] : []),
+    ...(commitText ? [{ key: 'commitments', label: 'Commitments', text: commitText }] : []),
+    { key: 'knowledge', label: 'Knowledge', text: knowledgeText },
+    ...(workText ? [{ key: 'work', label: 'Agents & work', text: workText, sigInput: workSigInput }] : []),
+  ];
+  const memory = `${coreText ? `${coreText}\n` : ''}${workingSetText ? `${workingSetText}\n` : ''}${deepText ? `${deepText}\n` : ''}${openBlock}${doneBlock}
+${knowledgeText}${working ? `
 ${working}` : ''}${monitored ? `
 ${monitored}` : ''}`;
-  return { turn, memory, knowledgeChars: knowledge.chars, activeKeywords: knowledge.active, coreChars: core?.chars ?? 0 };
+  return { turn, memory, sections, knowledgeChars: knowledge.chars, activeKeywords: knowledge.active, coreChars: core?.chars ?? 0 };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
@@ -1336,26 +1351,39 @@ function withLive(msgs) {
   const cleanOf = (m) => (typeof m.content === 'string' ? stripLive(m.content)
     : m.content.map((p, j) => (j === 0 && p.type === 'text' ? { ...p, text: stripLive(p.text) } : p)));
   const keyOf = (c) => textOf(c).slice(0, 300);
-  // The memory section the model sees as newest, from the messages still in this (fitted) history.
-  let carried = null;
-  for (let i = last - 1; i >= 0 && !carried; i--) if (msgs[i].role === 'user') carried = liveBlocks.get(keyOf(cleanOf(msgs[i])))?.sig ?? null;
+  // The per-section memory signatures the model still sees in this (fitted) history.
+  const carriedSigs = {};
+  for (let i = 0; i < last; i++) {
+    if (msgs[i].role !== 'user') continue;
+    const prev = liveBlocks.get(keyOf(cleanOf(msgs[i])));
+    if (prev?.sentSigs) Object.assign(carriedSigs, prev.sentSigs);
+  }
+  const reliesMissing = (had) => {
+    if (!had?.reliesSigs) return false;
+    return Object.entries(had.reliesSigs).some(([k, s]) => carriedSigs[k] !== s);
+  };
   return msgs.map((m, i) => {
     if (m.role !== 'user') return m;
     const clean = cleanOf(m), key = keyOf(clean);
     if (i !== last && !liveBlocks.has(key)) return clean === m.content ? m : { ...m, content: clean };
     const had = liveBlocks.get(key);
-    // Made fresh unless already made; remade if the older copy it relied on has been trimmed away since.
-    if (i === last && (!had || (had.sig === null && had.relies !== carried))) {
+    // Made fresh unless already made; remade if any earlier section copy it relied on has been trimmed away since.
+    if (i === last && (!had || reliesMissing(had))) {
       const sourceMeta = config.ctxLayers === 'on' ? turnProvenance.get(provenanceKey(clean)) : null;
       const live = config.ctxLayers === 'on'
         ? livePrompt(sourceMeta?.rawText ?? textOf(clean))
         : livePrompt(textOf(clean));
-      const sig = sigOf(live.memory), send = sig !== carried;
-      const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
-      liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
-      logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
+      const composed = composeMemorySections(live.sections, carriedSigs, sigOf);
+      const memory = composed.block;
+      liveBlocks.set(key, {
+        block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`,
+        sig: composed.changedKeys.length ? composed.sig : null,
+        sentSigs: composed.sentSigs,
+        reliesSigs: composed.reliesSigs,
+      });
+      logLine('live', { memory: composed.changedKeys.length ? composed.sig : null, changedSections: composed.changedKeys, chars: live.turn.length + memory.length });
       const systemChars = system().length;
-      logLine('prompt_size', { systemChars, liveTurnChars: live.turn.length, memoryChars: live.memory.length, knowledgeChars: live.knowledgeChars ?? 0, activeKeywords: live.activeKeywords ?? [], estTokens: Math.round((systemChars + live.turn.length + memory.length) / 3.6) });
+      logLine('prompt_size', { systemChars, liveTurnChars: live.turn.length, memoryChars: memory.length, knowledgeChars: live.knowledgeChars ?? 0, activeKeywords: live.activeKeywords ?? [], estTokens: Math.round((systemChars + live.turn.length + memory.length) / 3.6) });
     }
     const block = liveBlocks.get(key).block;
     if (typeof clean === 'string') return { ...m, content: block + clean };

@@ -7,10 +7,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(sidecarDir, '..', '..', '..');
+const PANEL_JS = process.env.JARVIS_PANEL_JS || path.join(repoRoot, 'showcase', 'panel', 'panel.js');
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s08-'));
@@ -171,9 +175,227 @@ function testB8StableWorkSignatureIgnoresLatestActivityChurn() {
   console.log('B8 pass: #work signature ignores volatile latestActivity churn and reacts to state changes');
 }
 
+// Helper: execute real showcase/panel/panel.js in a minimal DOM harness and inspect rendered text.
+function renderRealPanel(statePatch, tabName = 'memory') {
+  const byId = new Map();
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.className = '';
+      this._id = '';
+      this.textContent = '';
+      this.hidden = false;
+      this.style = { setProperty() {} };
+      this.dataset = {};
+      this.classList = {
+        _set: new Set(),
+        add: (...xs) => xs.forEach((x) => this.classList._set.add(x)),
+        remove: (...xs) => xs.forEach((x) => this.classList._set.delete(x)),
+        toggle: (x, f) => (f === undefined ? (this.classList._set.has(x) ? this.classList._set.delete(x) : this.classList._set.add(x)) : (f ? this.classList._set.add(x) : this.classList._set.delete(x))),
+        contains: (x) => this.classList._set.has(x),
+      };
+    }
+    get id() { return this._id; }
+    set id(v) { this._id = String(v); if (this._id) byId.set(this._id, this); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'id') this.id = v; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    addEventListener(ev, fn) { this.listeners.set(ev, fn); }
+    append(...kids) {
+      for (const k of kids) {
+        if (k == null || k === false) continue;
+        this.children.push(typeof k === 'string' ? { textContent: k, children: [] } : k);
+      }
+    }
+    replaceChildren(...kids) { this.children = []; this.append(...kids); }
+    replaceWith() {}
+    remove() {}
+    focus() {}
+    getClientRects() { return [{ width: 100, height: 20 }]; }
+    getBoundingClientRect() { return { top: 0, left: 0, width: 600, height: 400 }; }
+    querySelectorAll() { return []; }
+    querySelector() { return null; }
+    closest() { return { scrollTop: 0 }; }
+    get scrollTop() { return 0; }
+    set scrollTop(_) {}
+    get offsetHeight() { return 20; }
+    get clientHeight() { return 400; }
+    get scrollHeight() { return 200; }
+  }
+  const body = new FakeEl('body');
+  const root = new FakeEl('main'); root.id = 'page';
+  const nav = new FakeEl('nav'); nav.id = 'nav';
+  const note = new FakeEl('div'); note.id = 'note';
+  const hdr = new FakeEl('div'); hdr.id = 'hdr';
+  const ver = new FakeEl('span'); ver.id = 'ver';
+  const foot = new FakeEl('div'); foot.id = 'foot';
+  const content = new FakeEl('div'); content.id = 'content';
+  const title = new FakeEl('h1'); title.id = 'title';
+  const doc = {
+    body,
+    documentElement: new FakeEl('html'),
+    activeElement: null,
+    createElement: (t) => new FakeEl(t),
+    getElementById: (id) => {
+      if (!byId.has(id)) { const n = new FakeEl('div'); n.id = id; }
+      return byId.get(id);
+    },
+    querySelector: () => new FakeEl('div'),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  const win = {
+    document: doc,
+    location: { search: '' },
+    __TAURI__: { core: { invoke: async () => null } },
+    addEventListener: () => {},
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: async () => ({ json: async () => ({ updates: [] }) }),
+    URLSearchParams,
+    setTimeout: (fn) => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Set,
+    Map,
+    RegExp,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    Error,
+  };
+  win.window = win;
+  win.globalThis = win;
+  const ctx = vm.createContext(win);
+  vm.runInContext(fs.readFileSync(PANEL_JS, 'utf8'), ctx, { filename: 'panel.js' });
+
+  const baseState = {
+    version: '0.2.12',
+    status: { state: 'ready', line: 'Ready' },
+    update: { available: null, checking: false, result: null },
+    name: 'JARVIS',
+    look: 'jarvis',
+    looks: [['jarvis', 'JARVIS']],
+    size: 'default',
+    sizes: [['default', 'Default']],
+    providers: [],
+    localServers: [],
+    facts: [],
+    rules: [],
+    ruleStatus: { count: 0, cap: 30, tokens: 0, tokenCap: 2500, over: false },
+    reviewQueue: [],
+    jobs: [],
+    connections: [],
+    memorySinks: [],
+    skills: [],
+    commitments: [],
+    recent: [],
+    learnSkills: false,
+    learnFacts: true,
+    ctxLayers: true,
+    keywordSplitHint: null,
+    tab: tabName,
+    ...statePatch,
+  };
+  win.__panel({ kind: 'state', state: baseState });
+  const collectText = (node) => {
+    if (!node) return '';
+    const own = typeof node.textContent === 'string' ? node.textContent : '';
+    const kids = Array.isArray(node.children) ? node.children.map(collectText).join('\n') : '';
+    return [own, kids].filter(Boolean).join('\n');
+  };
+  return {
+    text: [...byId.values()].map(collectText).join('\n'),
+    byId,
+  };
+}
+
+// S08-W1 (S08-A): panel.js visibly renders state.keywordSplitHint with keyword and item count on the Memory page.
+function testS08W1PanelRendersKeywordSplitHint() {
+  const hint = 'Broad keyword(s) (platform) loaded 120 compact cards (~3200 tokens). Consider splitting into narrower keywords.';
+  const rendered = renderRealPanel({ keywordSplitHint: hint }, 'memory');
+  assert.ok(rendered.text.includes('platform'), `S08-W1: panel.js Memory page must display broad keyword name, got:\n${rendered.text.slice(0, 400)}`);
+  assert.ok(rendered.text.includes('120'), `S08-W1: panel.js Memory page must display loaded item count (120)`);
+  assert.match(rendered.text, /split/i, 'S08-W1: panel.js Memory page must display split-keyword hint');
+
+  const noHint = renderRealPanel({ keywordSplitHint: null }, 'memory');
+  assert.ok(!noHint.byId.has('keyword-split-hint') || !noHint.text.includes('Consider splitting'), 'S08-W1: no split hint shown when keywordSplitHint is null');
+  console.log('S08-W1 pass: real panel.js renders keywordSplitHint with keyword and item count');
+}
+
+// S08-W2 (S08-B): Per-section memory signatures resend ONLY changed sections and use stableWorkSignature for #work
+// so ticking timestamps / latestActivity churn does NOT resend unchanged sections or #work.
+async function testS08W2PerSectionSignaturesAndStableWorkInSidekick() {
+  const ctxlayers = await import(modUrl('ctxlayers.mjs'));
+  assert.equal(typeof ctxlayers.composeMemorySections, 'function', 'S08-W2: ctxlayers exports composeMemorySections');
+
+  const workSig1 = agentmonitor.stableWorkSignature([
+    { id: 'r1', source: 'external', state: 'running', active: true, needsAttention: false, latestActivity: 'tick 04:01' },
+  ]);
+  const workSig2 = agentmonitor.stableWorkSignature([
+    { id: 'r1', source: 'external', state: 'running', active: true, needsAttention: false, latestActivity: 'tick 04:09' },
+  ]);
+  assert.equal(workSig1, workSig2, 'S08-W2: stableWorkSignature ignores timestamp/latestActivity churn');
+
+  const turn1 = ctxlayers.composeMemorySections([
+    { key: 'core', label: 'Core memory', text: 'Core identity: Xel\nRule: Always test.' },
+    { key: 'working', label: 'Working set', text: '- w1: Finish S08' },
+    { key: 'knowledge', label: 'Knowledge', text: '- f1: Node 22 runtime' },
+    { key: 'work', label: 'Agents & work', text: 'External run r1: tick 04:01', sigInput: workSig1 },
+  ], null);
+  assert.deepEqual(turn1.changedKeys.sort(), ['core', 'knowledge', 'work', 'working'], 'S08-W2: first turn sends all non-empty sections');
+  assert.ok(turn1.block.includes('Core identity: Xel'), 'S08-W2: turn 1 includes core');
+  assert.ok(turn1.block.includes('External run r1: tick 04:01'), 'S08-W2: turn 1 includes work');
+
+  // Turn 2: ONLY knowledge changes, AND work's display text has new timestamp while workSig stays identical!
+  const turn2 = ctxlayers.composeMemorySections([
+    { key: 'core', label: 'Core memory', text: 'Core identity: Xel\nRule: Always test.' },
+    { key: 'working', label: 'Working set', text: '- w1: Finish S08' },
+    { key: 'knowledge', label: 'Knowledge', text: '- f1: Node 22 runtime\n- f2: Tauri 2 desktop' },
+    { key: 'work', label: 'Agents & work', text: 'External run r1: tick 04:09', sigInput: workSig2 },
+  ], turn1.nextSigs);
+  assert.deepEqual(turn2.changedKeys, ['knowledge'], `S08-W2: ONLY changed section (knowledge) must resend, got: ${JSON.stringify(turn2.changedKeys)}`);
+  assert.ok(turn2.block.includes('Tauri 2 desktop'), 'S08-W2: turn 2 includes updated knowledge section');
+  assert.ok(!turn2.block.includes('Core identity: Xel'), 'S08-W2: turn 2 omits unchanged core section');
+  assert.ok(!turn2.block.includes('Finish S08'), 'S08-W2: turn 2 omits unchanged working section');
+  assert.ok(!turn2.block.includes('tick 04:09'), 'S08-W2: turn 2 omits #work because stableWorkSignature did not change');
+
+  // Turn 3: Nothing changes (except work timestamp) -> empty delta block!
+  const turn3 = ctxlayers.composeMemorySections([
+    { key: 'core', label: 'Core memory', text: 'Core identity: Xel\nRule: Always test.' },
+    { key: 'working', label: 'Working set', text: '- w1: Finish S08' },
+    { key: 'knowledge', label: 'Knowledge', text: '- f1: Node 22 runtime\n- f2: Tauri 2 desktop' },
+    { key: 'work', label: 'Agents & work', text: 'External run r1: tick 04:15', sigInput: workSig2 },
+  ], turn2.nextSigs);
+  assert.deepEqual(turn3.changedKeys, [], 'S08-W2: zero sections resend when only timestamps changed');
+  assert.equal(turn3.block, '', 'S08-W2: empty block when no section changed');
+
+  // Verify production sidekick.mjs wires composeMemorySections + agentMonitor.workSignature() in withLive/livePrompt.
+  const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(skSrc, /composeMemorySections\(/, 'S08-W2: sidekick.mjs withLive uses per-section composeMemorySections()');
+  assert.match(skSrc, /agentMonitor\.workSignature\(\)/, 'S08-W2: sidekick.mjs wires agentMonitor.workSignature() (stableWorkSignature) for #work');
+  console.log('S08-W2 pass: per-section signatures resend only changed sections and use stableWorkSignature for #work in production');
+}
+
 try {
   testT07UncappedKeywordTriangleAndGenericUnicodeTrigger();
   testB8StableWorkSignatureIgnoresLatestActivityChurn();
+  testS08W1PanelRendersKeywordSplitHint();
+  await testS08W2PerSectionSignaturesAndStableWorkInSidekick();
   console.log('ctx-trigger tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

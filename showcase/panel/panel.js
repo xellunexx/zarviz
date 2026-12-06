@@ -457,6 +457,9 @@
       el('div', { className: 'mhead' },
         tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['rules', 'Rules'], ['review', `Review${(state.reviewQueue ?? []).length ? ` (${(state.reviewQueue ?? []).length})` : ''}`], ['commits', 'Commitments'], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
+      state.keywordSplitHint
+        ? el('div', { className: 'group', id: 'keyword-split-hint' }, el('p', { className: 'late', textContent: state.keywordSplitHint }))
+        : null,
       ...(on === 'commits' ? commitList() : on === 'sinks' ? sinkList() : on === 'rules' ? ruleList() : on === 'review' ? reviewList() : factList()),
     ];
   }

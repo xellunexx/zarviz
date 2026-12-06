@@ -1,5 +1,6 @@
 // P0 context-layer Core assembly. Pure and deterministic: it selects only facts the operator already confirmed.
 // Identity, pinned rules and open commitment ids are never budget-trimmed.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeWordsText, unicodeWords } from './textnorm.mjs';
@@ -231,4 +232,41 @@ export async function assembleDeepRecall({
   if (!kept.length) return { text: '', hits: [], chars: 0, tokens: 0 };
   const text = lines.join('\n');
   return { text, hits: kept, chars: text.length, tokens: estTokens(text) };
+}
+
+const defaultSectionSig = (s) => createHash('sha256').update(String(s ?? '')).digest('hex').slice(0, 8);
+
+/**
+ * S08 (B8): Per-section memory delta composer.
+ * Each section ({ key, label, text, sigInput? }) is hashed independently so unchanged sections are never resent,
+ * and #work can hash via agentMonitor.workSignature() (stableWorkSignature) so ticking timestamps / latestActivity
+ * churn does not invalidate prompt-cache prefixes.
+ */
+export function composeMemorySections(sections = [], carriedSigs = null, sigFn = defaultSectionSig) {
+  const prev = carriedSigs && typeof carriedSigs === 'object' ? carriedSigs : {};
+  const nextSigs = {};
+  const sentSigs = {};
+  const reliesSigs = {};
+  const changedKeys = [];
+  const parts = [];
+
+  for (const sec of Array.isArray(sections) ? sections : []) {
+    if (!sec || !sec.key) continue;
+    const text = String(sec.text ?? '').trim();
+    if (!text) continue;
+    const basis = sec.sigInput != null ? String(sec.sigInput) : text;
+    const secSig = sigFn(basis);
+    nextSigs[sec.key] = secSig;
+    if (prev[sec.key] === secSig) {
+      reliesSigs[sec.key] = secSig;
+      continue;
+    }
+    sentSigs[sec.key] = secSig;
+    changedKeys.push(sec.key);
+    parts.push(`\nMemory #${sec.key}:${secSig} (${sec.label || sec.key}; only sent again when it changes):\n${text}`);
+  }
+
+  const block = parts.join('');
+  const sig = sigFn(JSON.stringify(nextSigs));
+  return { block, changedKeys, nextSigs, sentSigs, reliesSigs, sig };
 }
