@@ -59,6 +59,17 @@ async function realBuild() {
 }
 const base = (p) => slash(p).split('/').pop();
 const edgeHas = (map, kind, a, b) => map.edges.some((e) => e[0] === kind && e[1] === base(a) && e[2] === base(b));
+const sourceLines = (rel) => fs.readFileSync(path.join(repoRoot, ...rel.split('/')), 'utf8').split(/\r?\n/);
+const uniqueSourceLine = (rel, anchor, label) => {
+  const lines = sourceLines(rel);
+  const hits = [];
+  lines.forEach((text, i) => {
+    const match = anchor instanceof RegExp ? anchor.test(text) : text.includes(anchor);
+    if (match) hits.push(i + 1);
+  });
+  assert.equal(hits.length, 1, `${label} anchor must match exactly one line (${hits.length})`);
+  return { line: hits[0], lines };
+};
 
 test('CM-T01', async () => {
   const r = await realBuild();
@@ -195,21 +206,42 @@ test('CM-T08', async () => {
 
 test('CM-T09', async () => {
   const r = await realBuild();
+  const panelFile = 'showcase/panel/panel.js';
+  const sidekickFile = 'showcase/tauri/sidecar/sidekick.mjs';
+  const rustFile = 'showcase/tauri/src-tauri/src/main.rs';
+  const panelAct = uniqueSourceLine(panelFile, "state.learnSkills != null ? toggle('Learn skills'", 'panel learnskills act');
   const panel = r.map.boundary.panel.find((x) => x.act === 'learnskills');
-  assert.equal(panel?.line, 1090);
-  const panelText = fs.readFileSync(path.join(repoRoot, 'showcase', 'panel', 'panel.js'), 'utf8').split(/\r?\n/);
-  assert.match(panelText[13], /\bact\b/, 'panel.js:14 act helper');
-  assert.match(panelText[10], /\bsend\b/, 'panel.js:11 send helper');
+  assert.equal(panel?.line, panelAct.line);
+  const panelText = panelAct.lines;
+  const actHelper = uniqueSourceLine(panelFile, "const act = (id, away = false) => { if (away) hide(); send({ type: 'menu', id }); };", 'panel act helper');
+  const sendHelper = uniqueSourceLine(panelFile, "const send = (msg) => invoke('sidecar_send', { msg }).catch(() => {});", 'panel send helper');
+  assert.match(panelText[actHelper.line - 1], /\bact\b/, 'panel.js act helper');
+  assert.match(panelText[sendHelper.line - 1], /\bsend\b/, 'panel.js send helper');
+  const tauriLine = uniqueSourceLine(rustFile, /^fn sidecar_send\(app: AppHandle, msg: Value\) \{$/, 'tauri sidecar_send');
   const tauri = r.map.boundary.tauriCommands.find((x) => x.name === 'sidecar_send');
-  assert.equal(tauri?.line, 328);
+  assert.equal(tauri?.line, tauriLine.line);
+  const stdinLine = uniqueSourceLine(sidekickFile, "if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));", 'stdin menu dispatch');
   const stdin = r.map.boundary.stdin.find((x) => x.type === 'menu');
-  assert.equal(stdin?.line, 3913);
-  assert.ok(r.map.internals.some((x) => x.name === 'onMenu' && x.line === 3275));
+  assert.equal(stdin?.line, stdinLine.line);
+  const onMenuLine = uniqueSourceLine(sidekickFile, /^async function onMenu\(id, via\) \{$/, 'onMenu function');
+  assert.ok(r.map.internals.some((x) => x.name === 'onMenu' && x.line === onMenuLine.line));
+  const learnskillsLine = uniqueSourceLine(sidekickFile, "else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }", 'learnskills menu id');
   const menu = r.map.boundary.menu.find((x) => x.id === 'learnskills');
-  assert.equal(menu?.line, 3437);
+  assert.equal(menu?.line, learnskillsLine.line);
   assert.equal(menu?.handler, 'onMenu');
   assert.ok(menu.config.includes('learnSkills'));
-  for (const line of [1670, 1750, 1810, 1826, 2240]) assert.ok(r.map.config.learnSkills.reads.includes(line), `config.learnSkills missing reader ${line}`);
+  assert.ok(r.map.config.learnSkills, 'config.learnSkills readers exist');
+  const readerAnchors = [
+    ['fold', "const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });"],
+    ['memory', "const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];"],
+    ['queue source gate', "if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {"],
+    ['run gate', 'if (!p || !config.model || config.learnSkills === false) return;'],
+    ['shouldLearn', 'learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });'],
+  ];
+  for (const [label, anchor] of readerAnchors) {
+    const line = uniqueSourceLine(sidekickFile, anchor, `config.learnSkills ${label}`).line;
+    assert.ok(r.map.config.learnSkills.reads.includes(line), `config.learnSkills missing ${label} reader ${line}`);
+  }
 });
 
 test('CM-T10', async () => {
@@ -487,7 +519,9 @@ test('CM-T28', async () => {
 test('CM-T29', async () => {
   const real = await realBuild();
   const menu = real.map.boundary.menu;
-  const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === 3390) || (x.id === 'gemini' && x.line === 3395));
+  const elevenProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.elevenlabsModel = id.slice(16); saveConfig(); if (tts().id === 'elevenlabs') speech.setModel(config.elevenlabsModel); menu();", 'elevenlabs property access');
+  const geminiProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.geminiModel = id.slice(12); saveConfig(); if (tts().id === 'gemini') speech.setModel(config.geminiModel); menu();", 'gemini property access');
+  const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === elevenProp.line) || (x.id === 'gemini' && x.line === geminiProp.line));
   assert.deepEqual(falseProps, [], 'property access tts().id === must never count as a menu id');
   assert.equal(menu.length, 93, 'exact proven onMenu id count without property-access false positives');
   assert.deepEqual(menu.filter((x) => x.handler !== 'onMenu'), [], 'all remaining menu ids are inside onMenu');

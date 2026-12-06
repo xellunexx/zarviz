@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Codemap source-derived line oracles and path-expression tracing
+Local working tree only; no commit, build, bundle, dependency install, network access or live Jarvis data write.
+- The codemap boundary tests now derive real source-line expectations from unique anchors in the source files instead of pinning line numbers from an older tree. The same assertions still cover the panel `learnskills` action and helpers, the Rust `sidecar_send` command, stdin menu dispatch, `onMenu`, the `learnskills` menu handler and its `learnSkills` readers; the false-positive menu regression lines are source-derived too.
+- Store-path expression tracing now scans identifiers only in the code portions of expressions, not inside quoted strings, template text, comments or regex literals. Words inside a path literal such as `denied.json` can no longer pull unrelated same-named variables into the trace and overcredit a write to `pending/facts` or `pending/skills`.
+- Measured: at the lane base the focused codemap test failed CM-T09 with `3926 !== 3913`; after the oracle and tracer fixes the full focused codemap file exits 0 with CM-T00 through CM-T29 passing. A copied source tree shifted by five lines still passes the CM-T09 logic while the old pinned oracle fails there, and all five off-by-one extraction mutants (panel act, Tauri command, stdin, menu id and config reader) are killed. CM-T13 was independently red on the `addTombstone` overcredit before the tracer fix and green after it.
+
 ### Watcher liveness: quiet work is not death
 Watcher lane only; no live install was rebuilt, swapped, pushed or installed.
 - The external-run watcher no longer treats output silence or one missing recorded PID as death. A run is alive when a verified recorded process is present; when no PID was recorded, fresh file or lane PROGRESS activity from the current run can prove work. Once every recorded PID is confirmed gone and no completion marker exists, descendant processes, process-table rows and later file writes cannot resurrect the run. Activity from before a new scheduled run does not count for that run, and a confirmed reused PID still outranks weak activity evidence.

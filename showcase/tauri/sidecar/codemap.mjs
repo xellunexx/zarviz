@@ -801,11 +801,77 @@ function definitionsOf(id, scopeText, paramText) {
   return out;
 }
 
+function identifierScanText(text) {
+  const src = String(text ?? '');
+  const out = src.split('');
+  let depth = 0, state = 'code', quote = '', esc = false, cls = false;
+  const interpolations = [];
+  const blank = (i) => { out[i] = ' '; };
+  const regexOpen = (before) => /(?:^|[=(:,!&|?;{}>])\s*(?:return\s+|throw\s+|case\s+|yield\s+)?$/.test(before.slice(-30));
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i], n = src[i + 1];
+    if (state === 'line') { blank(i); if (c === '\n') state = 'code'; continue; }
+    if (state === 'block') {
+      blank(i);
+      if (c === '*' && n === '/') { blank(i + 1); state = 'code'; i++; }
+      continue;
+    }
+    if (state === 'string') {
+      blank(i);
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === quote) state = 'code';
+      continue;
+    }
+    if (state === 'regex') {
+      blank(i);
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '[') cls = true;
+      else if (c === ']') cls = false;
+      else if (c === '/' && !cls) state = 'code';
+      continue;
+    }
+    if (state === 'template') {
+      blank(i);
+      if (esc) { esc = false; continue; }
+      if (c === '\\') { esc = true; continue; }
+      if (c === '`') { state = 'code'; continue; }
+      if (c === '$' && n === '{') {
+        blank(i + 1);
+        depth++;
+        interpolations.push(depth);
+        state = 'code';
+        i++;
+      }
+      continue;
+    }
+    if (c === '/' && n === '/') { blank(i); blank(i + 1); state = 'line'; i++; continue; }
+    if (c === '/' && n === '*') { blank(i); blank(i + 1); state = 'block'; i++; continue; }
+    if (c === "'" || c === '"') { blank(i); state = 'string'; quote = c; esc = false; continue; }
+    if (c === '`') { blank(i); state = 'template'; esc = false; continue; }
+    if (c === '/' && n !== '/' && n !== '*' && regexOpen(src.slice(Math.max(0, i - 30), i))) { blank(i); state = 'regex'; esc = false; cls = false; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') {
+      if (interpolations.length && depth === interpolations[interpolations.length - 1]) {
+        blank(i);
+        depth--;
+        interpolations.pop();
+        state = 'template';
+        esc = false;
+        continue;
+      }
+      depth--;
+    }
+  }
+  return out.join('');
+}
+
 function traceExpr(expr, scope, matches, depth = 0, seen = new Set()) {
   if (!expr || depth > 7) return false;
   if (matches(expr)) return true;
   const skip = new Set(['path', 'join', 'const', 'let', 'return', 'await', 'async', 'new', 'true', 'false', 'null', 'undefined', 'kind', 'id', 'data', 'item', 'file', 'fs', 'JSON']);
-  for (const m of expr.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+  for (const m of identifierScanText(expr).matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
     const id = m[0];
     if (skip.has(id) || seen.has(id)) continue;
     for (const def of definitionsOf(id, scope.text, scope.params)) {
