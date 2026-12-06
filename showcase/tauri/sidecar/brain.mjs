@@ -109,13 +109,13 @@ const knownFacts = (facts) => (facts.length ? facts.map((f) => `- ${f.id}: ${f.t
 const OPEN_RULES = `open: operational items still unfinished or promised by either side (bugs found, pending reviews, installs needed, switches to flip, promised follow-ups) in whatever language was spoken. Exclude polite closing offers ("let me know if you need anything"). At most 5 items, each <=160 characters, with kind ("promise", "open", "install", "bug", "review", or "switch") and optional ref id.`;
 
 export const foldPrompt = (name) => `You compress the older part of a conversation between ${name} and their desktop companion, so the conversation can carry on without it. You never talk to ${name}; you only write JSON.
-Reply with one JSON object and nothing else: {"summary": "...", "facts": [{"text": "...", "replaces": "f123"}], "open": [{"kind": "promise|open|install", "text": "...", "ref": "..."}]}.
+Reply with one JSON object and nothing else: {"summary": "...", "facts": [{"text": "...", "replaces": "f123", "contradicts": ["f123"]}], "open": [{"kind": "promise|open|install", "text": "...", "ref": "..."}]}.
 summary: what a companion needs to carry on as if it remembered: what ${name} asked for and what was done (files, apps, pages, results, numbers, names), decisions and preferences stated, anything left open or promised. Merge the earlier summary in if there is one. Plain sentences, oldest first, past tense, at most about 400 words; no greetings, no commentary.
 facts: ${FACT_RULES(name)}
 ${OPEN_RULES}`;
 
 export const memoryPrompt = (name) => `You read a conversation between ${name} and their desktop companion and pick out what to remember about ${name}. You never talk to ${name}; you only write JSON.
-Reply with one JSON object and nothing else: {"facts": [{"text": "...", "keywords": ["subject"], "memoryType": "history", "context": "why this matters", "replaces": "f123"}], "open": [{"kind": "promise|open|install", "text": "...", "ref": "..."}]}.
+Reply with one JSON object and nothing else: {"facts": [{"text": "...", "keywords": ["subject"], "memoryType": "history", "context": "why this matters", "replaces": "f123", "contradicts": ["f123"]}], "open": [{"kind": "promise|open|install", "text": "...", "ref": "..."}]}.
 ${FACT_RULES(name)}
 ${OPEN_RULES}`;
 

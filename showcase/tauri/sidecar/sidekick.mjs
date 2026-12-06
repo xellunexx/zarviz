@@ -264,6 +264,7 @@ const reloadConfigIfChanged = createConfigReloader(CONFIG_PATH, config);
 reviewQueue.configure({
   existingJobs: () => listJobs(),
   routeCaptureEnabled: () => resolveCaptureSwitches(config).memCaptureRouter,
+  confidenceEnabled: () => config.ctxConfidence !== 'off',
 });
 const listCanonEntries = () => readCanonEntries(config.canonFile || undefined);
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
@@ -3182,8 +3183,8 @@ function panelState() {
     loggingIn,
     recent: activity.recent,
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
-    facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true })),
-    rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text })), ruleStatus: ruleStatus(),
+    facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true, confidence: f.confidence ?? null })),
+    rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text, confidence: f.confidence ?? null })), ruleStatus: ruleStatus(),
     reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why, confidence: x.confidence ?? null, conflicts: x.conflicts ?? null, conflictReason: x.conflictReason ?? null, possibleDuplicate: x.possibleDuplicate ?? null })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),

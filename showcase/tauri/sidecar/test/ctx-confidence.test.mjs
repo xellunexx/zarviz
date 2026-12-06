@@ -10,10 +10,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(sidecarDir, '..', '..', '..');
+const PANEL_JS = process.env.JARVIS_PANEL_JS || path.join(repoRoot, 'showcase', 'panel', 'panel.js');
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s09-'));
@@ -163,9 +167,185 @@ async function testT04ContradictionDetectionAndSupersedeNotDelete() {
   console.log('T04 pass: two-stage clash detection, disputed Core markers, and supersede-not-delete (replaced/replacedBy) verified');
 }
 
+// S09-W1 (S09-A): Both brain.mjs prompts document optional "contradicts": ["f..."] so Stage-2 clash detection is live.
+function testS09W1BrainPromptsDocumentOptionalContradicts() {
+  const fp = brain.foldPrompt('Xel');
+  const mp = brain.memoryPrompt('Xel');
+  assert.match(fp, /"contradicts"\s*:\s*\["f\d+"\]/, 'S09-W1: foldPrompt JSON shape must document optional "contradicts": ["f..."]');
+  assert.match(mp, /"contradicts"\s*:\s*\["f\d+"\]/, 'S09-W1: memoryPrompt JSON shape must document optional "contradicts": ["f..."]');
+  // Optional: responses without contradicts still parse cleanly.
+  const without = brain.parseBrain(JSON.stringify({ facts: [{ text: 'Xel uses dark mode' }] }), { knownIds: ['f1'] });
+  assert.equal(without.facts.length, 1);
+  assert.equal(without.facts[0].contradicts, undefined, 'S09-W1: contradicts remains optional');
+  console.log('S09-W1 pass: both brain.mjs prompts document optional contradicts[] field');
+}
+
+function renderPanelFacts(facts) {
+  const byId = new Map();
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.className = '';
+      this._id = '';
+      this.textContent = '';
+      this.hidden = false;
+      this.style = { setProperty() {} };
+      this.dataset = {};
+      this.classList = { _set: new Set(), add: (...xs) => xs.forEach((x) => this.classList._set.add(x)), remove: (...xs) => xs.forEach((x) => this.classList._set.delete(x)), toggle: () => {}, contains: (x) => this.classList._set.has(x) };
+    }
+    get id() { return this._id; }
+    set id(v) { this._id = String(v); if (this._id) byId.set(this._id, this); }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'id') this.id = v; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    addEventListener(ev, fn) { this.listeners.set(ev, fn); }
+    append(...kids) { for (const k of kids) { if (k == null || k === false) continue; this.children.push(typeof k === 'string' ? { textContent: k, children: [] } : k); } }
+    replaceChildren(...kids) { this.children = []; this.append(...kids); }
+    replaceWith() {}
+    remove() {}
+    focus() {}
+    getClientRects() { return [{ width: 100, height: 20 }]; }
+    getBoundingClientRect() { return { top: 0, left: 0, width: 600, height: 400 }; }
+    querySelectorAll() { return []; }
+    querySelector() { return null; }
+    closest() { return { scrollTop: 0 }; }
+    get scrollTop() { return 0; }
+    set scrollTop(_) {}
+    get offsetHeight() { return 20; }
+    get clientHeight() { return 400; }
+    get scrollHeight() { return 200; }
+  }
+  const doc = {
+    body: new FakeEl('body'),
+    documentElement: new FakeEl('html'),
+    activeElement: null,
+    createElement: (t) => new FakeEl(t),
+    getElementById: (id) => { if (!byId.has(id)) { const n = new FakeEl('div'); n.id = id; } return byId.get(id); },
+    querySelector: () => new FakeEl('div'),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  const win = {
+    document: doc, location: { search: '' }, __TAURI__: { core: { invoke: async () => null } },
+    addEventListener: () => {}, requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    navigator: { clipboard: { writeText: async () => {} } },
+    fetch: async () => ({ json: async () => ({ updates: [] }) }),
+    URLSearchParams, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    console, Date, Math, JSON, Object, Array, Set, Map, RegExp, Number, String, Boolean, Promise, Error,
+  };
+  win.window = win;
+  win.globalThis = win;
+  vm.runInContext(fs.readFileSync(PANEL_JS, 'utf8'), vm.createContext(win), { filename: 'panel.js' });
+  win.__panel({
+    kind: 'state',
+    state: {
+      version: '0.2.12', status: { state: 'ready', line: 'Ready' }, update: { available: null, checking: false, result: null },
+      name: 'JARVIS', look: 'jarvis', looks: [['jarvis', 'JARVIS']], size: 'default', sizes: [['default', 'Default']],
+      providers: [], localServers: [], facts, rules: [], ruleStatus: { count: 0, cap: 30, tokens: 0, tokenCap: 2500, over: false },
+      reviewQueue: [], jobs: [], connections: [], memorySinks: [], skills: [], commitments: [], recent: [],
+      learnSkills: false, learnFacts: true, ctxLayers: true, keywordSplitHint: null, tab: 'memory', mtab: 'facts',
+    },
+  });
+  const collect = (n) => (!n ? '' : [typeof n.textContent === 'string' ? n.textContent : '', ...(Array.isArray(n.children) ? n.children.map(collect) : [])].filter(Boolean).join('\n'));
+  return [...byId.values()].map(collect).join('\n');
+}
+
+// S09-W2 (S09-B): Ordinary disputed facts (non-rule, non-identity) carry [DISPUTED] in knowledge context layer
+// AND in the real panel.js Memory -> What I remember list (with sidekick.mjs passing confidence).
+function testS09W2OrdinaryDisputedFactsInContextAndPanel() {
+  const ordFact = { id: 'f_ord_disp', text: 'Staging server runs on port 7300.', rule: false, confidence: 'disputed' };
+  const kwFact = { id: 'f_kw_disp', text: 'Cache TTL is 60 seconds.', rule: false, confidence: 'disputed' };
+
+  const baseAsm = knowledge.assembleKnowledge({
+    text: 'staging server',
+    registry: { cache: { label: 'cache', aliases: ['cache'] } },
+    entries: {
+      'fact:f_kw_disp': { kind: 'fact', id: 'f_kw_disp', keywords: ['cache'], context: 'Cache config' },
+    },
+    facts: [ordFact, kwFact],
+    skills: [],
+    jobs: [],
+    baseFacts: [ordFact],
+  });
+  assert.match(baseAsm.text, /f_ord_disp: \[DISPUTED\] Staging server runs on port 7300\./, 'S09-W2: ordinary disputed fact must show [DISPUTED] in base context layer');
+
+  const kwAsm = knowledge.assembleKnowledge({
+    text: 'check cache ttl',
+    registry: { cache: { label: 'cache', aliases: ['cache'] } },
+    entries: {
+      'fact:f_kw_disp': { kind: 'fact', id: 'f_kw_disp', keywords: ['cache'], context: 'Cache config' },
+    },
+    facts: [ordFact, kwFact],
+    skills: [],
+    jobs: [],
+    baseFacts: [ordFact],
+  });
+  assert.match(kwAsm.text, /f_kw_disp: \[DISPUTED\] Cache TTL is 60 seconds\./, 'S09-W2: ordinary disputed fact must show [DISPUTED] in keyword triangle card');
+
+  const panelText = renderPanelFacts([
+    { id: 'f_ord_disp', text: 'Staging server runs on port 7300.', rule: false, confidence: 'disputed' },
+    { id: 'f_ord_ok', text: 'Editor theme is Nord.', rule: false, confidence: 'verified' },
+  ]);
+  assert.match(panelText, /DISPUTED/, 'S09-W2: real panel.js facts list must visibly mark ordinary disputed facts');
+
+  const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(skSrc, /facts:\s*listFacts\(\)\.slice\(\)\.reverse\(\)\.map\(\(f\)\s*=>\s*\(\{\s*id:\s*f\.id,\s*text:\s*f\.text,\s*rule:\s*f\.rule === true,\s*confidence:/, 'S09-W2: sidekick.mjs sends confidence on panel state facts');
+  console.log('S09-W2 pass: ordinary disputed facts show [DISPUTED] in context layer, sidekick state, and real panel.js');
+}
+
+// S09-W3 (S09-C): Singleton reviewQueue respects config.ctxConfidence ('off' disables clash cards; 'on' enables them).
+async function testS09W3SingletonRespectsCtxConfidenceOffSwitch() {
+  const { reviewQueue } = await import(modUrl('reviewqueue.mjs'));
+  await store.addFact('Always deploy via signed release pipeline.', {
+    rule: true,
+    memoryType: 'rule',
+    keywords: ['deploy', 'release'],
+    context: 'Release rule',
+  });
+  await store.flushWrites();
+
+  // Configure singleton with confidenceEnabled: () => false (ctxConfidence: 'off') -> NO clash card attached!
+  reviewQueue.configure({ confidenceEnabled: () => false });
+  const offRes = await reviewQueue.queue('fact', {
+    text: 'Never deploy via signed release pipeline.',
+    memoryType: 'rule',
+    keywords: ['deploy', 'release'],
+    context: 'Conflicting rule while ctxConfidence off',
+  }, { source: 'test_s09w3_off' });
+  assert.equal(offRes.status, 'queued');
+  assert.equal(offRes.item.conflictIds, undefined, 'S09-W3: ctxConfidence off must suppress clash card detection on singleton');
+  assert.notEqual(offRes.item.confidence, 'disputed', 'S09-W3: ctxConfidence off must not mark item disputed');
+  await reviewQueue.deny(offRes.item.id);
+
+  // Re-enable confidenceEnabled: () => true (ctxConfidence: 'on') -> clash card MUST appear!
+  reviewQueue.configure({ confidenceEnabled: () => true });
+  const onRes = await reviewQueue.queue('fact', {
+    text: 'Never deploy using signed release pipeline.',
+    memoryType: 'rule',
+    keywords: ['deploy', 'release'],
+    context: 'Conflicting rule while ctxConfidence on',
+  }, { source: 'test_s09w3_on' });
+  assert.equal(onRes.status, 'queued');
+  assert.ok(Array.isArray(onRes.item.conflictIds) && onRes.item.conflictIds.length >= 1, 'S09-W3: ctxConfidence on re-enables clash card on singleton');
+  assert.equal(onRes.item.confidence, 'disputed');
+  await reviewQueue.deny(onRes.item.id);
+
+  const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(skSrc, /reviewQueue\.configure\(\{[\s\S]{0,260}confidenceEnabled:\s*\(\)\s*=>\s*config\.ctxConfidence\s*!==\s*'off'/, 'S09-W3: sidekick.mjs wires config.ctxConfidence into singleton reviewQueue.configure()');
+  console.log('S09-W3 pass: singleton reviewQueue obeys ctxConfidence off/on switch and sidekick.mjs wires it');
+}
+
 try {
   await testT03CalibratedDedupeAndCalibrationFixture();
   await testT04ContradictionDetectionAndSupersedeNotDelete();
+  testS09W1BrainPromptsDocumentOptionalContradicts();
+  testS09W2OrdinaryDisputedFactsInContextAndPanel();
+  await testS09W3SingletonRespectsCtxConfidenceOffSwitch();
   console.log('ctx-confidence tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

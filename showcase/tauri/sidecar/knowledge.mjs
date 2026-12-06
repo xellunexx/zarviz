@@ -123,7 +123,7 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   if (selectedBase.length) {
     lines.push(
       `Memory fallback (${active.length ? 'base relevance/recent selection' : 'no active keyword; legacy relevance/recent selection'}):`,
-      ...selectedBase.map((f) => `- ${f.id}: ${String(f.text ?? '')}`),
+      ...selectedBase.map((f) => `- ${f.id}: ${f.confidence === 'disputed' ? '[DISPUTED] ' : ''}${String(f.text ?? '')}`),
     );
   }
 
@@ -147,7 +147,8 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
       const f = factById.get(e.id);
       if (!f || baseIdSet.has(f.id)) continue;
       const context = clip(e.context, 45), textLine = clip(f.text, 70);
-      memoryCards.push({ kind: e.kind, id: f.id, row: clip(`- ${f.id}: ${textLine}${context && context !== textLine ? ` — ${context}` : ''}`, 100) });
+      const dispPrefix = f.confidence === 'disputed' ? '[DISPUTED] ' : '';
+      memoryCards.push({ kind: e.kind, id: f.id, row: clip(`- ${f.id}: ${dispPrefix}${textLine}${context && context !== textLine ? ` — ${context}` : ''}`, 112) });
     }
     const skillCards = rankedTagged.filter((x) => x.kind === 'skill').map((e) => {
       const s = skills.find((x) => x.slug === e.id || x.slug === e.slug || x.name === e.name) ?? {};

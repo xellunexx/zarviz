@@ -530,8 +530,9 @@
   function factList() {
     const f = state.facts, q = ui.q.trim().toLowerCase();
     const hits = q ? f.filter((x) => x.text.toLowerCase().includes(q)) : f;
-    const { box, nav } = paged('facts', hits, (x) => el('li', { className: 'item mem' },
-      el('span', { className: 'text', dir: 'auto', textContent: x.text, title: x.text }),
+    const { box, nav } = paged('facts', hits, (x) => el('li', { className: `item mem${x.confidence === 'disputed' ? ' disputed' : ''}` },
+      el('span', { className: 'text', dir: 'auto', title: x.text }, x.text,
+        x.confidence === 'disputed' ? el('small', { textContent: 'DISPUTED' }) : null),
       el('span', { className: 'row-btns icons' }, iconArmed('x', 'Forget', `forget:${x.id}`, `forget:${x.id}`, `Forget: ${x.text}`))), { label: 'What I remember', empty: q ? `No match for "${ui.q.trim()}".` : EMPTY, id: 'facts-box' });
     // Search once there's more than a page: it looks through all of them, and the pages follow the matches.
     const search = f.length > (ui.per.facts ?? 8) || q ? el('div', { className: 'find' }, el('span', { className: 'px field' },
