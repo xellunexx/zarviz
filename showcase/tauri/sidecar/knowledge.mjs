@@ -6,20 +6,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DIR, readJson, selectFacts } from './store.mjs';
 import { removeIndexEntry, upsertIndexEntry, writeIndexOverlay } from './memunify.mjs';
+import { detectSubjectsUnicode, normalizeTriggerText } from './ctxtrigger.mjs';
+import { estTokens } from './ctxlayers.mjs';
 
 export const KNOWLEDGE_FILE = path.join(DIR, 'knowledge-index.json');
 export const ACTIVE_WINDOW_MS = 30 * 60_000;
 export const ACTIVE_TURNS = 2;
 export const KEYWORD_CARD_CAP = 12;
+export const SPLIT_HINT_TOKENS = 2500;
 
 export function normalizeKeywordText(text) {
-  return String(text ?? '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return normalizeTriggerText(text);
 }
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -35,14 +32,7 @@ export function stripAssistantNames(text, names = ['jarvis']) {
 export const stripLeadingWakeWord = (text) => stripAssistantNames(text, ['jarvis']);
 const padded = (s) => ` ${normalizeKeywordText(s)} `;
 export function detectKeywords(text, registry = {}, { voice = false, assistantNames = ['jarvis'] } = {}) {
-  const hay = padded(stripAssistantNames(text, assistantNames));
-  const hits = [];
-  for (const [key, subject] of Object.entries(registry ?? {})) {
-    const aliases = [...new Set([key, ...(subject.aliases ?? [])].map(normalizeKeywordText).filter(Boolean))]
-      .sort((a, b) => b.length - a.length);
-    if (aliases.some((a) => hay.includes(` ${a} `))) hits.push(key);
-  }
-  return hits;
+  return detectSubjectsUnicode(text, registry, { assistantNames });
 }
 
 const emptyState = () => ({ turnCount: 0, subjects: {} });
@@ -114,7 +104,7 @@ const clip = (x, n = 110) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
-export function assembleKnowledge({ text = '', registry = {}, entries = {}, facts = [], skills = [], jobs = [], now = Date.now(), state = null, assistantNames = ['jarvis'], baseFacts = null } = {}) {
+export function assembleKnowledge({ text = '', registry = {}, entries = {}, facts = [], skills = [], jobs = [], now = Date.now(), state = null, assistantNames = ['jarvis'], baseFacts = null, uncapped = false, splitHintTokens = SPLIT_HINT_TOKENS } = {}) {
   const cleanText = stripAssistantNames(text, assistantNames);
   let nextState = noteUserTurn(state ?? emptyState(), now);
   const detected = detectKeywords(text, registry, { assistantNames });
@@ -139,6 +129,7 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
 
   const baseLineCount = lines.length;
   const extraFactIds = [];
+  let splitHint = null;
   if (active.length) {
     const triangle = [];
     const current = new Set(detected);
@@ -166,26 +157,42 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
       const j = jobs.find((x) => x.id === e.id) ?? {};
       return { kind: e.kind, id: e.id, row: clip(`- ${e.id}: why: ${clip(e.why, 80)}; when: ${clip(e.when, 45)}; frequency: ${clip(e.frequency, 35)}; service: ${clip(e.service, 60)}; accounts: ${clip((e.accounts ?? []).join(', '), 60)}; access: ${clip(e.access, 80)}${j.title ? `; current: ${clip(j.title, 60)}` : ''}`, 100) };
     });
-    const counts = { memory: memoryCards.length, skill: skillCards.length, routine: routineCards.length };
-    const kinds = ['memory', 'skill', 'routine'].filter((k) => counts[k] > 0);
-    const budget = Object.fromEntries(kinds.map((k) => [k, 0]));
-    let remaining = Math.min(KEYWORD_CARD_CAP, kinds.reduce((n, k) => n + counts[k], 0));
-    for (const k of kinds) if (remaining > 0) { budget[k]++; remaining--; }
-    let moved = true;
-    while (remaining > 0 && moved) {
-      moved = false;
-      for (const k of kinds) {
-        if (remaining > 0 && budget[k] < counts[k]) { budget[k]++; remaining--; moved = true; }
+
+    let chosenMemory = memoryCards;
+    let chosenSkills = skillCards;
+    let chosenRoutines = routineCards;
+    if (!uncapped) {
+      const counts = { memory: memoryCards.length, skill: skillCards.length, routine: routineCards.length };
+      const kinds = ['memory', 'skill', 'routine'].filter((k) => counts[k] > 0);
+      const budget = Object.fromEntries(kinds.map((k) => [k, 0]));
+      let remaining = Math.min(KEYWORD_CARD_CAP, kinds.reduce((n, k) => n + counts[k], 0));
+      for (const k of kinds) if (remaining > 0) { budget[k]++; remaining--; }
+      let moved = true;
+      while (remaining > 0 && moved) {
+        moved = false;
+        for (const k of kinds) {
+          if (remaining > 0 && budget[k] < counts[k]) { budget[k]++; remaining--; moved = true; }
+        }
       }
+      chosenMemory = memoryCards.slice(0, budget.memory ?? 0);
+      chosenSkills = skillCards.slice(0, budget.skill ?? 0);
+      chosenRoutines = routineCards.slice(0, budget.routine ?? 0);
     }
-    const memoryRows = memoryCards.slice(0, budget.memory ?? 0).map((x) => x.row);
-    const skillRows = skillCards.slice(0, budget.skill ?? 0).map((x) => x.row);
-    const routineRows = routineCards.slice(0, budget.routine ?? 0).map((x) => x.row);
-    extraFactIds.push(...memoryCards.slice(0, budget.memory ?? 0).map((x) => x.id));
+
+    const memoryRows = chosenMemory.map((x) => x.row);
+    const skillRows = chosenSkills.map((x) => x.row);
+    const routineRows = chosenRoutines.map((x) => x.row);
+    extraFactIds.push(...chosenMemory.map((x) => x.id));
     if (memoryRows.length) triangle.push('Memories (keyword-linked; full fact ids are above or in memory):', ...memoryRows);
     if (skillRows.length) triangle.push('Skill cards (full bodies stay lazy through use_skill):', ...skillRows);
     if (routineRows.length) triangle.push('Routines (why/when/service/accounts/access):', ...routineRows);
-    if (triangle.length) lines.push(`Active keyword triangle (${active.join(', ')}):`, ...triangle);
+    if (triangle.length) {
+      const triTokens = estTokens(triangle.join('\n'));
+      if (uncapped && triTokens > splitHintTokens) {
+        splitHint = `Broad keyword(s) (${active.join(', ')}) loaded ${chosenMemory.length + chosenSkills.length + chosenRoutines.length} compact cards (~${triTokens} tokens). Consider splitting into narrower keywords.`;
+      }
+      lines.push(`Active keyword triangle (${active.join(', ')}):`, ...triangle);
+    }
   }
 
   const baseText = lines.slice(0, baseLineCount).join('\n');
@@ -225,5 +232,6 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     baseFactIds: baseIds,
     factIds: [...baseIds, ...extraFactIds],
     cleanText,
+    splitHint,
   };
 }

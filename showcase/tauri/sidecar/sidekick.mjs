@@ -159,7 +159,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', learnSkills: false, learnFacts: true, memCaptureRouter: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1230,6 +1230,7 @@ ${localContextBlock()}`;
 
 // Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
 let lastFactIds = [];
+let lastSplitHint = null;
 let frontNow = ''; // set just before each request (whereNow)
 const crewLine = () => { const t = crewText(crewNow(), (sp) => modelName(sp.model), config.delegate); return t ? `${t}\n` : ''; };
 // live: for a Live call, with its own Voice line, and the facts the last Classic request used are left alone.
@@ -1258,7 +1259,9 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const openText = commitmentsText();
   const core = ctxOn ? assembleCore({ facts: layeredFacts, commitments: openCommitments(), commitmentRows: openText ? openText.split('\n') : [] }) : null;
   const assistantNames = [...new Set(['jarvis', lookName(), wakeName(config)].map((x) => String(x ?? '').trim()).filter(Boolean))];
-  const knowledge = assembleKnowledge({ text: context, registry: knowledgeIndex.subjects, entries: knowledgeIndex.entries, facts: knowledgeFacts, skills: listSkills(), jobs: listJobs(), state: knowledgeState, assistantNames });
+  const uncappedTriangle = config.ctxFallback !== 'legacy40';
+  const knowledge = assembleKnowledge({ text: context, registry: knowledgeIndex.subjects, entries: knowledgeIndex.entries, facts: knowledgeFacts, skills: listSkills(), jobs: listJobs(), state: knowledgeState, assistantNames, uncapped: uncappedTriangle });
+  lastSplitHint = knowledge.splitHint ?? null;
   if (!live) knowledgeState = knowledge.state;
   const wantedFacts = new Set(knowledge.factIds);
   const facts = allFacts.filter((f) => wantedFacts.has(f.id));
@@ -3110,7 +3113,7 @@ function panelState() {
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
-    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: resolveCaptureSwitches(config).learnSkills, learnFacts: resolveCaptureSwitches(config).learnFacts, ctxLayers: config.ctxLayers === 'on',
+    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: resolveCaptureSwitches(config).learnSkills, learnFacts: resolveCaptureSwitches(config).learnFacts, ctxLayers: config.ctxLayers === 'on', keywordSplitHint: lastSplitHint,
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,

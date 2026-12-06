@@ -1314,7 +1314,9 @@ export function createAgentMonitor({
       const routeTag = a.provider || a.route ? `${a.provider || ''}${a.provider && a.route ? '/' : ''}${a.route || ''}` : '';
       const model = a.model || routeTag ? ` [${[a.model, routeTag].filter(Boolean).join(' · ')}]` : '';
       const attn = a.attentionKind ? ` (attention: ${a.attentionKind})` : '';
-      lines.push(`- ${a.id} "${a.name}" (${a.lane}${model}${start}): ${a.state}${attn} — ${oneLine(a.latestActivity || a.evidence || a.state, 120)}`);
+      // B8 fix: omit volatile latestActivity log churn for steady active runs so #work prompt prefix stays cached.
+      const detail = (a.active && !a.needsAttention) ? a.state : oneLine(a.evidence || a.latestActivity || a.state, 120);
+      lines.push(`- ${a.id} "${a.name}" (${a.lane}${model}${start}): ${a.state}${attn} — ${detail}`);
     }
     if (unread.length) {
       lines.push('Unacknowledged agent notifications:');
@@ -1405,5 +1407,20 @@ export function createAgentMonitor({
     inspectAgent,
     get runsDir() { return runsDir; },
     get agentOpsRoot() { return rootDir; },
+    workSignature: () => stableWorkSignature(lastAgents),
   };
+}
+
+/** B8 prompt-cache signature for #work: intentionally excludes volatile latestActivity & log tails. */
+export function stableWorkSignature(agents = []) {
+  return JSON.stringify(
+    (Array.isArray(agents) ? agents : []).map((a) => [
+      a?.source ?? '',
+      a?.id ?? '',
+      a?.state ?? '',
+      Boolean(a?.active),
+      Boolean(a?.needsAttention),
+      a?.attentionKind ?? null,
+    ]),
+  );
 }
