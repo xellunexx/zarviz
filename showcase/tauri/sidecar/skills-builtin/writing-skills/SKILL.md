@@ -5,395 +5,95 @@ description: Use when creating new skills, editing existing skills, or verifying
 
 # Writing Skills
 
-## Overview
+**Writing skills IS Test-Driven Development applied to process documentation.** Write pressure scenarios with subagents, watch them fail (baseline), write the skill, watch them pass, refactor to close loopholes.
 
-**Writing skills IS Test-Driven Development applied to process documentation.**
+**Core principle:** if you didn't watch an agent fail without the skill, you don't know if the skill teaches the right thing.
 
-**Personal skills live in your runtime's skills directory** (`~/.claude/skills/` on Claude Code) — see [codex-tools.md](../using-superpowers/references/codex-tools.md) or [gemini-tools.md](../using-superpowers/references/gemini-tools.md) for the path on those runtimes. Codex, Copilot CLI, and Gemini CLI all also recognize `~/.agents/skills/` as a cross-runtime alias.
+**REQUIRED BACKGROUND:** superpowers:test-driven-development (RED-GREEN-REFACTOR). Anthropic's official authoring practices: references/anthropic-best-practices.md.
 
-You write test cases (pressure scenarios with subagents), watch them fail (baseline behavior), write the skill (documentation), watch tests pass (agents comply), and refactor (close loopholes).
+**Where skills live:** your runtime's skills directory (`~/.claude/skills/` on Claude Code; see [codex-tools.md](../using-superpowers/references/codex-tools.md) / [gemini-tools.md](../using-superpowers/references/gemini-tools.md)). `~/.agents/skills/` is a cross-runtime alias.
 
-**Core principle:** If you didn't watch an agent fail without the skill, you don't know if the skill teaches the right thing.
+## What a skill is
 
-**REQUIRED BACKGROUND:** You MUST understand superpowers:test-driven-development before using this skill. That skill defines the fundamental RED-GREEN-REFACTOR cycle. This skill adapts TDD to documentation.
+A reusable reference for proven techniques, patterns or tools. Not a narrative of how you solved something once.
 
-**Official guidance:** For Anthropic's official skill authoring best practices, see references/anthropic-best-practices.md. This document provides additional patterns and guidelines that complement the TDD-focused approach in this skill.
+| TDD | Skill creation |
+|---|---|
+| Test case | Pressure scenario with subagent |
+| Production code | SKILL.md |
+| RED | Agent violates rule without the skill (baseline) |
+| GREEN | Agent complies with the skill present |
+| Refactor | Close loopholes, keep compliance |
 
-## What is a Skill?
+**Create when:** not intuitively obvious, reusable across projects, broadly applicable. **Don't** for one-offs, well-documented standards, project conventions (instructions file), or mechanical constraints (automate with regex/validation).
 
-A **skill** is a reference guide for proven techniques, patterns, or tools. Skills help future agents find and apply effective approaches.
+**Types:** Technique (concrete steps), Pattern (way of thinking), Reference (API/syntax docs).
 
-**Skills are:** Reusable techniques, patterns, tools, reference guides
+## Structure
 
-**Skills are NOT:** Narratives about how you solved a problem once
+`skills/<skill-name>/SKILL.md` plus supporting files only for heavy reference (100+ lines) or reusable tools/scripts; keep principles and short code (<50 lines) inline. Flat namespace. Invoke bundled scripts through their interpreter (`bash scripts/tool.sh`, `node scripts/tool.js`), never by bare path (packagers strip exec bits).
 
-## TDD Mapping for Skills
+**Description** says only when to use it: triggers and symptoms, starting "Use when...", third person, never a workflow summary (agents follow the summary instead of reading the skill). When changing frontmatter, name, description or size, read [references/discovery.md](references/discovery.md) (template, keywords, naming, token budgets, cross-references). Adding a flowchart: read [references/flowcharts.md](references/flowcharts.md) first.
 
-| TDD Concept | Skill Creation |
-|-------------|----------------|
-| **Test case** | Pressure scenario with subagent |
-| **Production code** | Skill document (SKILL.md) |
-| **Test fails (RED)** | Agent violates rule without skill (baseline) |
-| **Test passes (GREEN)** | Agent complies with skill present |
-| **Refactor** | Close loopholes while maintaining compliance |
-| **Write test first** | Run baseline scenario BEFORE writing skill |
-| **Watch it fail** | Document exact rationalizations agent uses |
-| **Minimal code** | Write skill addressing those specific violations |
-| **Watch it pass** | Verify agent now complies |
-| **Refactor cycle** | Find new rationalizations → plug → re-verify |
+**Code examples:** one excellent, complete, runnable, commented-why example from a real scenario in the most relevant language. Not 5 languages, not fill-in templates, not contrived.
 
-The entire skill creation process follows RED-GREEN-REFACTOR.
-
-## When to Create a Skill
-
-**Create when:**
-- Technique wasn't intuitively obvious to you
-- You'd reference this again across projects
-- Pattern applies broadly (not project-specific)
-- Others would benefit
-
-**Don't create for:**
-- One-off solutions
-- Standard practices well-documented elsewhere
-- Project-specific conventions (put in your instructions file)
-- Mechanical constraints (if it's enforceable with regex/validation, automate it—save documentation for judgment calls)
-
-## Skill Types
-
-### Technique
-Concrete method with steps to follow (condition-based-waiting, root-cause-tracing)
-
-### Pattern
-Way of thinking about problems (flatten-with-flags, test-invariants)
-
-### Reference
-API docs, syntax guides, tool documentation (office docs)
-
-## Directory Structure
-
-
-```
-skills/
-  skill-name/
-    SKILL.md              # Main reference (required)
-    supporting-file.*     # Only if needed
-```
-
-**Flat namespace** - all skills in one searchable namespace
-
-**Separate files for:**
-1. **Heavy reference** (100+ lines) - API docs, comprehensive syntax
-2. **Reusable tools** - Scripts, utilities, templates
-
-**Keep inline:**
-- Principles and concepts
-- Code patterns (< 50 lines)
-- Everything else
-
-## Writing SKILL.md
-
-A skill's `description` says only when to use it: triggering conditions and
-symptoms, starting with "Use when...". It never summarizes the skill's
-workflow, because an agent that reads a workflow summary follows it instead
-of reading the skill.
-
-When you write or change a skill's frontmatter, name or description, or
-need to cut its size, read [references/discovery.md](references/discovery.md):
-the SKILL.md template, description and keyword guidance, naming, token
-budgets, and cross-referencing other skills.
-
-## Flowcharts
-
-When you add or change a flowchart in a skill, read
-[references/flowcharts.md](references/flowcharts.md) first: when a flowchart
-earns its place, the graphviz conventions, and how to render one.
-
-## Code Examples
-
-**One excellent example beats many mediocre ones**
-
-Choose most relevant language:
-- Testing techniques → TypeScript/JavaScript
-- System debugging → Shell/Python
-- Data processing → Python
-
-**Good example:**
-- Complete and runnable
-- Well-commented explaining WHY
-- From real scenario
-- Shows pattern clearly
-- Ready to adapt (not generic template)
-
-**Don't:**
-- Implement in 5+ languages
-- Create fill-in-the-blank templates
-- Write contrived examples
-
-You're good at porting - one great example is enough.
-
-## File Organization
-
-### Self-Contained Skill
-```
-defense-in-depth/
-  SKILL.md    # Everything inline
-```
-When: All content fits, no heavy reference needed
-
-### Skill with Reusable Tool
-```
-condition-based-waiting/
-  SKILL.md    # Overview + patterns
-  example.ts  # Working helpers to adapt
-```
-When: Tool is reusable code, not just narrative
-
-### Skill with Heavy Reference
-```
-pptx/
-  SKILL.md       # Overview + workflows
-  pptxgenjs.md   # 600 lines API reference
-  ooxml.md       # 500 lines XML structure
-  scripts/       # Executable tools
-```
-When: Reference material too large for inline
-
-Invoke bundled scripts through their interpreter in the prose (`bash scripts/tool.sh`, `node scripts/tool.js`), never by bare path: some harness plugin packagers strip executable bits, and a bare `scripts/tool.sh` fails there with `Permission denied`.
-
-## The Iron Law (Same as TDD)
+## The Iron Law (same as TDD)
 
 ```
 NO SKILL WITHOUT A FAILING TEST FIRST
 ```
 
-This applies to NEW skills AND EDITS to existing skills.
+Applies to new skills AND edits. Wrote or edited before testing? Delete it, start over. No exceptions for "simple additions", "just a section" or "doc updates"; don't keep untested changes as reference; delete means delete.
 
-Write skill before testing? Delete it. Start over.
-Edit skill without testing? Same violation.
+## Testing by skill type
 
-**No exceptions:**
-- Not for "simple additions"
-- Not for "just adding a section"
-- Not for "documentation updates"
-- Don't keep untested changes as "reference"
-- Don't "adapt" while running tests
-- Delete means delete
+- **Discipline (rules):** academic questions plus pressure scenarios combining time, sunk cost and exhaustion; add counters for each rationalization. Success: complies under maximum pressure.
+- **Technique:** application, variation and missing-information scenarios. Success: applies it to a new case.
+- **Pattern:** recognition, application, counter-examples. Success: knows when and when not.
+- **Reference:** retrieval, application, gap testing. Success: finds and applies it correctly.
 
-**REQUIRED BACKGROUND:** The superpowers:test-driven-development skill explains why this matters. Same principles apply to documentation.
+| Excuse for skipping tests | Reality |
+|---|---|
+| "Obviously clear" / "I'm confident" | Clear to you isn't clear to agents. Test. |
+| "Just a reference" | References have gaps. Test retrieval. |
+| "Overkill / tedious / no time" | 15 minutes of testing saves hours of debugging a bad skill. |
+| "I'll test if problems emerge" | Problems mean agents already failed. |
+| "Academic review is enough" | Reading isn't using. |
 
-## Testing All Skill Types
-
-Different skill types need different test approaches:
-
-### Discipline-Enforcing Skills (rules/requirements)
-
-**Examples:** TDD, verification-before-completion, designing-before-coding
-
-**Test with:**
-- Academic questions: Do they understand the rules?
-- Pressure scenarios: Do they comply under stress?
-- Multiple pressures combined: time + sunk cost + exhaustion
-- Identify rationalizations and add explicit counters
-
-**Success criteria:** Agent follows rule under maximum pressure
-
-### Technique Skills (how-to guides)
-
-**Examples:** condition-based-waiting, root-cause-tracing, defensive-programming
-
-**Test with:**
-- Application scenarios: Can they apply the technique correctly?
-- Variation scenarios: Do they handle edge cases?
-- Missing information tests: Do instructions have gaps?
-
-**Success criteria:** Agent successfully applies technique to new scenario
-
-### Pattern Skills (mental models)
-
-**Examples:** reducing-complexity, information-hiding concepts
-
-**Test with:**
-- Recognition scenarios: Do they recognize when pattern applies?
-- Application scenarios: Can they use the mental model?
-- Counter-examples: Do they know when NOT to apply?
-
-**Success criteria:** Agent correctly identifies when/how to apply pattern
-
-### Reference Skills (documentation/APIs)
-
-**Examples:** API documentation, command references, library guides
-
-**Test with:**
-- Retrieval scenarios: Can they find the right information?
-- Application scenarios: Can they use what they found correctly?
-- Gap testing: Are common use cases covered?
-
-**Success criteria:** Agent finds and correctly applies reference information
-
-## Common Rationalizations for Skipping Testing
-
-| Excuse | Reality |
-|--------|---------|
-| "Skill is obviously clear" | Clear to you ≠ clear to other agents. Test it. |
-| "It's just a reference" | References can have gaps, unclear sections. Test retrieval. |
-| "Testing is overkill" | Untested skills have issues. Always. 15 min testing saves hours. |
-| "I'll test if problems emerge" | Problems = agents can't use skill. Test BEFORE deploying. |
-| "Too tedious to test" | Testing is less tedious than debugging bad skill in production. |
-| "I'm confident it's good" | Overconfidence guarantees issues. Test anyway. |
-| "Academic review is enough" | Reading ≠ using. Test application scenarios. |
-| "No time to test" | Deploying untested skill wastes more time fixing it later. |
-
-**All of these mean: Test before deploying. No exceptions.**
-
-## Match the Form to the Failure
-
-Before writing guidance, classify the baseline failure. The form that bulletproofs one failure type measurably backfires on another.
+## Match the form to the failure
 
 | Baseline failure | Right form | Wrong form |
 |---|---|---|
-| Skips/violates a rule under pressure (knows better, does it anyway) | Prohibition + rationalization table + red flags (see references/bulletproofing.md) | Soft guidance ("prefer...", "consider...") |
-| Complies, but output has the wrong shape (bloated prompt, buried verdict, restated spec) | Positive recipe or contract: state what the output IS — its parts, in order | Prohibition list ("don't restate", "never narrate") |
-| Omits a required element from something they already produce | Structural: REQUIRED field or slot in the template they fill in | Prose reminders near the template |
-| Behavior should depend on a condition | Conditional keyed to an observable predicate ("if the brief exists, reference it") | Unconditional rule + exemption clauses |
+| Knows the rule, breaks it under pressure | Prohibition + rationalization table + red flags (references/bulletproofing.md) | Soft "prefer/consider" |
+| Complies but output has wrong shape | Positive recipe: what the output IS, parts in order | Prohibition list |
+| Omits a required element | REQUIRED slot in the template | Prose reminders |
+| Behaviour depends on a condition | Conditional on an observable predicate | Rule + exemption clauses |
 
-**Why prohibitions backfire on shaping problems:** under a competing incentive ("make the prompt self-contained"), agents negotiate with "don't X". In head-to-head wording tests on dispatch-prompt guidance, the prohibition arm produced clearly more of the unwanted content than the recipe arm (fully separated distributions), and trended worse than even the no-guidance control — micro-test your own case rather than assuming, but never reach for the prohibition by default. A recipe leaves nothing to negotiate: the output matches the stated shape or it doesn't.
+Prohibitions backfire on shaping problems: in wording tests the prohibition arm produced more unwanted content than the recipe, trending worse than no guidance. No nuance clauses ("don't X unless it matters" reopens negotiation; one degraded a winning recipe to noise). Exemption clauses don't scope; restructure instead. For discipline failures, read [references/bulletproofing.md](references/bulletproofing.md) first.
 
-**Rules for whichever form you pick:**
-- **No nuance clauses.** "Don't X unless it matters" reopens the negotiation — appending a single nuance clause to a winning recipe degraded it from consistent to noisy in the same wording tests. Express a real exception as its own conditional on an observable predicate.
-- **Exemption clauses don't scope.** "This limit doesn't apply to code blocks" still suppresses code blocks. If part of the output must be exempt, restructure so the rule can't reach it.
+## RED-GREEN-REFACTOR
 
-## Bulletproofing Against Rationalization
+- **RED:** run the scenario WITHOUT the skill; record choices, verbatim rationalizations, triggering pressures.
+- **GREEN:** minimal skill addressing those exact failures; rerun WITH it until compliant.
+- **REFACTOR:** new rationalization? Add a counter, re-test until bulletproof.
 
-When the baseline failure is a discipline failure, read
-[references/bulletproofing.md](references/bulletproofing.md) before you write
-the guidance: closing loopholes, the spirit-vs-letter line, the
-rationalization table, and the red-flags list.
+**Micro-test wording first** (cheap, before full scenarios): one fresh-context sample per call, system prompt = the realistic full context, user message tempting the failure; always a no-guidance control (no failure there = nothing to fix); 5+ reps per variant; manually read every flagged match; variance is a metric (divergent reps mean the wording isn't binding: tighten form before adding words). Micro-tests don't replace pressure scenarios for discipline skills. Full methodology: [references/testing-skills-with-subagents.md](references/testing-skills-with-subagents.md).
 
-## RED-GREEN-REFACTOR for Skills
+## Anti-patterns
 
-Follow the TDD cycle:
+Narrative examples ("in session 2025-10-03 we found..."); multi-language dilution; code inside flowcharts; generic labels (helper1, step3).
 
-### RED: Write Failing Test (Baseline)
+## Stop before the next skill
 
-Run pressure scenario with subagent WITHOUT the skill. Document exact behavior:
-- What choices did they make?
-- What rationalizations did they use (verbatim)?
-- Which pressures triggered violations?
+Finish deployment for EACH skill before starting another. No untested batches.
 
-This is "watch the test fail" - you must see what agents naturally do before writing the skill.
+**Checklist (a todo per item):**
+- RED: 3+ combined-pressure scenarios; baseline run recorded verbatim; failure patterns identified.
+- GREEN: name only letters, numbers, hyphens; frontmatter `name` + `description` (max 1024 chars); description "Use when...", third person, specific triggers; searchable keywords; overview with core principle; addresses the baseline failures; form matches failure; behaviour-shaping wording micro-tested vs control (5+ reps, read manually; N/A for pure reference); code inline or linked; one excellent example; scenarios pass WITH skill.
+- REFACTOR: new rationalizations countered; rationalization table; red flags list; re-tested.
+- Quality: flowchart only for non-obvious decisions; quick-reference table; common mistakes; no storytelling; supporting files only for tools or heavy reference.
+- Deploy: commit and push to your fork if configured; consider a PR upstream.
 
-### GREEN: Write Minimal Skill
+## Discovery
 
-Write skill that addresses those specific rationalizations. Don't add extra content for hypothetical cases.
-
-Run same scenarios WITH skill. Agent should now comply.
-
-### REFACTOR: Close Loopholes
-
-Agent found new rationalization? Add explicit counter. Re-test until bulletproof.
-
-### Micro-Test Wording Before Full Scenarios
-
-Full pressure-scenario runs are the final gate, but they are slow and expensive per iteration. Verify the wording itself first with micro-tests:
-
-1. **One fresh-context sample per call** — a raw API call, or a single-shot subagent if you don't have API access. System prompt = the realistic context the guidance will live in (the full skill or prompt template, not the guidance in isolation); user message = a task that tempts the failure.
-2. **Always include a no-guidance control.** If the control doesn't exhibit the failure, there is nothing to fix — stop, don't author the guidance.
-3. **5+ reps per variant.** Single samples lie.
-4. **Manually read every flagged match.** Score programmatically if you like, but template echoes and quoted counter-examples masquerade as hits; automated counts alone overstate both failure and success.
-5. **Variance is a metric.** When guidance lands, reps converge on the same shape. Five different interpretations across five reps means the wording isn't binding — tighten the form before adding words.
-
-Micro-tests verify wording; they do not replace pressure scenarios for discipline skills.
-
-**Testing methodology:** See [references/testing-skills-with-subagents.md](references/testing-skills-with-subagents.md) for the complete testing methodology:
-- How to write pressure scenarios
-- Pressure types (time, sunk cost, authority, exhaustion)
-- Plugging holes systematically
-- Meta-testing techniques
-
-## Anti-Patterns
-
-### ❌ Narrative Example
-"In session 2025-10-03, we found empty projectDir caused..."
-**Why bad:** Too specific, not reusable
-
-### ❌ Multi-Language Dilution
-example-js.js, example-py.py, example-go.go
-**Why bad:** Mediocre quality, maintenance burden
-
-### ❌ Code in Flowcharts
-```dot
-step1 [label="import fs"];
-step2 [label="read file"];
-```
-**Why bad:** Can't copy-paste, hard to read
-
-### ❌ Generic Labels
-helper1, helper2, step3, pattern4
-**Why bad:** Labels should have semantic meaning
-
-## STOP: Before Moving to Next Skill
-
-**After writing ANY skill, you MUST STOP and complete the deployment process.**
-
-**Do NOT:**
-- Create multiple skills in batch without testing each
-- Move to next skill before current one is verified
-- Skip testing because "batching is more efficient"
-
-**The deployment checklist below is MANDATORY for EACH skill.**
-
-Deploying untested skills = deploying untested code. It's a violation of quality standards.
-
-## Skill Creation Checklist (TDD Adapted)
-
-**IMPORTANT: Create a todo for EACH checklist item below.**
-
-**RED Phase - Write Failing Test:**
-- [ ] Create pressure scenarios (3+ combined pressures for discipline skills)
-- [ ] Run scenarios WITHOUT skill - document baseline behavior verbatim
-- [ ] Identify patterns in rationalizations/failures
-
-**GREEN Phase - Write Minimal Skill:**
-- [ ] Name uses only letters, numbers, hyphens (no parentheses/special chars)
-- [ ] YAML frontmatter with required `name` and `description` fields (max 1024 chars; see [spec](https://agentskills.io/specification))
-- [ ] Description starts with "Use when..." and includes specific triggers/symptoms
-- [ ] Description written in third person
-- [ ] Keywords throughout for search (errors, symptoms, tools)
-- [ ] Clear overview with core principle
-- [ ] Address specific baseline failures identified in RED
-- [ ] Guidance form matches the failure type (see Match the Form to the Failure)
-- [ ] For behavior-shaping guidance: wording micro-tested against a no-guidance control (5+ reps, every flagged match read manually) — N/A for pure reference skills
-- [ ] Code inline OR link to separate file
-- [ ] One excellent example (not multi-language)
-- [ ] Run scenarios WITH skill - verify agents now comply
-
-**REFACTOR Phase - Close Loopholes:**
-- [ ] Identify NEW rationalizations from testing
-- [ ] Add explicit counters (if discipline skill)
-- [ ] Build rationalization table from all test iterations
-- [ ] Create red flags list
-- [ ] Re-test until bulletproof
-
-**Quality Checks:**
-- [ ] Small flowchart only if decision non-obvious
-- [ ] Quick reference table
-- [ ] Common mistakes section
-- [ ] No narrative storytelling
-- [ ] Supporting files only for tools or heavy reference
-
-**Deployment:**
-- [ ] Commit skill to git and push to your fork (if configured)
-- [ ] Consider contributing back via PR (if broadly useful)
-
-## Discovery Workflow
-
-How future agents find your skill:
-
-1. **Encounters problem** ("tests are flaky")
-2. **Searches skills** (greps descriptions, browses categories)
-3. **Finds SKILL** (description matches)
-4. **Scans overview** (is this relevant?)
-5. **Reads patterns** (quick reference table)
-6. **Loads example** (only when implementing)
-
-**Optimize for this flow** - put searchable terms early and often.
+Agents hit a problem, search descriptions, find the skill, scan the overview, read the quick reference, load the example only when implementing. Put searchable terms early and often.
