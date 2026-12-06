@@ -697,11 +697,12 @@ export function isDelegationBriefTarget({ tool = '', path: targetPath = '', comm
   const normPath = slashPath(resolvedPath || targetPath);
 
   if (tool === 'write_file' || tool === 'edit_file') {
+    const isScript = /\.ps(?:m|d)?1$/i.test(normPath);
     if (isProtectedBriefPath(resolvedPath || targetPath, { cwd, desktopDir })) {
-      if (delegationActive) return true;
+      if (delegationActive && !isScript) return true;
     }
     const inBriefTree = /(?:^|\/)agentops\/(?:lanes|briefs)(?:\/|$)/i.test(normPath);
-    if (inBriefTree && delegationActive) return true; // R2: EVERY write in lanes/briefs during delegation_prompt, any extension
+    if (inBriefTree && delegationActive && !isScript) return true; // R2: EVERY write in lanes/briefs during delegation_prompt, any extension (except .ps1/.psm1/.psd1 scripts)
     const base = nodePath.basename(normPath);
     const briefNamed = /^(?:PROMPT|BRIEF)/i.test(base) || /brief/i.test(base) || /\.worker\.md$/i.test(base);
     if ((inBriefTree && briefNamed) || (isProtectedBriefPath(resolvedPath || targetPath, { cwd, desktopDir }) && briefNamed)) return true;
@@ -835,13 +836,13 @@ function defaultCopyClipboard(text, execFn = execFileSync) {
   }
 }
 
-function defaultReadClipboard(execFn = execFileSync) {
+export function defaultReadClipboard(execFn = execFileSync) {
   try {
     return String(execFn(
       psExe(),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
       { encoding: 'utf8', timeout: 5_000, windowsHide: true },
-    ) ?? '');
+    ) ?? '').replace(/\r?\n$/, '');
   } catch {
     return '';
   }
