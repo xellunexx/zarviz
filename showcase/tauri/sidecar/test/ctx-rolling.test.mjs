@@ -23,7 +23,10 @@ const workingset = await import(modUrl('workingset.mjs'));
 const ctxlayers = await import(modUrl('ctxlayers.mjs'));
 const rq = await import(modUrl('reviewqueue.mjs'));
 const cc = await import(modUrl('claudecode.mjs'));
+const devinMod = await import(modUrl('devin.mjs'));
 const rolling = await import(modUrl('rolling.mjs'));
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
+const FAKE_DEVIN = path.join(__dirname, 'fakedevin.mjs');
 
 // T12: 20-turn heavy tool-output session replay:
 // legacy 400k uncompacted seed produces >128,346 tokens; S06 60k seed + tool-result receipts drops <=96,000 tokens (>=25% cut)
@@ -228,12 +231,165 @@ async function testS06W2RepeatedFoldsKeepMonotonicTurnSeq() {
   console.log('S06-W2 pass: repeated archiveFolded calls maintain monotonic unique turnSeq and ctx_source retrieval');
 }
 
+// S06-W3 (S06-A): Real DevinChatAgent production loop emits compacted tool receipts WITH turn:<sessionId>:<seq>
+// ctx_source refs AND rolling state receipts, matching claudecode.mjs.
+async function testS06W3RealDevinChatAgentEmitsProvenanceSeed() {
+  const sid = '20261206-051000-devw3a';
+  const devinLogFile = path.join(tmpHome, 'fake-devin-w3.log');
+  process.env.FAKE_DEVIN_LOG = devinLogFile;
+  const bigToolOut = 'DEVIN_ARCHIVE_PAYLOAD_8841\n' + 'status ok line '.repeat(120);
+  const priorMessages = [
+    { role: 'user', content: 'Turn 1: read the build artifact manifest.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'tc_dev_1', name: 'read_file', args: { path: 'manifest.json' } },
+        { type: 'tool_result', toolCallId: 'tc_dev_1', content: bigToolOut },
+        { type: 'text', text: 'Manifest verified.' },
+      ],
+    },
+    { role: 'user', content: 'Turn 2: verify signature.' },
+    { role: 'assistant', content: 'Signature checked.' },
+  ];
+
+  const agent = new devinMod.DevinChatAgent({
+    model: `${devinMod.DEVIN_PREFIX}swe-chat`,
+    system: 'Test system',
+    sessionId: sid,
+    sessionKey: sid,
+    priorMessages,
+    tools: [],
+    cwd: tmpHome,
+    devin: { bin: process.execPath, args: [FAKE_DEVIN] },
+    signal: new AbortController().signal,
+  });
+  try {
+    for await (const _e of agent.prompt('What was in manifest.json?')) {}
+  } finally {
+    devinMod.closeDevinChat();
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  const entries = fs.readFileSync(devinLogFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const promptEntry = entries.find((e) => e.prompt);
+  assert.ok(promptEntry, 'S06-W3: DevinChatAgent sent seed prompt to Devin ACP');
+  const seedText = Array.isArray(promptEntry.prompt)
+    ? promptEntry.prompt.map((b) => (typeof b === 'string' ? b : b.text || '')).join('\n')
+    : String(promptEntry.prompt || '');
+  assert.ok(seedText.includes(`src=turn:${sid}:`), `S06-W3: DevinChatAgent seed MUST carry turn:<sessionId>:<seq> ctx_source ref, got:\n${seedText.slice(0, 400)}`);
+  assert.ok(seedText.includes('Rolling state receipts (use ctx_source(ref)'), 'S06-W3: DevinChatAgent seed MUST include renderRollingState receipts');
+
+  const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(skSrc, /new DevinChatAgent\(\{[^\n]*sessionKey:\s*session\?\.id/, 'S06-W3: sidekick.mjs passes session?.id as sessionKey to DevinChatAgent');
+  console.log('S06-W3 pass: real DevinChatAgent emits turn:<sessionId>:<seq> ctx_source refs and rolling receipts');
+}
+
+// S06-W4 (S06-B): s.archivedTurns survives a real Jarvis restart (saveSession -> loadLatestSession from disk)
+// so folds after restart continue monotonic turnSeq and never duplicate src refs.
+async function testS06W4ArchivedTurnsSurvivesRestartNoDuplicateSrc() {
+  const s = store.newSession('anthropic', 'claude-sonnet-4-5');
+  const fold1 = [
+    { role: 'user', content: 'Before restart turn 1: alpha-restart-01' },
+    { role: 'assistant', content: 'Before restart reply 2: ack-01' },
+  ];
+  const fold2 = [
+    { role: 'user', content: 'After restart turn 3: beta-restart-02' },
+    { role: 'assistant', content: 'After restart reply 4: ack-02' },
+  ];
+
+  // Simulate production applyPendingFold() before restart.
+  const startSeq1 = (s.archivedTurns ?? 0) + 1;
+  s.archivedTurns = (s.archivedTurns ?? 0) + fold1.length;
+  await store.archiveFolded(s.id, fold1, { startSeq: startSeq1 });
+  s.messages = [{ role: 'user', content: 'Summary of fold 1' }, ...fold2];
+  await store.saveSession(s);
+  await store.flushWrites();
+
+  // Simulate restart: reload latest session from disk.
+  const reloaded = await store.loadLatestSession();
+  assert.equal(reloaded?.id, s.id, 'S06-W4: loadLatestSession reloaded the saved session');
+  assert.equal(reloaded.archivedTurns, 2, `S06-W4: s.archivedTurns must survive restart on disk (got ${reloaded.archivedTurns})`);
+
+  // Second fold after restart using exact production formula.
+  const startSeq2 = (reloaded.archivedTurns ?? 0) + 1;
+  reloaded.archivedTurns = (reloaded.archivedTurns ?? 0) + fold2.length;
+  await store.archiveFolded(reloaded.id, fold2, { startSeq: startSeq2 });
+  await store.saveSession(reloaded);
+  await store.flushWrites();
+
+  const foldedFile = path.join(store.DIR, 'sessions', `${s.id}.folded.jsonl`);
+  const rows = fs.readFileSync(foldedFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  const srcs = rows.map((r) => r.src);
+  assert.equal(new Set(srcs).size, srcs.length, `S06-W4: ZERO duplicate src refs allowed after restart, got ${JSON.stringify(srcs)}`);
+  assert.deepEqual(srcs, [`turn:${s.id}:1`, `turn:${s.id}:2`, `turn:${s.id}:3`, `turn:${s.id}:4`], 'S06-W4: strictly monotonic src refs across restart');
+  console.log('S06-W4 pass: s.archivedTurns survives saveSession/loadLatestSession restart with 0 duplicate src refs');
+}
+
+// S06-W5 (S06-C): End-to-end fold -> archive -> compacted seed -> live createCtxSourceTool().execute({ ref })
+// recovers the exact verbatim archived text using the exact ref printed inside the compacted seed.
+async function testS06W5EndToEndFoldArchiveSeedCtxSourceTool() {
+  const sid = '20261206-051500-e2esrc';
+  const verbatimSecretPayload = 'VERBATIM_ARCHIVE_TOKEN_99412: exact build output checksum sha256=deadbeef1234567890.\n' + 'detail row '.repeat(90);
+  const rawMsgs = [
+    { role: 'user', content: 'Inspect release checksum log.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'tc_e2e', name: 'read_file', args: { path: 'checksum.log' } },
+        { type: 'tool_result', toolCallId: 'tc_e2e', content: verbatimSecretPayload },
+        { type: 'text', text: 'Checked checksum log.' },
+      ],
+    },
+    { role: 'user', content: 'Continue.' },
+    { role: 'assistant', content: 'Continuing.' },
+  ];
+
+  // 1. Fold & archive to Data/sessions/<sid>.folded.jsonl.
+  await store.archiveFolded(sid, rawMsgs, { startSeq: 1 });
+
+  // 2. Build compacted seed through REAL ClaudeCodeAgent loop and extract the actual ref emitted in the seed!
+  const captured = [];
+  const fakeQuery = ({ prompt }) => {
+    const gen = (async function* () {
+      for await (const msg of prompt) { captured.push(msg); break; }
+      yield { type: 'system', subtype: 'init', session_id: 'sdk-e2e' };
+      yield { type: 'assistant', message: { content: [{ type: 'text', text: 'Ok.' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } } };
+      yield { type: 'result', subtype: 'success', usage: { input_tokens: 10, output_tokens: 5 } };
+    })();
+    gen.close = () => {};
+    return gen;
+  };
+  const agent = new cc.ClaudeCodeAgent({
+    model: 'claude-sonnet-4-5',
+    system: 'Test',
+    sessionId: sid,
+    priorMessages: rawMsgs,
+    executable: process.execPath,
+    cwd: tmpHome,
+    query: fakeQuery,
+  });
+  for await (const _e of agent.prompt('Fetch the exact checksum.')) {}
+  const seedText = captured[0].message.content.map((p) => p.text || '').join('\n');
+  const m = seedText.match(/\[src=(turn:[^;\]]+);\s*call ctx_source/);
+  assert.ok(m?.[1], `S06-W5: compacted seed must contain parseable [src=turn:...; call ctx_source] ref, got:\n${seedText.slice(0, 400)}`);
+  const emittedRef = m[1];
+
+  // 3. Call the LIVE ctx_source tool (exact tool registered at sidekick.mjs:990) with the emitted ref!
+  const ctxSourceTool = rolling.createCtxSourceTool();
+  const toolOut = await ctxSourceTool.execute({ ref: emittedRef });
+  assert.ok(toolOut.includes('VERBATIM_ARCHIVE_TOKEN_99412: exact build output checksum sha256=deadbeef1234567890.'), `S06-W5: live ctx_source tool must return exact verbatim archived text for ${emittedRef}, got:\n${toolOut.slice(0, 300)}`);
+  console.log(`S06-W5 pass: end-to-end fold -> archive -> seed (${emittedRef}) -> live ctx_source tool returned exact verbatim text`);
+}
+
 try {
   await testT12TokenCutAndGoldenRecall();
   await testT16OriginalsPreservedAndSpokenFoldB7();
   await testS06W1RealClaudeCodeAgentEmitsProvenanceSeed();
   await testS06W2RepeatedFoldsKeepMonotonicTurnSeq();
+  await testS06W3RealDevinChatAgentEmitsProvenanceSeed();
+  await testS06W4ArchivedTurnsSurvivesRestartNoDuplicateSrc();
+  await testS06W5EndToEndFoldArchiveSeedCtxSourceTool();
   console.log('ctx-rolling tests: all passed');
 } finally {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
+  try { fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
 }

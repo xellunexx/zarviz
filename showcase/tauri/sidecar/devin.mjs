@@ -24,6 +24,7 @@ import path from 'node:path';
 import { AgentStream } from '@kenkaiiii/gg-agent';
 import { createToolBridge, fingerprint, renderTranscript, resumeId } from './claudecode.mjs';
 import { RELAY, eventQueue, listenBridge, ndjson } from './codex.mjs';
+import { buildRollingState, renderRollingState } from './rolling.mjs';
 
 export const MCP_SERVER = 'jarvis';
 // The models offered when `devin models` gives nothing to read: Devin's own default and its free coding model.
@@ -521,7 +522,14 @@ export class DevinChatAgent {
     const sent = o.transformContext ? await o.transformContext(this.messages, {}) : this.messages;
     const blocks = acpBlocks(sent.at(-1)?.content ?? '');
     if (!knows) {
-      const intro = [DEVIN_TOOL_NOTE, o.system, before.length ? renderTranscript(before, MAX_SEED_CHARS) : ''].filter(Boolean).join('\n\n');
+      const seedSid = o.sessionId ?? o.sessionKey ?? null;
+      const compactTools = o.compactTools !== false;
+      const seedBudget = Number.isFinite(o.maxSeedChars) ? o.maxSeedChars : MAX_SEED_CHARS;
+      const transcriptSeed = before.length ? renderTranscript(before, seedBudget, { compactTools, sessionId: seedSid }) : '';
+      const rollingBlock = (before.length && compactTools && seedSid)
+        ? renderRollingState(buildRollingState(before, { sessionId: seedSid }))
+        : '';
+      const intro = [DEVIN_TOOL_NOTE, o.system, transcriptSeed, rollingBlock].filter(Boolean).join('\n\n');
       blocks.unshift({ type: 'text', text: intro });
     }
     let text = '';
