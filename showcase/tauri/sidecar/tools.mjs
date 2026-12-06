@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isJarvisSourcePath, isRiskyClick, isSafetyPolicyPath, isYes, riskyKind } from './safety.mjs';
 import { PERMISSION_PROFILES, executePolicyLaunch, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
+import { assertClipboardAllowed, classifyActInAppBrief, isBriefInLedger, isClipboardWriteCommand, isDelegationBriefTarget, shipBrief, verifyBriefCanon } from './agentops.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
@@ -21,7 +22,7 @@ import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeat
 import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, listJobs, removeJob, updateJob } from './jobs.mjs';
-import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
+import { deleteSkill, fetchSkills, installSkill, listSkills, matchingRequiredSkill, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
 import { reviewQueue } from './reviewqueue.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
 import { routeCapture } from './memunify.mjs';
@@ -356,7 +357,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {} }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -768,6 +769,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   // send or sign out ask first, as the helper does for click_text. An error after that is marked partial: steps
   // before the click have run, so the plan isn't to be run again whole.
   async function runAct(plan, ctx) {
+    if (typeof handsOverride?.act === 'function') return handsOverride.act(plan, ctx);
     try { return await hands('act', JSON.stringify(plan)); } catch (err) {
       const i = +(/^Step (\d+): no visible text "/.exec(String(err?.message ?? err))?.[1] ?? 0) - 1;
       const s = plan.steps[i];
@@ -908,7 +910,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       }
     }));
     for (const b of beats) for (const m of b.marks) {
-      if (m.kind === 'copy') { if (!(await toClipboard(m.text))) notes.push("Couldn't copy to the clipboard."); }
+      if (m.kind === 'copy') { if (!(await gatedCopyToClipboard(m.text))) notes.push("Couldn't copy to the clipboard."); }
       else if (m.kind === 'open') { await tools.find((x) => x.name === 'open').execute({ target: m.url }); }
       else if (m.kind === 'handoff') onHandoff(m.task || m.text || m.label || 'a task');
       else if (m.kind === 'type') {
@@ -927,6 +929,24 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   async function draw(args, ctx, opts = {}) {
     const problems = checkDraw(args);
     if (problems.length) throw new Error(problems.join('\n'));
+    // R5/R4: Gate delegation copy/type marks BEFORE touching the overlay.
+    for (const b of args.beats ?? []) {
+      const typeMarks = [];
+      for (const m of b.marks ?? []) {
+        if (m.kind === 'copy') {
+          const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+          try {
+            assertClipboardAllowed(m.text, { activeIntents, ledgerPath: briefGate?.ledgerPath, checkerPath: briefGate?.checkerPath, execFn: briefGate?.execFn });
+          } catch (e) {
+            recordGateResult({ gate: 'draw_copy', tool: 'draw', ok: false, chars: String(m.text ?? '').length });
+            throw e;
+          }
+        } else if (m.kind === 'type') {
+          typeMarks.push({ do: 'type', text: m.text });
+        }
+      }
+      if (typeMarks.length) enforceActInAppBriefGate(typeMarks);
+    }
     // Labels on a picture the model hasn't seen would be guesses: it looks first (see_photo), then draws.
     const unseen = photos.unseen(args.beats);
     if (unseen) throw new Error(unseen);
@@ -1063,10 +1083,103 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       if (c.acts) return screenChanged('click');
       for (const ms of [700, 1600]) ink.checks.push(setTimeout(() => pageCheck().catch(() => {}), ms));
     },
-    copy: (text) => toClipboard(text),
+    copy: (text) => gatedCopyToClipboard(text),
     // A drawing the app makes itself (the welcome tour): the same checks and overlay as one from the model.
     show: (beats, id, opts) => draw({ beats }, { toolCallId: id }, opts),
   };
+
+  function enforceRequiredSkillGate({ tool, path: targetPath = '', command = '' }) {
+    const required = (typeof getRequiredSkills === 'function' ? getRequiredSkills() : []) ?? [];
+    const blockedSlug = matchingRequiredSkill({
+      tool,
+      path: targetPath,
+      command,
+      requiredSkills: required,
+      isSkillUsed,
+    });
+    if (blockedSlug) {
+      recordGateResult({ gate: 'skill_required', tool, slug: blockedSlug, ok: false });
+      throw new Error(`Skill gate (LAW): load required skill "${blockedSlug}" via use_skill({ name: "${blockedSlug}" }) before executing ${tool}.`);
+    }
+  }
+
+  // R5: Single shared gated clipboard function for draw copy marks, ink.copy, and any clipboard callback.
+  async function gatedCopyToClipboard(text) {
+    const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+    try {
+      const res = assertClipboardAllowed(text, {
+        activeIntents,
+        ledgerPath: briefGate?.ledgerPath,
+        checkerPath: briefGate?.checkerPath,
+        execFn: briefGate?.execFn,
+      });
+      if (res.via !== 'ungated') recordGateResult({ gate: 'clipboard_copy', tool: 'clipboard', ok: true, via: res.via });
+    } catch (e) {
+      recordGateResult({ gate: 'clipboard_copy', tool: 'clipboard', ok: false, chars: String(text ?? '').length });
+      throw e;
+    }
+    if (typeof briefGate?.copyToClipboard === 'function') {
+      await briefGate.copyToClipboard(String(text));
+      return true;
+    }
+    return toClipboard(text);
+  }
+
+  // S12 / AC4 Delegation Brief LAW Gate (unconditional, zero off-switch, F1-F4, R2-R7).
+  function enforceBriefGate({ tool, path: targetPath = '', content = '', command = '', cwd = workdir }) {
+    const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+    if (tool === 'run_command') {
+      if (isDelegationBriefTarget({ tool: 'run_command', command, activeIntents, cwd, desktopDir: briefGate?.desktopDir })) {
+        const isClip = isClipboardWriteCommand(command, { cwd });
+        recordGateResult({
+          gate: isClip ? 'brief_clipboard' : 'brief_shell_write',
+          tool,
+          ok: false,
+          reason: isClip ? 'direct clipboard write forbidden during delegation' : 'protected file write forbidden during delegation',
+        });
+        throw new Error(
+          isClip
+            ? 'Blocked by AgentOps LAW gate: direct clipboard writes are forbidden during delegation; call ship_brief instead.'
+            : 'Blocked by AgentOps LAW gate: direct shell writes to protected lane/brief/PROMPTS paths are forbidden during delegation; use write_file/ship_brief with CANON OK instead.',
+        );
+      }
+      return;
+    }
+    if (!isDelegationBriefTarget({ tool, path: targetPath, text: content, activeIntents, cwd, desktopDir: briefGate?.desktopDir })) return;
+    if (isBriefInLedger(content, { ledgerPath: briefGate?.ledgerPath })) {
+      recordGateResult({ gate: 'brief_canon', tool, ok: true, via: 'ledger' });
+      return;
+    }
+    const gv = verifyBriefCanon({
+      content,
+      checkerPath: briefGate?.checkerPath,
+      execFn: briefGate?.execFn,
+      noEmit: true,
+    });
+    if (!gv.ok) {
+      recordGateResult({ gate: 'brief_canon', tool, ok: false, errors: gv.errors });
+      throw new Error(`Blocked by AgentOps LAW gate (check-brief-v4 CANON FAIL): ${gv.errors}`);
+    }
+    recordGateResult({ gate: 'brief_canon', tool, ok: true });
+  }
+
+  const delegationTypedLedgers = new Map();
+  function enforceActInAppBriefGate(steps, target = 'front') {
+    const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+    const delegationActive = activeIntents.includes('delegation_prompt');
+    if (!delegationActive) delegationTypedLedgers.clear();
+    const ledgerKey = String(target || 'front').toLowerCase();
+    const priorChars = delegationActive ? (delegationTypedLedgers.get(ledgerKey) ?? 0) : 0;
+    const verdict = classifyActInAppBrief({ steps, activeIntents, ledgerPath: briefGate?.ledgerPath, priorChars });
+    if (!verdict.allow) {
+      recordGateResult({ gate: 'act_in_app_type', tool: 'act_in_app', ok: false, chars: verdict.totalChars });
+      throw new Error(verdict.reason);
+    }
+    if (delegationActive && verdict.newChars) delegationTypedLedgers.set(ledgerKey, verdict.totalChars);
+    if (verdict.via === 'ledger') {
+      recordGateResult({ gate: 'act_in_app_type', tool: 'act_in_app', ok: true, via: 'ledger', chars: verdict.totalChars });
+    }
+  }
 
   const tools = [
     {
@@ -1112,6 +1225,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
           if (!allowActions()) throw new Error(actionsOff);
+          enforceActInAppBriefGate(steps, asked);
           ensureNoPendingApproval();
           if (!DRAG_OK && steps.some((s) => s.do === 'drag')) throw new Error("A drag isn't available on this computer yet (only the Windows helper can hold the mouse button down and move). Nothing ran.");
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
@@ -1317,13 +1431,15 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         if (!replace_all && cur.indexOf(old_text, first + 1) >= 0) {
           throw new Error(`old_text appears more than once in ${f}. Provide more surrounding context or set replace_all: true.`);
         }
+        const next = replace_all ? cur.split(old_text).join(new_text) : cur.slice(0, first) + new_text + cur.slice(first + old_text.length);
+        enforceRequiredSkillGate({ tool: 'edit_file', path: f });
+        enforceBriefGate({ tool: 'edit_file', path: f, content: next });
         if (v.selfEdit) {
           await authorizeSelfWrite('Edit', f, v, ctx);
           await snapshotSelfEdit(f);
         } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
           throw new Error(`${userName} said no, so I didn't edit ${p}.`);
         }
-        const next = replace_all ? cur.split(old_text).join(new_text) : cur.slice(0, first) + new_text + cur.slice(first + old_text.length);
         await fs.writeFile(f, next);
         return `Edited ${f} (${cur.length} -> ${next.length} chars).`;
       },
@@ -1344,6 +1460,8 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
         const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
         const f = allowed(v);
+        enforceRequiredSkillGate({ tool: 'write_file', path: f });
+        enforceBriefGate({ tool: 'write_file', path: f, content });
         if (v.selfEdit) {
           await authorizeSelfWrite('Write', f, v, ctx);
           await snapshotSelfEdit(f);
@@ -1371,6 +1489,8 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         // Read-only self-diagnostics (`self_execute_readonly`) stay available even if write actions are off;
         // every other command still requires "Allow file edits and commands".
         if (!allowActions() && v.opClass !== OP_SELF_EXEC_RO) throw new Error(actionsOff);
+        enforceRequiredSkillGate({ tool: 'run_command', command });
+        enforceBriefGate({ tool: 'run_command', command, cwd });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         const question = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
         if (v.level === ASK && !(await (v.selfEdit || v.policyFile ? confirmTrusted(question, ctx) : confirm(question, ctx)))) {
@@ -1381,6 +1501,33 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
         if (r.err && r.err.code !== 0) throw new Error(`Exit ${r.err.code ?? r.err.signal}\n${out}`);
         return out;
+      },
+    },
+    {
+      name: 'ship_brief',
+      description: 'Validate a v4 delegation brief with check-brief-v4 (CANON OK), copy emitted .worker.md to clipboard (UTF-8 round-trip), file to Desktop/PROMPTS/<agent>/, and record sha256 in brief-ledger.',
+      parameters: z.object({
+        brief_path: z.string().min(1),
+        agent: z.string().min(1).max(60),
+        issue: z.string().min(1).max(80),
+        turn: z.number().int().min(1).optional(),
+      }),
+      executionMode: 'sequential',
+      execute: async ({ brief_path, agent, issue, turn = 1 }) => {
+        const res = shipBrief({
+          briefPath: at(brief_path),
+          agent,
+          issue,
+          turn,
+          checkerPath: briefGate?.checkerPath,
+          desktopDir: briefGate?.desktopDir,
+          ledgerPath: briefGate?.ledgerPath,
+          copyToClipboard: briefGate?.copyToClipboard,
+          readClipboard: briefGate?.readClipboard,
+          execFn: briefGate?.execFn,
+        });
+        recordGateResult({ gate: 'ship_brief', tool: 'ship_brief', ok: true, sha256: res.sha256, filedPath: res.filedPath });
+        return JSON.stringify(res, null, 2);
       },
     },
     ...(agentPolicies ? [{
@@ -1500,6 +1647,9 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
       timeoutMs: 610_000,
       execute: async ({ id, cwd: givenCwd, prompt, dry_run = false, detached = false, timeout_ms, require_confirm = false }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
+        enforceRequiredSkillGate({ tool: 'run_agent_policy' });
+        // F2: Gate at top of execute so BOTH foreground and detached runs are enforced.
+        enforceBriefGate({ tool: 'run_agent_policy', content: prompt });
         const resolvedTarget = at(givenCwd);
         let auth = agentPolicies.authorizeLaunch({
           id,

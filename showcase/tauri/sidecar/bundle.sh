@@ -57,6 +57,11 @@ for f in agentops/*.ps1 agentops/*.json agentops/*.txt agentops/*.md; do
   cp "$f" dist/agentops/
 done
 cp agentops/briefs/*.md dist/agentops/briefs/
+# SK5: built-in read-only skills ship inside the bundle, at the same relative path agentops/skills.mjs resolves in dev.
+mkdir -p dist/skills-builtin
+if [ -d skills-builtin ]; then cp -R skills-builtin/. dist/skills-builtin/; fi
+[ -f dist/skills-builtin/using-superpowers/SKILL.md ] \
+  || { echo "bundle: built-in skills are missing from dist/skills-builtin" >&2; exit 1; }
 [ -f dist/agentops/agentctl.ps1 ] && [ -f dist/agentops/agent-runner.ps1 ] && [ -f dist/agentops/agentops-lib.ps1 ] && [ -f dist/agentops/register-lane.ps1 ] \
   || { echo "bundle: embedded AgentOps scripts are missing from dist/agentops" >&2; exit 1; }
 node ../../holo/build-kit.mjs

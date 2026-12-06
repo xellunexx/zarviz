@@ -12,12 +12,15 @@
 // The controller is always started with an exact argument array (no shell string). `launch` returns as soon as the
 // run exists: the run goes on in its own process tree, held in a Windows job object, and is followed with `status`
 // and `tail` and ended with `stop`, which acts on the run's own processes only and does nothing to a finished run.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import nodePath from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertSanctionedDataPath, canonicalRouteForPolicy, resolvePolicyExecutable } from './agentpolicy.mjs';
+import { dataPaths } from './datadir.mjs';
+import { SAFE, classifyCommand } from './safety.mjs';
 
 export const AGENTOPS_STATE_DIRNAME = 'agentops';
 export const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
@@ -306,6 +309,649 @@ export function stopResultFailed(res) {
   if (!res || res.ok === false) return String(res?.error || 'The run could not be stopped.');
   if (res.stopped === false && res.noop !== true) return String(res.reason || res.error || 'The run could not be stopped.');
   return null;
+}
+
+// ---------- S12 / AC4 Delegation Brief LAW Gate (F1-F4, Q3 — zero off-switch, fail-closed) ----------
+
+export const DEFAULT_BRIEF_CHECKER = 'C:\\Users\\ochak\\agentops\\briefs\\check-brief-v4.ps1';
+export const defaultBriefLedgerFile = () => nodePath.join(dataPaths().dir, 'brief-ledger.jsonl');
+
+export function briefSha256(text) {
+  return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex');
+}
+
+export function briefNormSha256(text) {
+  return crypto.createHash('sha256').update(String(text ?? '').replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+}
+
+function psExe() {
+  return process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+}
+
+/**
+ * Resolves the user's real Desktop directory via OS API (never hand-typed non-ASCII paths).
+ */
+const desktopDirCache = new Map();
+export function resolveDesktopDir({ desktopDir = '', platform = process.platform, execFn = execFileSync, home = os.homedir(), profileHome = '' } = {}) {
+  if (desktopDir) return nodePath.resolve(String(desktopDir));
+  const cacheable = execFn === execFileSync;
+  const cacheKey = `${platform}\0${home}\0${profileHome}`;
+  if (cacheable && desktopDirCache.has(cacheKey)) return desktopDirCache.get(cacheKey);
+  let resolved = '';
+  if (platform === 'win32') {
+    try {
+      const out = String(execFn(
+        psExe(),
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"],
+        { encoding: 'utf8', timeout: 5_000, windowsHide: true },
+      ) ?? '').trim();
+      if (out) {
+        const realHome = profileHome || (() => { try { return os.userInfo().homedir; } catch { return ''; } })();
+        const rel = realHome ? nodePath.relative(realHome, out) : '';
+        const sameHome = realHome && nodePath.resolve(home).toLowerCase() === nodePath.resolve(realHome).toLowerCase();
+        resolved = (!sameHome && rel && !rel.startsWith('..') && !nodePath.isAbsolute(rel)) ? nodePath.join(home, rel) : out;
+      }
+    } catch {}
+  }
+  if (!resolved) resolved = nodePath.join(home, 'Desktop');
+  if (cacheable) desktopDirCache.set(cacheKey, resolved);
+  return resolved;
+}
+
+/**
+ * Runs check-brief-v4.ps1 against a brief file or inline content (hidden window, fail-closed).
+ * Requires BOTH exitCode === 0 AND stdout matching /^CANON OK\b/m.
+ */
+export function verifyBriefCanon({
+  briefPath = null,
+  content = null,
+  checkerPath = process.env.JARVIS_BRIEF_CHECKER || DEFAULT_BRIEF_CHECKER,
+  execFn = execFileSync,
+  noEmit = true,
+  emitWorkerPath = '',
+} = {}) {
+  if (!checkerPath || !fs.existsSync(checkerPath)) {
+    return { ok: false, exitCode: 1, errors: `check-brief-v4.ps1 missing at ${checkerPath || '(unset)'}`, reason: 'check-brief-v4.ps1 missing' };
+  }
+  let targetPath = briefPath ? String(briefPath) : '';
+  let tmpFile = null;
+  try {
+    if (!targetPath || content != null) {
+      tmpFile = nodePath.join(os.tmpdir(), `jarvis-brief-gate-${process.pid}-${crypto.randomBytes(4).toString('hex')}.md`);
+      fs.writeFileSync(tmpFile, String(content ?? ''), { encoding: 'utf8', mode: 0o600 });
+      targetPath = tmpFile;
+    }
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, targetPath];
+    let outWorker = emitWorkerPath ? String(emitWorkerPath) : '';
+    if (noEmit) {
+      args.push('-NoEmit');
+    } else if (outWorker) {
+      args.push('-EmitWorkerPath', outWorker);
+    }
+    let stdout = '';
+    let exitCode = 0;
+    try {
+      stdout = String(execFn(psExe(), args, { encoding: 'utf8', timeout: 10_000, windowsHide: true }) ?? '');
+    } catch (err) {
+      exitCode = typeof err?.status === 'number' ? err.status : 1;
+      stdout = String(err?.stdout ?? '') + (err?.stderr ? `\n${String(err.stderr)}` : '');
+      if (!stdout.trim()) stdout = String(err?.message ?? err);
+    }
+    const canonOk = exitCode === 0 && /^CANON OK\b/m.test(stdout);
+    if (!canonOk) {
+      return { ok: false, exitCode: exitCode || 1, errors: stdout.trim() || 'CANON FAIL', stdout };
+    }
+    let workerPath = outWorker;
+    if (!noEmit && !workerPath) {
+      const m = /worker=([^|\r\n]+)/.exec(stdout);
+      if (m) workerPath = m[1].trim();
+    }
+    const workerText = (!noEmit && workerPath && fs.existsSync(workerPath))
+      ? fs.readFileSync(workerPath, 'utf8')
+      : null;
+    return { ok: true, exitCode: 0, stdout: stdout.trim(), workerPath, workerText };
+  } finally {
+    if (tmpFile) { try { fs.unlinkSync(tmpFile); } catch {} }
+  }
+}
+
+export function appendBriefLedger(entry, { ledgerPath = defaultBriefLedgerFile() } = {}) {
+  const file = ledgerPath || defaultBriefLedgerFile();
+  fs.mkdirSync(nodePath.dirname(file), { recursive: true, mode: 0o700 });
+  const rec = {
+    sha256: String(entry.sha256 || ''),
+    normSha256: String(entry.normSha256 || entry.sha256 || ''),
+    briefPath: String(entry.briefPath || ''),
+    filedPath: String(entry.filedPath || ''),
+    agent: String(entry.agent || ''),
+    issue: String(entry.issue || ''),
+    turn: entry.turn ?? null,
+    ts: entry.ts || new Date().toISOString(),
+  };
+  fs.appendFileSync(file, `${JSON.stringify(rec)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return rec;
+}
+
+export function isBriefInLedger(text, { ledgerPath = defaultBriefLedgerFile() } = {}) {
+  const file = ledgerPath || defaultBriefLedgerFile();
+  if (!text || !fs.existsSync(file)) return false;
+  const exact = briefSha256(text);
+  const norm = briefNormSha256(text);
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      try {
+        const rec = JSON.parse(line);
+        if (rec?.sha256 === exact || rec?.normSha256 === norm) return true;
+      } catch {}
+    }
+  } catch {}
+  return false;
+}
+
+const CLIPBOARD_WRITE_RE = /\bSet-Clipboard\b|\bclip(?:\.exe)?\b|Clipboard\]::|\.SetText\s*\(|\bpbcopy\b|\bxclip\b|\bxsel\b/i;
+const PS_FILE_ARG_RE = /(?:^|\s)[/-]File\s+(?:"([^"]+)"|'([^']+)'|(\S+))/gi;
+const PS_ENCODED_ARG_RE = /(?:^|\s)[/-](?:e|en|enc|enco|encod|encode|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|ec)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9+/=]{8,}))/gi;
+const PROTECTED_AGENTOPS_RE = /(?:^|[\\/'"\s=])agentops[\\/](?:lanes|briefs)(?:[\\/]|$)/i;
+const FILE_WRITE_CMD_RE = /\b(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|New-Item|Tee-Object|sc|ac|tee|ni|cp|copy|move|mv|robocopy|xcopy|Export-[\w-]+|Start-BitsTransfer|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl(?:\.exe)?|python(?:\d+(?:\.\d+)*)?|py|node|perl|ruby|bash|wsl)\b|\[(?:System\.)?IO\.File\]::(?:WriteAllText|WriteAllLines|WriteAllBytes|AppendAllText|AppendAllLines|Copy|Move|Create)\b|\b(?:writeFileSync|writeFile|appendFileSync|copyFileSync|createWriteStream|open\s*\([^)]*['"]w)\b/i;
+const REDIR_WRITE_RE = /(?:^|[^0-9&])(?:1|2|\*)?>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&>]+))/g;
+const START_PROCESS_REDIRECT_RE = /(?:^|\s)-RedirectStandard(?:Output|Error)(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;|&>]+))/gi;
+const AMBIGUOUS_WRITE_TARGET_RE = /\$(?![eE][nN][vN]:)[A-Za-z_][\w\[\]$]*/;
+const DELEGATION_CUE_RE = /\b(?:delegat\w*|brief|lane|agent|prompt|powershell|sidecar|jarvis|claude|gemini|devin|agentops|canon)\b/gi;
+const MCP_MUTATING_HANDOFF_NAME_RE = /fill|type|input|paste|press|keyboard|write|edit|save|create_file|copy|clipboard|send|post|submit|message|prompt|chat|run|exec|shell|eval|click|browser|page|window|app/i;
+const READ_ONLY_MEMORY_SERVERS = /memory|knowledge|recall|search|read/i;
+
+const slashPath = (p) => String(p ?? '').replace(/\\/g, '/');
+function foldPsStringConcat(text) {
+  let s = String(text ?? '');
+  for (let i = 0; i < 12; i++) {
+    const next = s
+      .replace(/'([^']*)'\s*\+\s*'([^']*)'/g, '$1$2')
+      .replace(/"([^"]*)"\s*\+\s*"([^"]*)"/g, '$1$2');
+    if (next === s) return s;
+    s = next;
+  }
+  return s;
+}
+function normalizeCommandText(text, { env = process.env } = {}) {
+  let s = foldPsStringConcat(text);
+  s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, n) => env[n] ?? env[n.toUpperCase()] ?? m);
+  s = s.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (m, n) => env[n] ?? env[n.toUpperCase()] ?? m);
+  return s.replace(/\^/g, '');
+}
+function unquoteToken(t) {
+  const s = String(t ?? '').trim();
+  return (s.length > 1 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) ? s.slice(1, -1) : s;
+}
+
+/** Resolves a path through the nearest existing ancestor, so junctions/symlinks are unmasked even when the leaf does not exist yet. */
+export function resolveNearestRealPath(targetPath, { cwd = process.cwd(), env = process.env } = {}) {
+  let raw = unquoteToken(normalizeCommandText(targetPath, { env }));
+  if (!raw) return '';
+  let resolved = nodePath.isAbsolute(raw) || /^[a-z]:[\\/]/i.test(raw) ? raw : nodePath.resolve(cwd, raw);
+  resolved = nodePath.normalize(resolved);
+  const missing = [];
+  let cur = resolved;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return nodePath.resolve(real, ...missing);
+    } catch {
+      const parent = nodePath.dirname(cur);
+      if (parent === cur) return resolved;
+      missing.unshift(nodePath.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function redirectTargets(text) {
+  const out = [];
+  for (const m of String(text ?? '').matchAll(REDIR_WRITE_RE)) {
+    const tgt = (m[1] || m[2] || m[3] || '').trim();
+    if (!tgt || /^&[12]$/.test(tgt) || /^(?:\$null|null|nul|\/dev\/null)$/i.test(tgt)) continue;
+    out.push(tgt);
+  }
+  return out;
+}
+
+function startProcessRedirectTargets(text) {
+  const out = [];
+  if (!/\bStart-Process\b/i.test(String(text ?? ''))) return out;
+  for (const m of String(text ?? '').matchAll(START_PROCESS_REDIRECT_RE)) {
+    const tgt = (m[1] || m[2] || m[3] || '').trim();
+    if (tgt) out.push(tgt);
+  }
+  return out;
+}
+
+function commandTokens(text) {
+  const out = [];
+  const re = /"([^"]+)"|'([^']+)'|([^\s;|&<>]+)/g;
+  for (const m of String(text ?? '').matchAll(re)) out.push(unquoteToken(m[1] || m[2] || m[3] || ''));
+  return out.filter(Boolean);
+}
+
+function pathishTokens(text) {
+  const tokens = commandTokens(text);
+  const out = [...redirectTargets(text), ...startProcessRedirectTargets(text)];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = tokens[i - 1] || '';
+    if (/^[a-z]:[\\/]/i.test(t) || /^[\\/]/.test(t) || t.includes('..') || /^\.{1,2}[\\/]/.test(t)) out.push(t);
+    else if (/^(?:-Path|-LiteralPath|-Destination|-OutFile|-Target)$/i.test(prev)) out.push(t);
+    else if (/\.(?:txt|md|ps1|js|mjs|json|log|bat|cmd|exe|py)$/i.test(t) && /[\\/]/.test(t)) out.push(t);
+  }
+  return [...new Set(out)];
+}
+
+/** Decodes PowerShell -EncodedCommand forms recursively (UTF-16LE base64, depth <= 3) and loads referenced -File scripts. */
+export function decodeCommandPayloadTexts(command, { cwd = process.cwd(), readFileSync = fs.readFileSync } = {}) {
+  const texts = [normalizeCommandText(command)];
+  let hadEncoded = false;
+  let malformedEncoded = false;
+  const unreadableFilePaths = [];
+  const seenTexts = new Set(texts);
+  const seenFiles = new Set();
+
+  const addText = (text) => {
+    const s = normalizeCommandText(text);
+    if (!s.trim() || seenTexts.has(s)) return false;
+    seenTexts.add(s);
+    texts.push(s);
+    return true;
+  };
+  const scanEncoded = (text, depth) => {
+    const encodedRe = new RegExp(PS_ENCODED_ARG_RE.source, 'gi');
+    if (depth > 3) {
+      if ([...text.matchAll(encodedRe)].length) malformedEncoded = true;
+      return;
+    }
+    for (const m of text.matchAll(encodedRe)) {
+      hadEncoded = true;
+      const raw = (m[1] || m[2] || m[3] || '').trim();
+      if (!raw || raw.length % 4 === 1 || !/^[A-Za-z0-9+/=]+$/.test(raw)) {
+        malformedEncoded = true;
+        continue;
+      }
+      try {
+        const buf = Buffer.from(raw, 'base64');
+        if (!buf.length) { malformedEncoded = true; continue; }
+        const decoded = buf.toString('utf16le').replace(/\0+$/g, '');
+        if (!decoded.trim()) malformedEncoded = true;
+        else if (addText(decoded)) scanEncoded(decoded, depth + 1);
+      } catch {
+        malformedEncoded = true;
+      }
+    }
+  };
+  scanEncoded(texts[0], 1);
+
+  for (let i = 0; i < texts.length && i < 12; i++) {
+    for (const m of texts[i].matchAll(PS_FILE_ARG_RE)) {
+      const rawPath = (m[1] || m[2] || m[3] || '').trim();
+      if (!rawPath) continue;
+      const expanded = normalizeCommandText(rawPath);
+      const candidate = nodePath.isAbsolute(expanded) || /^[a-z]:[\\/]/i.test(expanded) ? expanded : nodePath.resolve(cwd, expanded);
+      if (seenFiles.has(candidate)) continue;
+      seenFiles.add(candidate);
+      try {
+        const scriptText = String(readFileSync(candidate, 'utf8'));
+        if (scriptText) addText(scriptText);
+      } catch {
+        unreadableFilePaths.push(candidate);
+      }
+    }
+  }
+
+  return { texts, hadEncoded, malformedEncoded, unreadableFilePaths };
+}
+
+function sameOrInsidePath(child, parent) {
+  const c = slashPath(nodePath.resolve(child)).replace(/\/+$/, '').toLowerCase();
+  const p = slashPath(nodePath.resolve(parent)).replace(/\/+$/, '').toLowerCase();
+  return c === p || c.startsWith(`${p}/`);
+}
+
+/** True when a path lies inside Desktop\PROMPTS\, agentops\lanes\, or agentops\briefs\ (junctions/symlinks resolved). */
+export function isProtectedBriefPath(targetPath, { cwd = process.cwd(), desktopDir = '', env = process.env } = {}) {
+  const resolved = resolveNearestRealPath(targetPath, { cwd, env });
+  const normPath = slashPath(resolved);
+  if (/(?:^|\/)agentops\/(?:lanes|briefs)(?:\/|$)/i.test(normPath)) return true;
+  const desktop = desktopDir ? resolveNearestRealPath(desktopDir, { cwd, env }) : resolveDesktopDir();
+  return sameOrInsidePath(resolved, nodePath.join(desktop, 'PROMPTS'));
+}
+
+/** Detects direct, encoded, or -File-script clipboard writes in run_command. */
+export function isClipboardWriteCommand(command, { cwd = process.cwd(), readFileSync = fs.readFileSync } = {}) {
+  const { texts } = decodeCommandPayloadTexts(command, { cwd, readFileSync });
+  return texts.some((t) => CLIPBOARD_WRITE_RE.test(t));
+}
+
+function hasFileRedirection(text) {
+  return redirectTargets(text).length > 0;
+}
+
+/**
+ * Detects shell commands that write into protected trees. During delegation this is fail-closed:
+ * the safety classifier is consulted, every resolvable path-like token is junction-unmasked, the cwd counts,
+ * and write-capable commands with no resolvable target are treated as unsafe rather than guessed safe.
+ * Without delegation only brief-named/content-shaped writes are gated, so ordinary lane logs and project
+ * folders that happen to be named prompts stay writable.
+ */
+export function isProtectedFileWriteCommand(command, { cwd = process.cwd(), readFileSync = fs.readFileSync, activeIntents = [], desktopDir = '' } = {}) {
+  const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
+  const { texts, malformedEncoded, unreadableFilePaths } = decodeCommandPayloadTexts(command, { cwd, readFileSync });
+  const normalizedTexts = texts.map((t) => normalizeCommandText(t));
+  const joined = normalizedTexts.join('\n');
+  const hasWriteOp = normalizedTexts.some((t) => FILE_WRITE_CMD_RE.test(t) || hasFileRedirection(t) || startProcessRedirectTargets(t).length > 0);
+  let safetyReadOnly = false;
+  try {
+    const verdict = classifyCommand(normalizeCommandText(command), os.homedir(), { exists: fs.existsSync, cwd });
+    safetyReadOnly = verdict?.level === SAFE && !hasWriteOp;
+  } catch {
+    safetyReadOnly = false;
+  }
+
+  if (delegationActive && malformedEncoded) return true;
+  if (!hasWriteOp || safetyReadOnly) return false;
+  if (!delegationActive) {
+    if (/^\s*#\s*BRIEF\s+v4/im.test(joined) || /\.worker\.md/i.test(joined)) return true;
+    for (const target of pathishTokens(joined)) {
+      const base = nodePath.basename(unquoteToken(target));
+      if (/^(?:PROMPT|BRIEF)(?:[.-]|$)/i.test(base) && isProtectedBriefPath(resolveNearestRealPath(target, { cwd }), { cwd, desktopDir })) return true;
+    }
+    return false;
+  }
+  if (malformedEncoded || unreadableFilePaths.length) return true;
+  if (PROTECTED_AGENTOPS_RE.test(joined)) return true;
+  if (isProtectedBriefPath(cwd, { cwd, desktopDir })) return true;
+
+  const targets = pathishTokens(joined);
+  if (!targets.length) return true;
+  for (const target of targets) {
+    if (AMBIGUOUS_WRITE_TARGET_RE.test(target)) return true;
+    const resolved = resolveNearestRealPath(target, { cwd });
+    if (isProtectedBriefPath(resolved, { cwd, desktopDir })) return true;
+  }
+  return false;
+}
+
+const BRIEF_CONTENT_MARKER_RE = /^\s*#\s*BRIEF\s+v4|\bLANE-RULES-v2\b|\bcheck-brief-v4\b|\bDELEGATION-BRIEF\b|agentops[\\/]lanes[\\/]/i;
+
+function looksLikeDelegationPayloadText(text) {
+  const s = String(text ?? '');
+  if (BRIEF_CONTENT_MARKER_RE.test(s)) return true;
+  if (s.length < 500) return false;
+  const cues = new Set((s.match(DELEGATION_CUE_RE) ?? []).map((x) => x.toLowerCase()));
+  return cues.size >= 3;
+}
+
+/**
+ * Unified fail-closed detector for delegation brief targets across write_file, edit_file, run_command,
+ * run_agent_policy, send_agent, use_claude_code, act_in_app, clipboard, and MCP (F1-F4, Q3, R2-R7).
+ */
+export function isDelegationBriefTarget({ tool = '', path: targetPath = '', command = '', text = '', activeIntents = [], cwd = process.cwd(), readFileSync = fs.readFileSync, desktopDir = '' } = {}) {
+  const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
+  const resolvedPath = targetPath ? resolveNearestRealPath(targetPath, { cwd }) : '';
+  const normPath = slashPath(resolvedPath || targetPath);
+
+  if (tool === 'write_file' || tool === 'edit_file') {
+    if (isProtectedBriefPath(resolvedPath || targetPath, { cwd, desktopDir })) {
+      if (delegationActive) return true;
+    }
+    const inBriefTree = /(?:^|\/)agentops\/(?:lanes|briefs)(?:\/|$)/i.test(normPath);
+    if (inBriefTree && delegationActive) return true; // R2: EVERY write in lanes/briefs during delegation_prompt, any extension
+    const base = nodePath.basename(normPath);
+    const briefNamed = /^(?:PROMPT|BRIEF)/i.test(base) || /brief/i.test(base) || /\.worker\.md$/i.test(base);
+    if ((inBriefTree && briefNamed) || (isProtectedBriefPath(resolvedPath || targetPath, { cwd, desktopDir }) && briefNamed)) return true;
+    if (/^\s*#\s*BRIEF\s+v4/im.test(String(text ?? ''))) return true;
+    return false;
+  }
+
+  if (tool === 'run_command') {
+    if (isClipboardWriteCommand(command, { cwd, readFileSync })) {
+      if (delegationActive) return true;
+      const { texts } = decodeCommandPayloadTexts(command, { cwd, readFileSync });
+      return /\bBRIEF\b|\bPROMPT\b|\.worker\.md|agentops[\\/](?:lanes|briefs)/i.test(texts.join('\n'));
+    }
+    if (isProtectedFileWriteCommand(command, { cwd, readFileSync, activeIntents, desktopDir })) return true;
+    return false;
+  }
+
+  if (tool === 'run_agent_policy' || tool === 'use_claude_code' || tool === 'send_agent') {
+    if (delegationActive) return true;
+    if (BRIEF_CONTENT_MARKER_RE.test(String(text ?? ''))) return true;
+    return false;
+  }
+
+  return false;
+}
+
+/** Evaluates text-entry steps against the delegation ledger; callers add priorChars from their per-turn, per-window ledger. */
+export function classifyActInAppBrief({ steps = [], activeIntents = [], ledgerPath = defaultBriefLedgerFile(), priorChars = 0 } = {}) {
+  const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
+  const pieces = (Array.isArray(steps) ? steps : []).flatMap((s) => {
+    if (!s) return [];
+    const out = [];
+    if ((s.do === 'type' || s.do === 'fill' || s.do === 'set') && typeof s.text === 'string') out.push(s.text);
+    if (s.do === 'choose' && typeof s.option === 'string') out.push(s.option);
+    return out;
+  });
+  if (!pieces.length) return { allow: true, totalChars: 0, newChars: 0 };
+  const joined = pieces.join('');
+  const newChars = joined.length;
+  const totalChars = priorChars + newChars;
+  const needsGate = (delegationActive && totalChars >= 500) || BRIEF_CONTENT_MARKER_RE.test(joined);
+  if (!needsGate) return { allow: true, totalChars, newChars };
+  if (isBriefInLedger(joined, { ledgerPath })) return { allow: true, via: 'ledger', totalChars, newChars };
+  return {
+    allow: false,
+    totalChars,
+    newChars,
+    reason: `Blocked by AgentOps LAW gate: typing/filling ${totalChars} chars of unshipped delegation prompt into an app requires ship_brief CANON OK ledger entry.`,
+  };
+}
+
+/** R5: Shared clipboard gate validator for draw copy marks, ink.copy, and any clipboard helper. */
+export function assertClipboardAllowed(text, { activeIntents = [], ledgerPath = defaultBriefLedgerFile(), checkerPath = process.env.JARVIS_BRIEF_CHECKER || DEFAULT_BRIEF_CHECKER, execFn = execFileSync } = {}) {
+  const content = String(text ?? '');
+  const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
+  if (!delegationActive && !BRIEF_CONTENT_MARKER_RE.test(content)) return { allow: true, via: 'ungated' };
+  if (isBriefInLedger(content, { ledgerPath })) return { allow: true, via: 'ledger' };
+  const gv = verifyBriefCanon({ content, checkerPath, execFn, noEmit: true });
+  if (gv.ok) return { allow: true, via: 'canon' };
+  throw new Error(`Blocked by AgentOps LAW gate: clipboard copy during delegation requires a ship_brief CANON OK brief (${gv.errors || 'CANON FAIL'}).`);
+}
+
+function collectMcpStrings(val, out = { texts: [], paths: [] }, keyName = '') {
+  if (typeof val === 'string') {
+    if (/path|file|dest|target|dir/i.test(keyName)) out.paths.push(val);
+    else if (!/^selector$|^url$|^href$|^id$|^key$|^ref$/i.test(keyName)) out.texts.push(val);
+    return out;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectMcpStrings(item, out, keyName);
+    return out;
+  }
+  if (val && typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) collectMcpStrings(v, out, k);
+  }
+  return out;
+}
+
+/** R6: Gates text-entry, file-write, clipboard, app-control, and unclassifiable mutating MCP tools during delegation. */
+export function classifyMcpDelegationGate({
+  server = '',
+  tool = '',
+  args = {},
+  annotations = null,
+  activeIntents = [],
+  ledgerPath = defaultBriefLedgerFile(),
+  checkerPath = process.env.JARVIS_BRIEF_CHECKER || DEFAULT_BRIEF_CHECKER,
+  execFn = execFileSync,
+  desktopDir = '',
+} = {}) {
+  const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
+  const { texts, paths } = collectMcpStrings(args);
+  const aggregateText = texts.join('\n');
+  const hasProtectedPath = paths.some((p) => isProtectedBriefPath(p, { desktopDir }));
+  const payloadLooksDelegation = looksLikeDelegationPayloadText(aggregateText);
+  const readOnlyIsSuspicious = delegationActive && (hasProtectedPath || aggregateText.length >= 500);
+  if (annotations?.readOnlyHint === true && (!readOnlyIsSuspicious || READ_ONLY_MEMORY_SERVERS.test(String(server ?? '')))) return { allow: true, via: 'readonly' };
+
+  if (!delegationActive && !hasProtectedPath && !payloadLooksDelegation) {
+    return { allow: true, via: 'ungated' };
+  }
+
+  const isKnownHandoffTool = MCP_MUTATING_HANDOFF_NAME_RE.test(String(tool ?? '')) || MCP_MUTATING_HANDOFF_NAME_RE.test(String(server ?? ''));
+  const hasText = aggregateText.trim().length > 0;
+
+  if (hasText && (isBriefInLedger(aggregateText, { ledgerPath }) || verifyBriefCanon({ content: aggregateText, checkerPath, execFn, noEmit: true }).ok)) {
+    return { allow: true, via: 'ledger_or_canon' };
+  }
+
+  // Fail closed for text-entry/file-write/clipboard/app-control OR any unclassifiable mutating tool during delegation.
+  if (delegationActive || hasProtectedPath || (isKnownHandoffTool && payloadLooksDelegation)) {
+    return {
+      allow: false,
+      reason: `Blocked by AgentOps LAW gate: MCP mutating tool "${server}/${tool}" requires ship_brief CANON OK ledger entry during delegation.`,
+    };
+  }
+  return { allow: true, via: 'ungated' };
+}
+
+function defaultCopyClipboard(text, execFn = execFileSync) {
+  const tmp = nodePath.join(os.tmpdir(), `jarvis-clip-${process.pid}-${crypto.randomBytes(4).toString('hex')}.txt`);
+  fs.writeFileSync(tmp, String(text), { encoding: 'utf8', mode: 0o600 });
+  try {
+    execFn(
+      psExe(),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `$t = [System.IO.File]::ReadAllText('${tmp.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8); Set-Clipboard -Value $t`],
+      { encoding: 'utf8', timeout: 8_000, windowsHide: true },
+    );
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function defaultReadClipboard(execFn = execFileSync) {
+  try {
+    return String(execFn(
+      psExe(),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
+      { encoding: 'utf8', timeout: 5_000, windowsHide: true },
+    ) ?? '');
+  } catch {
+    return '';
+  }
+}
+
+function formatLocalStamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+}
+
+/**
+ * F3: The ONE sanctioned delivery path for delegation briefs.
+ * 1. Validates brief via check-brief-v4.ps1 (requires exit 0 + CANON OK, emits .worker.md)
+ * 2. Copies emitted .worker.md to clipboard as UTF-8 and verifies exact round-trip
+ * 3. Files copy under <Desktop>\PROMPTS\<agent>\<yyyyMMdd-HHmm>_<agent>_<issue>_t<turn>.md
+ * 4. Appends { sha256, briefPath, filedPath, ts } to Data/brief-ledger.jsonl
+ */
+export function shipBrief({
+  briefPath,
+  agent,
+  issue,
+  turn = 1,
+  checkerPath = process.env.JARVIS_BRIEF_CHECKER || DEFAULT_BRIEF_CHECKER,
+  desktopDir = '',
+  ledgerPath = defaultBriefLedgerFile(),
+  copyToClipboard = null,
+  readClipboard = null,
+  execFn = execFileSync,
+  now = new Date(),
+} = {}) {
+  if (!briefPath || !fs.existsSync(briefPath)) {
+    throw new Error(`Blocked by AgentOps LAW gate: brief file not found: ${briefPath || '(empty)'}`);
+  }
+  const safeAgent = String(agent || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  const safeIssue = String(issue || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  const turnNum = Math.max(1, Number(turn) | 0 || 1);
+  if (!safeAgent) throw new Error('ship_brief requires agent (e.g. gemini, claude-code, devin).');
+  if (!safeIssue) throw new Error('ship_brief requires issue/slug (e.g. memfix).');
+
+  const check = verifyBriefCanon({ briefPath, checkerPath, execFn, noEmit: false });
+  if (!check.ok || !check.workerText) {
+    throw new Error(`Blocked by AgentOps LAW gate (check-brief-v4 CANON FAIL): ${check.errors || 'missing worker output'}`);
+  }
+  const workerText = check.workerText;
+
+  const writer = typeof copyToClipboard === 'function' ? copyToClipboard : (t) => defaultCopyClipboard(t, execFn);
+  const reader = typeof readClipboard === 'function' ? readClipboard : () => defaultReadClipboard(execFn);
+  writer(workerText);
+  const roundTrip = String(reader() ?? '');
+  const roundTripEqual = roundTrip.replace(/\r\n/g, '\n') === workerText.replace(/\r\n/g, '\n');
+  if (!roundTripEqual) {
+    throw new Error('Blocked by AgentOps LAW gate: clipboard UTF-8 round-trip verification failed (ROUNDTRIP_EQUAL=False).');
+  }
+
+  const desktop = resolveDesktopDir({ desktopDir, execFn });
+  const archiveDir = nodePath.join(desktop, 'PROMPTS', safeAgent);
+  fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+  const filedName = `${formatLocalStamp(now)}_${safeAgent}_${safeIssue}_t${turnNum}.md`;
+  const filedPath = nodePath.join(archiveDir, filedName);
+  writeFileAtomic(filedPath, workerText);
+
+  const sha256 = briefSha256(workerText);
+  const normSha256 = briefNormSha256(workerText);
+  appendBriefLedger({
+    sha256,
+    normSha256,
+    briefPath: nodePath.resolve(briefPath),
+    filedPath,
+    agent: safeAgent,
+    issue: safeIssue,
+    turn: turnNum,
+    ts: now.toISOString(),
+  }, { ledgerPath });
+
+  return {
+    ok: true,
+    sha256,
+    workerPath: check.workerPath,
+    filedPath,
+    roundTripEqual: true,
+    chars: workerText.length,
+  };
+}
+
+/**
+ * F3 post-turn detection backstop: checks clipboard when delegation_prompt was active that turn.
+ * If clipboard holds 500+ chars whose sha256 is not in brief-ledger.jsonl, returns clipboard_unshipped alert.
+ */
+export function auditTurnClipboard({
+  activeIntents = [],
+  readClipboard = defaultReadClipboard,
+  ledgerPath = defaultBriefLedgerFile(),
+  minChars = 500,
+} = {}) {
+  if (!Array.isArray(activeIntents) || !activeIntents.includes('delegation_prompt')) {
+    return { ok: true, skipped: true };
+  }
+  let clipText = '';
+  try { clipText = String(readClipboard?.() ?? ''); } catch { return { ok: true, skipped: true }; }
+  if (clipText.length < minChars) return { ok: true, chars: clipText.length };
+  if (isBriefInLedger(clipText, { ledgerPath })) {
+    return { ok: true, inLedger: true, chars: clipText.length, sha256: briefSha256(clipText) };
+  }
+  return {
+    ok: false,
+    gate: 'clipboard_unshipped',
+    chars: clipText.length,
+    sha256: briefSha256(clipText),
+    message: `AgentOps LAW audit: clipboard holds ${clipText.length} chars during delegation turn that were not shipped via ship_brief (not in brief-ledger.jsonl).`,
+  };
 }
 
 /** Handles an overlay agent_stop request for internal agents or Jarvis-owned external AgentOps runs, surfacing every failure. */

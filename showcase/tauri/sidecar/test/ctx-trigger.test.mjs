@@ -85,7 +85,7 @@ function testT07UncappedKeywordTriangleAndGenericUnicodeTrigger() {
   }
 
   // Test English query AND non-Latin alias queries (Cyrillic & Katakana data aliases — zero hardcoded language code).
-  for (const query of ['apollo status', 'аполо статус', 'アポロ status', 'apollonian check']) {
+  for (const query of ['apollo status', 'аполо статус', 'アポロ status', 'apollo check']) {
     const out = knowledge.assembleKnowledge({
       text: query,
       registry,
@@ -107,6 +107,17 @@ function testT07UncappedKeywordTriangleAndGenericUnicodeTrigger() {
       assert.ok(out.text.includes(`j${i}:`), `T07(${query}): apollo job j${i} must appear`);
     }
   }
+  // Exact match only (Q2=B): prefix-similar token "apollonian" must NOT false-trigger "apollo".
+  const prefixNoHit = knowledge.assembleKnowledge({
+    text: 'apollonian check',
+    registry,
+    entries,
+    facts,
+    skills,
+    jobs,
+    uncapped: true,
+  });
+  assert.ok(!prefixNoHit.active.includes('apollo'), 'T07(exact-only): "apollonian check" must NOT match "apollo"');
 
   // D4: Broad keyword exceeding 2,500 tokens loads EVERY item as compact 1-line cards (never drops) + emits splitHint!
   const megaFacts = Array.from({ length: 120 }, (_, i) => ({

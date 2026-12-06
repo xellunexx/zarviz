@@ -6,13 +6,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DIR, readJson, writeJson } from './store.mjs';
 import { listSkills, readSkill, saveSkill, slugOf } from './skills.mjs';
-import { addFact, forgetFact, listFacts, setFactConfidence, supersedeFact } from './store.mjs';
+import { addFact, forgetFact, listFacts, pinRule as storePinRule, setFactConfidence, supersedeFact, unpinRule as storeUnpinRule } from './store.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry, validateEntry } from './knowledge.mjs';
-import { routeCapture } from './memunify.mjs';
+import { removeWorkingItemFromIndex, routeCapture, upsertCanonEntry } from './memunify.mjs';
+import { removeJob } from './jobs.mjs';
+import { closeWorkingItem } from './workingset.mjs';
 import { canonicalTextKey, normalizeWordsText, unicodeWords } from './textnorm.mjs';
 
 export const PENDING_DIR = path.join(DIR, 'pending');
-const KINDS = new Set(['skill', 'fact']);
+const KINDS = new Set(['skill', 'fact', 'canon', 'cleanup']);
 const clamp = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const norm = (s) => normalizeWordsText(clamp(s, 2000)) || clamp(s, 2000).normalize('NFKC').toLowerCase();
 const legacyNorm = (s) => clamp(s, 2000).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -31,10 +33,37 @@ const STOP_GENERIC = new Set(
   'the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '),
 );
 
+const NUMERIC_WORDS = [
+  [/\btenfold\b/gi, '10x'],
+  [/\bfivefold\b/gi, '5x'],
+  [/\bfourfold\b/gi, '4x'],
+  [/\bthreefold\b/gi, '3x'],
+  [/\btwofold\b/gi, '2x'],
+  [/\bhundredfold\b/gi, '100x'],
+  [/\bzero\b/gi, '0'],
+  [/\bone\b/gi, '1'],
+  [/\btwo\b/gi, '2'],
+  [/\bthree\b/gi, '3'],
+  [/\bfour\b/gi, '4'],
+  [/\bfive\b/gi, '5'],
+  [/\bsix\b/gi, '6'],
+  [/\bseven\b/gi, '7'],
+  [/\beight\b/gi, '8'],
+  [/\bnine\b/gi, '9'],
+  [/\bten\b/gi, '10'],
+];
+
+function normalizeNumericWords(text) {
+  let out = String(text ?? '');
+  for (const [re, rep] of NUMERIC_WORDS) out = out.replace(re, rep);
+  return out;
+}
+
 function contentWordSet(text) {
-  const filtered = new Set([...unicodeWords(String(text ?? ''), { stop: STOP_GENERIC })].filter((w) => w.length >= 3));
+  const normText = normalizeNumericWords(text);
+  const filtered = new Set([...unicodeWords(normText, { stop: STOP_GENERIC })].filter((w) => w.length >= 3 || /^\d+x?$/.test(w)));
   if (filtered.size >= 3) return filtered;
-  return new Set([...unicodeWords(String(text ?? ''))]);
+  return new Set([...unicodeWords(normText)]);
 }
 
 /** C01 Calibrated Dedupe scoring: exact block + Jaccard >= 0.80 block + calibrated warn band. */
@@ -228,6 +257,12 @@ export function createReviewQueue({
   removeFact = forgetFact,
   supersedeOldFact = supersedeFact,
   markFactConfidence = setFactConfidence,
+  confirmCanon = (entry) => upsertCanonEntry(entry),
+  closeWorking = (id) => closeWorkingItem(id, { reason: 'migration-confirmed' }),
+  pruneClosedWorking = (id) => removeWorkingItemFromIndex(id),
+  archiveJob = (id) => removeJob(id),
+  pruneMemorySink = null,
+  pinRule = (id, flag) => (flag ? storePinRule(id) : storeUnpinRule(id)),
   confidenceEnabled = () => true,
   log = reviewLog,
   now = () => Date.now(),
@@ -235,12 +270,24 @@ export function createReviewQueue({
   let getExistingJobs = existingJobs;
   let getRouteCaptureEnabled = routeCaptureEnabled;
   let getConfidenceEnabled = confidenceEnabled;
+  let doConfirmCanon = confirmCanon;
+  let doCloseWorking = closeWorking;
+  let doPruneClosedWorking = pruneClosedWorking;
+  let doArchiveJob = archiveJob;
+  let doPruneMemorySink = pruneMemorySink;
+  let doPinRule = pinRule;
   function configure(opts = {}) {
     if (typeof opts.existingJobs === 'function') getExistingJobs = opts.existingJobs;
     if (typeof opts.routeCaptureEnabled === 'function') getRouteCaptureEnabled = opts.routeCaptureEnabled;
     if (typeof opts.confidenceEnabled === 'function') getConfidenceEnabled = opts.confidenceEnabled;
+    if (typeof opts.confirmCanon === 'function') doConfirmCanon = opts.confirmCanon;
+    if (typeof opts.closeWorking === 'function') doCloseWorking = opts.closeWorking;
+    if (typeof opts.pruneClosedWorking === 'function') doPruneClosedWorking = opts.pruneClosedWorking;
+    if (typeof opts.archiveJob === 'function') doArchiveJob = opts.archiveJob;
+    if (typeof opts.pruneMemorySink === 'function') doPruneMemorySink = opts.pruneMemorySink;
+    if (typeof opts.pinRule === 'function') doPinRule = opts.pinRule;
   }
-  const dirOf = (kind) => path.join(dir, kind === 'skill' ? 'skills' : 'facts');
+  const dirOf = (kind) => (kind === 'canon' || kind === 'cleanup') ? path.join(dir, kind) : path.join(dir, kind === 'skill' ? 'skills' : 'facts');
   const fileOf = (kind, id) => path.join(dirOf(kind), `${id}.json`);
   const tombFile = path.join(dir, 'denied.json');
   const tombKey = (kind, candidate) => createHash('sha256').update(`${kind}:${norm(kind === 'skill' ? skillText(candidate) : factText(candidate))}`).digest('hex').slice(0, 24);
@@ -305,27 +352,64 @@ export function createReviewQueue({
           ...(Array.isArray(candidate.paths) ? { paths: candidate.paths.map((x) => String(x)).filter(Boolean) } : {}),
           ...(candidate.project ? { project: clamp(candidate.project, 120) } : {}), ...(candidate.howToSummary ? { howToSummary: clamp(candidate.howToSummary, 240) } : {}),
           ...(candidate.context ? { context: clamp(candidate.context, 400) } : {}), ...(candidate.confidence ? { confidence: candidate.confidence } : {}) }
-      : { text: clamp(candidate.text, 240), keywords,
-          ...(candidate.memoryType ? { memoryType: candidate.memoryType } : {}), ...(candidate.context ? { context: clamp(candidate.context, 400) } : {}),
-          ...(candidate.confidence ? { confidence: candidate.confidence } : {}),
-          ...(candidate.expiresAt != null ? { expiresAt: Number(candidate.expiresAt) } : {}),
-          ...(typeof candidate.replaces === 'string' ? { replaces: candidate.replaces } : {}), ...(candidate.rule === true ? { rule: true } : {}) };
-    const routed = routeCapture({
-      kind,
-      candidate: clean,
-      jobs: getExistingJobs(),
-      skills: existingSkills(),
-      facts: existingFacts(),
-      enabled: getRouteCaptureEnabled(),
-    });
+      : kind === 'canon'
+        ? {
+          canonId: String(candidate.canonId || candidate.id || '').trim(),
+          text: String(candidate.text ?? '').trim(),
+          keywords: keywords.length ? keywords : ['canon'],
+          ...(Array.isArray(candidate.paths) ? { paths: candidate.paths.map(String) } : {}),
+          ...(Array.isArray(candidate.intents) ? { intents: candidate.intents.map(String) } : {}),
+          ...(candidate.templateSha256 ? { templateSha256: String(candidate.templateSha256) } : {}),
+          ...(candidate.checkCommand ? { checkCommand: String(candidate.checkCommand) } : {}),
+          ...(candidate.required !== undefined ? { required: Boolean(candidate.required) } : {}),
+          context: clamp(candidate.context || candidate.text || '', 400),
+        }
+        : kind === 'cleanup'
+          ? {
+            text: clamp(candidate.text, 240),
+            action: String(candidate.action || '').trim(),
+            targetId: String(candidate.targetId || '').trim(),
+            ...(candidate.replaceWithId ? { replaceWithId: String(candidate.replaceWithId).trim() } : {}),
+            ...(candidate.expiresAt != null ? { expiresAt: Number(candidate.expiresAt) } : {}),
+            ...(candidate.meta && typeof candidate.meta === 'object' ? { meta: candidate.meta } : {}),
+            keywords: keywords.length ? keywords : ['cleanup'],
+            context: clamp(candidate.context || candidate.text || '', 400),
+          }
+          : { text: clamp(candidate.text, 240), keywords,
+              ...(candidate.memoryType ? { memoryType: candidate.memoryType } : {}), ...(candidate.context ? { context: clamp(candidate.context, 400) } : {}),
+              ...(candidate.confidence ? { confidence: candidate.confidence } : {}),
+              ...(candidate.expiresAt != null ? { expiresAt: Number(candidate.expiresAt) } : {}),
+              ...(typeof candidate.replaces === 'string' ? { replaces: candidate.replaces } : {}), ...(candidate.rule === true ? { rule: true } : {}) };
+    const routed = (kind === 'skill' || kind === 'fact')
+      ? routeCapture({
+        kind,
+        candidate: clean,
+        jobs: getExistingJobs(),
+        skills: existingSkills(),
+        facts: existingFacts(),
+        enabled: getRouteCaptureEnabled(),
+      })
+      : { action: 'allow' };
     if (routed.action === 'reject_existing_job') {
       log('review_duplicate_job', { kind, name: labelOf(clean), jobId: routed.existingJob?.id, at: new Date(now()).toISOString() });
       return { status: 'duplicate_job', reason: routed.reason, existingJob: routed.existingJob };
     }
     let validationError = null;
-    try { validateEntry(kind, clean); } catch (e) {
-      if (meta.allowIncomplete !== true) throw e;
-      validationError = String(e?.message ?? e);
+    if (kind === 'canon') {
+      if (!clean.canonId || !clean.text) {
+        if (meta.allowIncomplete !== true) throw new Error('Canon entry needs canonId and text.');
+        validationError = 'Canon entry needs canonId and text.';
+      }
+    } else if (kind === 'cleanup') {
+      if (!clean.action || !clean.targetId) {
+        if (meta.allowIncomplete !== true) throw new Error('Cleanup card needs action and targetId.');
+        validationError = 'Cleanup card needs action and targetId.';
+      }
+    } else {
+      try { validateEntry(kind, clean); } catch (e) {
+        if (meta.allowIncomplete !== true) throw e;
+        validationError = String(e?.message ?? e);
+      }
     }
     const candidateText = kind === 'skill' ? skillText(clean) : factText(clean);
     const newDeniedKey = tombKey(kind, clean);
@@ -342,7 +426,7 @@ export function createReviewQueue({
       ? detectContradictions({ ...clean, contradicts: candidate.contradicts }, existingFacts())
       : null;
 
-    const dupe = clash ? null : duplicateOf(kind, clean);
+    const dupe = (clash || kind === 'canon' || kind === 'cleanup') ? null : duplicateOf(kind, clean);
     if (dupe?.block) {
       log('review_duplicate', { kind, name: labelOf(clean), matched: dupe.name, where: dupe.where, at: new Date(now()).toISOString() });
       return { status: 'duplicate', duplicate: dupe };
@@ -372,10 +456,34 @@ export function createReviewQueue({
     const found = find(id);
     if (!found) return { ok: false, error: 'not found' };
     const { item, file } = found;
-    try { validateEntry(item.kind, item); } catch (e) { return { ok: false, error: String(e?.message ?? e), item }; }
+    if (item.kind !== 'canon' && item.kind !== 'cleanup') {
+      try { validateEntry(item.kind, item); } catch (e) { return { ok: false, error: String(e?.message ?? e), item }; }
+    }
     let saved;
     const asRule = item.kind === 'fact' && (rule === true || item.rule === true || String(item.memoryType ?? '').toLowerCase() === 'rule');
-    if (item.kind === 'skill') saved = await confirmSkill({ name: item.name, description: item.description, steps: item.steps });
+    if (item.kind === 'canon') {
+      saved = await doConfirmCanon({
+        id: item.canonId || item.id,
+        text: item.text,
+        keywords: item.keywords,
+        paths: item.paths,
+        intents: item.intents,
+        templateSha256: item.templateSha256,
+        checkCommand: item.checkCommand,
+        required: item.required,
+        context: item.context,
+      });
+    } else if (item.kind === 'cleanup') {
+      if (item.action === 'close_working') saved = await doCloseWorking(item.targetId);
+      else if (item.action === 'prune_closed_working') saved = await doPruneClosedWorking(item.targetId);
+      else if (item.action === 'supersede_duplicate') saved = await supersedeOldFact(item.targetId, item.replaceWithId || 'superseded');
+      else if (item.action === 'archive_expired') saved = await markFactConfidence(item.targetId, 'replaced');
+      else if (item.action === 'unpin_rule') saved = await doPinRule(item.targetId, false);
+      else if (item.action === 'pin_rule') saved = await doPinRule(item.targetId, true);
+      else if (item.action === 'archive_job') saved = await doArchiveJob(item.targetId);
+      else if (item.action === 'prune_sink') saved = doPruneMemorySink ? await doPruneMemorySink(item.targetId) : { pruned: item.targetId };
+      else return { ok: false, error: `Unknown cleanup action: ${item.action}`, item };
+    } else if (item.kind === 'skill') saved = await confirmSkill({ name: item.name, description: item.description, steps: item.steps });
     else {
       const targetReplaceId = replaceId || (mode === 'replace' ? (item.replaces || item.conflictIds?.[0] || item.possibleDuplicate?.id || null) : item.replaces || null);
       const savedConfidence = mode === 'keep_both' ? 'disputed' : 'verified';
@@ -401,8 +509,8 @@ export function createReviewQueue({
         }
       }
     }
-    const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : saved?.id;
-    if (knowledgeId) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId, src: [`card:${id}`] }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));
+    const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : item.kind === 'canon' ? (item.canonId || item.id) : saved?.id;
+    if (knowledgeId && (item.kind === 'skill' || item.kind === 'fact')) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId, src: [`card:${id}`] }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));
     if (keepConfirmed) {
       const confirmedDir = path.join(dir, 'confirmed');
       try {
@@ -480,31 +588,59 @@ export async function enqueueMigrationBatch({ stagingDir, batch = 1, queue = rev
       continue;
     }
     const prop = item?.proposed ?? {};
-    const qKind = item.kind === 'skill' ? 'skill' : 'fact';
+    const CLEANUP_ACTIONS = new Set(['close_working', 'prune_closed_working', 'supersede_duplicate', 'archive_expired', 'unpin_rule', 'pin_rule', 'archive_job', 'prune_sink']);
+    const actName = ov?.action || item?.override?.action || '';
+    const qKind = item.kind === 'canon'
+      ? 'canon'
+      : CLEANUP_ACTIONS.has(actName) && item.kind !== 'skill'
+        ? 'cleanup'
+        : (item.kind === 'skill' ? 'skill' : 'fact');
     const kw = Array.isArray(ov?.keywords) && ov.keywords.length
       ? ov.keywords
       : (Array.isArray(prop.keywords) && prop.keywords.length ? prop.keywords : [item.category || 'migration']);
-    const candidate = qKind === 'skill'
+    const candidate = qKind === 'canon'
       ? {
-        name: prop.name || item.id,
-        description: prop.description || item.originalText,
-        steps: prop.steps || item.originalText,
-        keywords: kw,
-        paths: [prop.slug || item.id],
-        project: prop.name || item.id,
-        howToSummary: prop.context || prop.description || item.originalText,
-        context: prop.context || item.originalText,
-      }
-      : {
+        canonId: item.id,
         text: item.originalText,
         keywords: kw,
-        memoryType: ov?.memoryType || prop.memoryType || (prop.rule ? 'rule' : 'history'),
+        paths: prop.paths,
+        intents: prop.intents,
+        templateSha256: prop.templateSha256,
+        checkCommand: prop.checkCommand,
+        required: prop.required,
         context: prop.context || item.rationale || item.originalText,
-        ...(ov?.rule === true || prop.rule === true ? { rule: true } : {}),
-        ...(prop.confidence ? { confidence: prop.confidence } : {}),
-        ...(prop.expiresAt != null ? { expiresAt: prop.expiresAt } : {}),
-        ...(typeof prop.duplicateOf === 'string' ? { replaces: prop.duplicateOf } : {}),
-      };
+      }
+      : qKind === 'cleanup'
+        ? {
+          text: `${actName}: ${item.originalText}`,
+          action: actName,
+          targetId: item.id,
+          ...(prop.duplicateOf ? { replaceWithId: prop.duplicateOf } : {}),
+          ...(prop.expiresAt != null ? { expiresAt: prop.expiresAt } : {}),
+          keywords: kw,
+          context: prop.context || item.rationale || item.originalText,
+        }
+        : qKind === 'skill'
+          ? {
+            name: prop.name || item.id,
+            description: prop.description || item.originalText,
+            steps: prop.steps || item.originalText,
+            keywords: kw,
+            paths: [prop.slug || item.id],
+            project: prop.name || item.id,
+            howToSummary: prop.context || prop.description || item.originalText,
+            context: prop.context || item.originalText,
+          }
+          : {
+            text: item.originalText,
+            keywords: kw,
+            memoryType: ov?.memoryType || prop.memoryType || (prop.rule ? 'rule' : 'history'),
+            context: prop.context || item.rationale || item.originalText,
+            ...(ov?.rule === true || prop.rule === true ? { rule: true } : {}),
+            ...(prop.confidence ? { confidence: prop.confidence } : {}),
+            ...(prop.expiresAt != null ? { expiresAt: prop.expiresAt } : {}),
+            ...(typeof prop.duplicateOf === 'string' ? { replaces: prop.duplicateOf } : {}),
+          };
     const res = await queue.queue(qKind, candidate, {
       source: `migration:batch-${batchNum}`,
       why: `${picked.title} (${item.sourceMethod || item.tag || 'staged'})`,

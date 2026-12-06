@@ -6,13 +6,21 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { redactKeys } from './diagnostics.mjs';
+import { normalizeTriggerText, stripAddressNames, unicodeTokens } from './ctxtrigger.mjs';
 import { removeSkillFromIndex, syncSkillToIndex } from './memunify.mjs';
 import { BLOCK, checkFetch, checkRead, checkSkill } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
 
 export const SKILLS_DIR = path.join(jarvisRoot(), 'Skills');
+export const BUILTIN_SKILLS_DIR = fileURLToPath(new URL('./skills-builtin', import.meta.url));
+export const EXPECTED_BUILTIN_SKILLS = 16;
 export const MAX_STEPS = 6000, MAX_DESC = 200;
+
+/** SK1: A skill description carries an explicit trigger when it starts (or opens a sentence) with Use when/for/before/after. */
+export const SKILL_TRIGGER_RE = /(?:^|[.!?]\s+)(?:you\s+must\s+)?use\s+(?:this\s+)?(?:when|for|before|after)\b/i;
+export const hasSkillTrigger = (description) => SKILL_TRIGGER_RE.test(String(description ?? '').trim());
 
 /** A name → its folder name: lower case, a-z 0-9 and dashes, at most 48 characters; '' when nothing is left. */
 export const slugOf = (name) => String(name ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '');
@@ -29,10 +37,17 @@ export function parseSkillFile(text, fallback = '') {
     let v = kv[2].trim();
     // A YAML block (description: >- or |) carries on in the indented lines below.
     if (/^[>|][-+]?$/.test(v)) { const more = []; while (i + 1 < lines.length && /^\s+\S|^\s*$/.test(lines[i + 1])) more.push(lines[++i].trim()); v = more.join(' '); }
+    else if (!v && /^triggers?$/i.test(kv[1])) { const more = []; while (i + 1 < lines.length && /^\s*-\s+\S/.test(lines[i + 1])) more.push(lines[++i].replace(/^\s*-\s+/, '').trim()); v = more.join(', '); }
     if (/^".*"$/.test(v)) { try { v = JSON.parse(v); } catch {} } else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
     head[kv[1].toLowerCase()] = v;
   }
-  return { name: oneLine(head.name || fallback, 60), description: oneLine(head.description, MAX_DESC), steps: String(m ? m[2] : text).trim() };
+  const steps = String(m ? m[2] : text).trim();
+  const fallbackDesc = steps.split(/\r?\n/).find((l) => l.trim() && !/^#/.test(l.trim())) ?? '';
+  const triggers = String(head.triggers ?? head.trigger ?? '').split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+  const out = { name: oneLine(head.name || fallback, 60), description: oneLine(head.description || fallbackDesc, MAX_DESC), steps };
+  if (head.triggers != null || head.trigger != null) out.triggers = triggers;
+  if (head.router != null) out.router = /^true$/i.test(String(head.router));
+  return out;
 }
 export const skillText = ({ name, description, steps }) => `---\nname: ${JSON.stringify(oneLine(name, 60))}\ndescription: ${JSON.stringify(oneLine(description, MAX_DESC))}\n---\n\n${String(steps).trim()}\n`;
 
@@ -43,6 +58,8 @@ const fileOf = (slug) => path.join(SKILLS_DIR, slug, 'SKILL.md');
 // The folder, or a function giving it (the second brain's locations are looked at again when they change).
 let extraOf = () => '';
 export const setExtraSkillsDir = (dir) => { extraOf = typeof dir === 'function' ? dir : () => (dir ? String(dir) : ''); };
+let builtinOf = () => '';
+export const setBuiltinSkillsDir = (dir) => { builtinOf = typeof dir === 'function' ? dir : () => (dir ? String(dir) : ''); };
 export function ownSkills() {
   let names = [];
   try { names = readdirSync(SKILLS_DIR); } catch { return []; }
@@ -53,7 +70,7 @@ export function ownSkills() {
     try {
       const st = statSync(file);
       const s = parseSkillFile(readFileSync(file, 'utf8'), slug);
-      out.push({ slug, name: s.name, description: s.description, path: file, updatedAt: st.mtimeMs });
+      out.push({ slug, name: s.name, description: s.description, needsTrigger: !hasSkillTrigger(s.description), triggers: s.triggers, router: s.router, path: file, updatedAt: st.mtimeMs });
     } catch {}
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -73,15 +90,112 @@ function extraSkills(skip) {
       if (!st.isFile() || st.size > MAX_SKILL_MD) continue;
       const s = parseSkillFile(readFileSync(file, 'utf8'), folder);
       skip.add(slug);
-      out.push({ slug, name: s.name, description: s.description, path: file, updatedAt: st.mtimeMs, readonly: true });
+      out.push({ slug, name: s.name, description: s.description, needsTrigger: !hasSkillTrigger(s.description), triggers: s.triggers, router: s.router, path: file, updatedAt: st.mtimeMs, readonly: true });
     } catch {}
   }
   return out;
 }
-/** Every skill: the user's own, newest change first, then all the second brain's (readonly: true). */
-export function listSkills() {
+/** SK5: Lowest-precedence read-only built-in skills bundled under showcase/tauri/sidecar/skills-builtin/<slug>/SKILL.md. */
+export function builtinSkills(skip = new Set(), dir = BUILTIN_SKILLS_DIR) {
+  const bDir = String(dir ?? '').trim();
+  if (!bDir) return [];
+  let names = null;
+  try { names = readdirSync(bDir).sort(); } catch { names = null; }
+  if (!names) {
+    console.warn(`skills: BUILTIN_SKILLS_DIR missing or unreadable (${bDir}) - a packaged build would load 0 built-in skills`);
+    return [];
+  }
+  const out = [];
+  for (const folder of names) {
+    const slug = slugOf(folder);
+    if (folder.startsWith('.') || !slug || skip.has(slug)) continue;
+    const file = path.join(bDir, folder, 'SKILL.md');
+    try {
+      const st = statSync(file);
+      if (!st.isFile() || st.size > MAX_SKILL_MD) continue;
+      const s = parseSkillFile(readFileSync(file, 'utf8'), folder);
+      skip.add(slug);
+      out.push({ slug, name: s.name, description: s.description, needsTrigger: !hasSkillTrigger(s.description), triggers: s.triggers, router: s.router, path: file, updatedAt: st.mtimeMs, readonly: true, builtin: true });
+    } catch {}
+  }
+  if (out.length < EXPECTED_BUILTIN_SKILLS) {
+    console.warn(`skills: only ${out.length}/${EXPECTED_BUILTIN_SKILLS} built-in skills loaded from ${bDir} - built-in catalog is short or missing`);
+  }
+  return out;
+}
+/** Lists second-brain skills shadowed by an own skill with the same slug (AC5 / S1:220). */
+export function listShadowedSecondBrainSkills() {
+  const extraDir = extraOf() || '';
+  if (!extraDir) return [];
+  const ownMap = new Map(ownSkills().map((s) => [s.slug, s]));
+  let names = [];
+  try { names = readdirSync(extraDir).sort(); } catch { return []; }
+  const shadowed = [];
+  for (const folder of names) {
+    const slug = slugOf(folder);
+    if (folder.startsWith('.') || !slug || !ownMap.has(slug)) continue;
+    const sbFile = path.join(extraDir, folder, 'SKILL.md');
+    const ownEntry = ownMap.get(slug);
+    try {
+      const sbStat = statSync(sbFile);
+      const ownStat = statSync(ownEntry.path);
+      if (!sbStat.isFile()) continue;
+      shadowed.push({
+        slug,
+        ownPath: ownEntry.path,
+        sbPath: sbFile,
+        ownBytes: ownStat.size,
+        sbBytes: sbStat.size,
+      });
+    } catch {}
+  }
+  return shadowed;
+}
+
+/** Curated tool scopes mapping required skill slugs to matching mutating tools/targets (AC5 pre-action LAW gate). */
+export const SKILL_TOOL_SCOPES = {
+  'file-agent-prompts-archive': {
+    tools: ['write_file', 'edit_file', 'ship_brief'],
+    pathRe: /(?:^|[\\/])PROMPTS[\\/]/i,
+  },
+  'design-brief-for-agent': {
+    tools: ['write_file', 'edit_file', 'ship_brief'],
+    pathRe: /(?:^|[\\/])(?:PROMPTS|agentops[\\/](?:lanes|briefs))[\\/]|(?:BRIEF|PROMPT)[^\\/]*\.md$/i,
+  },
+  'powershell-clipboard-copy': {
+    tools: ['run_command', 'ship_brief'],
+    cmdRe: /Set-Clipboard|clip(?:\.exe)?|Clipboard\]::|\.SetText/i,
+  },
+  'agent-cli-control': {
+    tools: ['run_agent_policy', 'use_claude_code', 'send_agent'],
+  },
+  'stall-resilient-delegation': {
+    tools: ['run_agent_policy', 'use_claude_code', 'send_agent'],
+  },
+};
+
+/** Returns the first un-loaded required skill matching { tool, path, command }, or null. */
+export function matchingRequiredSkill({ tool = '', path: targetPath = '', command = '', requiredSkills = [], isSkillUsed = () => false } = {}) {
+  for (const item of Array.isArray(requiredSkills) ? requiredSkills : []) {
+    const slug = typeof item === 'string' ? item : String(item?.slug ?? '');
+    if (!slug || isSkillUsed(slug)) continue;
+    const scope = typeof item === 'object' && item?.tools ? item : SKILL_TOOL_SCOPES[slug];
+    if (!scope || !Array.isArray(scope.tools) || !scope.tools.includes(tool)) continue;
+    if (scope.pathRe && !scope.pathRe.test(String(targetPath ?? ''))) continue;
+    if (scope.cmdRe && !scope.cmdRe.test(String(command ?? ''))) continue;
+    return slug;
+  }
+  return null;
+}
+
+/** Every skill: the user's own (highest precedence), then second brain's, then built-ins (lowest precedence, SK5). */
+export function listSkills({ includeBuiltin = false } = {}) {
   const own = ownSkills();
-  return [...own, ...extraSkills(new Set(own.map((s) => s.slug)))];
+  const seen = new Set(own.map((s) => s.slug));
+  const extra = extraSkills(seen);
+  const bDir = includeBuiltin ? (builtinOf() || BUILTIN_SKILLS_DIR) : builtinOf();
+  const builtins = bDir ? builtinSkills(seen, bDir) : [];
+  return [...own, ...extra, ...builtins];
 }
 const findSkill = (slug) => listSkills().find((s) => s.slug === slug) ?? null;
 // A name that could lead out of a skills folder ('..', a slash, a hidden folder) is never a skill.
@@ -96,20 +210,38 @@ function extraByFolder(name) {
   try { const st = statSync(file); if (!st.isFile() || st.size > MAX_SKILL_MD) return null; } catch { return null; }
   return { slug: folder, path: file, readonly: true };
 }
-// Where a skill is: their own of that slug, else the second brain's folder of that name, else the index's.
+function builtinByFolder(name) {
+  const dir = builtinOf() || '', folder = slugOf(name);
+  if (!dir || !folder || badName(name)) return null;
+  const root = path.resolve(dir), file = path.resolve(root, folder, 'SKILL.md');
+  if (!file.startsWith(root + path.sep)) return null;
+  try { const st = statSync(file); if (!st.isFile() || st.size > MAX_SKILL_MD) return null; } catch { return null; }
+  return { slug: folder, path: file, readonly: true, builtin: true };
+}
+// Where a skill is: their own of that slug, else the second brain's folder of that name, else built-in, else the index's.
 function locate(name) {
   if (badName(name)) return null;
   const slug = slugOf(name);
   if (!slug) return null;
   if (existsSync(fileOf(slug))) return { slug, path: fileOf(slug) };
-  return extraByFolder(name) ?? findSkill(slug);
+  return extraByFolder(name) ?? builtinByFolder(name) ?? findSkill(slug);
 }
 
-/** One skill by name, slug or (the second brain's) folder name, with its steps; null when there's none. */
+/** One skill by name, slug or (the second brain's / built-in) folder name, with its steps; null when there's none. */
 export function readSkill(name) {
   const k = locate(name);
   if (!k) return null;
-  try { return { slug: k.slug, path: k.path, ...parseSkillFile(readFileSync(k.path, 'utf8'), k.slug), ...(k.readonly ? { readonly: true } : {}) }; } catch { return null; }
+  try {
+    const parsed = parseSkillFile(readFileSync(k.path, 'utf8'), k.slug);
+    return {
+      slug: k.slug,
+      path: k.path,
+      ...parsed,
+      needsTrigger: !hasSkillTrigger(parsed.description),
+      ...(k.readonly ? { readonly: true } : {}),
+      ...(k.builtin ? { builtin: true } : {}),
+    };
+  } catch { return null; }
 }
 
 /** Creates or replaces a skill. Throws (with a reason fit to pass on) when it's empty, too big, unsafe or one too many. */
@@ -138,10 +270,96 @@ export async function saveSkill({ name, description, steps }) {
 export async function deleteSkill(name) {
   const s = readSkill(name);
   if (!s) return null;
-  if (s.readonly) throw new Error(`${s.slug} is a skill from your second brain folder, so it can't be removed here; change it in ${path.dirname(s.path)}.`);
+  if (s.readonly) {
+    throw new Error(s.builtin
+      ? `${s.slug} is a built-in read-only skill and can't be removed.`
+      : `${s.slug} is a skill from your second brain folder, so it can't be removed here; change it in ${path.dirname(s.path)}.`);
+  }
   await fs.rm(path.dirname(s.path), { recursive: true, force: true });
   removeSkillFromIndex(s.slug);
   return s;
+}
+
+function triggerTokens(text) {
+  return [...new Set(unicodeTokens(text).filter((w) => w.length >= 3))];
+}
+
+/** Language-neutral morphological tolerance: two different Unicode tokens are equivalent when both are at least
+ * 5 code points long and share a prefix of at least 4 code points that is at least half the longer token. */
+function morphTokenEqual(a, b) {
+  if (a === b) return true;
+  const aa = [...String(a ?? '')], bb = [...String(b ?? '')];
+  if (aa.length < 5 || bb.length < 5) return false;
+  let prefix = 0;
+  while (prefix < aa.length && prefix < bb.length && aa[prefix] === bb[prefix]) prefix++;
+  return prefix >= 4 && prefix * 2 >= Math.max(aa.length, bb.length);
+}
+function tokenInSetTolerant(token, set) {
+  if (set.has(token)) return true;
+  for (const other of set) if (morphTokenEqual(token, other)) return true;
+  return false;
+}
+function extractTriggerClauses(description, skill = {}) {
+  const clauses = [];
+  for (const t of Array.isArray(skill.triggers) ? skill.triggers : []) if (String(t).trim().length >= 2) clauses.push(String(t).trim());
+  const raw = String(description ?? '');
+  const m = SKILL_TRIGGER_RE.exec(raw);
+  if (m) {
+    const tail = raw.slice(m.index + m[0].length);
+    clauses.push(...tail
+      .split(/[,;—–]|\s+-\s+|\bor\b|\bbefore\b|\bafter\b/i)
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 3));
+  }
+  return [...new Set(clauses)];
+}
+
+/**
+ * SK4: Data-driven skill trigger matcher. Matches a turn against skills carrying explicit "Use when/for/before/after"
+ * triggers without false-firing on unrelated turns (e.g. "what's the weather"). Returns [{ slug, score, clause }].
+ */
+export function matchSkillTriggers(text, skills = [], { assistantNames = ['jarvis'] } = {}) {
+  const cleaned = stripAddressNames(text, assistantNames);
+  if (!cleaned) return [];
+  const turnTokens = new Set(triggerTokens(cleaned));
+  if (!turnTokens.size) return [];
+  const hayPadded = ` ${cleaned} `;
+  const hits = [];
+  const skillList = Array.isArray(skills) ? skills : [];
+  const tokenDf = new Map();
+  for (const s of skillList) {
+    for (const tok of new Set(extractTriggerClauses(s?.description, s).flatMap((clause) => triggerTokens(clause)))) tokenDf.set(tok, (tokenDf.get(tok) ?? 0) + 1);
+  }
+  const distinctiveDfCeiling = Math.max(2, Math.ceil(skillList.length * 0.2));
+
+  for (const s of skillList) {
+    if (!s?.slug || (!hasSkillTrigger(s.description) && !(Array.isArray(s.triggers) && s.triggers.length))) continue;
+    if (s.router) continue;
+    const clauses = extractTriggerClauses(s.description, s);
+    const allClauseTokens = [...new Set(clauses.flatMap((clause) => triggerTokens(clause)))];
+    let bestScore = 0;
+    let bestClause = '';
+    for (const clause of clauses) {
+      const normClause = normalizeTriggerText(clause);
+      const cTokens = triggerTokens(clause);
+      if (!cTokens.length) continue;
+      const shared = cTokens.filter((tok) => tokenInSetTolerant(tok, turnTokens));
+      const coverage = shared.length / cTokens.length;
+      let sc = 0;
+      if (cTokens.length >= 2 && normClause.includes(' ') && hayPadded.includes(` ${normClause} `)) sc = 10 + cTokens.length;
+      else if (coverage === 1) sc = 7 + cTokens.length;
+      else if (shared.length >= 2 && coverage >= 0.65) sc = 5 + shared.length * 2 + coverage;
+      if (sc > bestScore) { bestScore = sc; bestClause = clause; }
+    }
+    const hitClauses = clauses.filter((clause) => triggerTokens(clause).some((tok) => tokenInSetTolerant(tok, turnTokens) && (tokenDf.get(tok) ?? 0) <= distinctiveDfCeiling));
+    const sharedAcrossClauses = [...new Set(hitClauses.flatMap((clause) => triggerTokens(clause).filter((tok) => tokenInSetTolerant(tok, turnTokens) && (tokenDf.get(tok) ?? 0) <= distinctiveDfCeiling)))];
+    if (hitClauses.length >= 2 && sharedAcrossClauses.length >= 2) {
+      const sc = 6 + sharedAcrossClauses.length;
+      if (sc > bestScore) { bestScore = sc; bestClause = hitClauses[0] ?? ''; }
+    }
+    if (bestScore > 0) hits.push({ slug: s.slug, score: bestScore, clause: bestClause.slice(0, 80) });
+  }
+  return hits.sort((a, b) => b.score - a.score || a.slug.localeCompare(b.slug));
 }
 
 /** One line per skill, for the live state's memory section. */

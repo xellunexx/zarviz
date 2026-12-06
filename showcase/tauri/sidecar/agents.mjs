@@ -13,6 +13,8 @@ import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 import { ACTIONS_WHERE } from './toggles.mjs';
 import { killTreeVerified } from './prockill.mjs';
+import { isBriefInLedger, isDelegationBriefTarget, verifyBriefCanon } from './agentops.mjs';
+import { matchingRequiredSkill } from './skills.mjs';
 import { closeByRef, recordAgentLaunch } from './workingset.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
@@ -408,7 +410,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
  * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null, checkEvery = 5000, killTree = killTreeVerified }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null, checkEvery = 5000, killTree = killTreeVerified, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, getRequiredSkills = () => [], isSkillUsed = () => false }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   // The lane registry (lanes.mjs) is told when an agent starts (or is prepared and waits for its Start) and when it
   // ends, at the places where that happens. A hook that fails is logged and never reaches the request: the agent
@@ -951,6 +953,32 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     return `${a.id} "${a.title}" (${a.type}) in ${a.dir}: ${a.state}${a.step && (a.state === 'working' || a.state === 'waiting') ? `, now: ${a.step}` : ''}.\n${hist.slice(-3000) || '(no finished runs yet)'}\nFiles:\n${files.join('\n') || '(none)'}`;
   }
 
+  function enforceAgentBriefGate(toolName, briefText) {
+    const required = (typeof getRequiredSkills === 'function' ? getRequiredSkills() : []) ?? [];
+    const blockedSlug = matchingRequiredSkill({ tool: toolName, requiredSkills: required, isSkillUsed });
+    if (blockedSlug) {
+      recordGateResult({ gate: 'skill_required', tool: toolName, slug: blockedSlug, ok: false });
+      throw new Error(`Skill gate (LAW): load required skill "${blockedSlug}" via use_skill({ name: "${blockedSlug}" }) before executing ${toolName}.`);
+    }
+    const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+    if (!isDelegationBriefTarget({ tool: toolName, text: briefText, activeIntents })) return;
+    if (isBriefInLedger(briefText, { ledgerPath: briefGate?.ledgerPath })) {
+      recordGateResult({ gate: 'brief_canon', tool: toolName, ok: true, via: 'ledger' });
+      return;
+    }
+    const gv = verifyBriefCanon({
+      content: briefText,
+      checkerPath: briefGate?.checkerPath,
+      execFn: briefGate?.execFn,
+      noEmit: true,
+    });
+    if (!gv.ok) {
+      recordGateResult({ gate: 'brief_canon', tool: toolName, ok: false, errors: gv.errors });
+      throw new Error(`Blocked by AgentOps LAW gate (check-brief-v4 CANON FAIL): ${gv.errors}`);
+    }
+    recordGateResult({ gate: 'brief_canon', tool: toolName, ok: true });
+  }
+
   const tools = [
     {
       name: 'send_agent',
@@ -962,6 +990,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         model: z.string().max(80).optional(),
       }),
       execute: async (args) => {
+        enforceAgentBriefGate('send_agent', args.brief);
         let a;
         try { a = await start(args); }
         catch (e) { throw new Error(`${e.message} The launch failed, so there is no agent: say plainly that the handoff didn't start and why, never that it's handed off or on its way, right away in one short sentence, and what you will do instead (do it yourself if you can), and never go quiet.`); }
@@ -994,6 +1023,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         access: z.enum(['edit', 'full']).optional(), model: z.string().max(60).optional(), continue: z.string().max(12).optional(),
       }),
       execute: async ({ title, brief, folder, access, model, continue: cont }) => {
+        enforceAgentBriefGate('use_claude_code', brief);
         const a = await start({ type: 'claude_code', title, brief, folder, access, model, continue: cont });
         await recordAgentLaunch({
           laneId: a.id,

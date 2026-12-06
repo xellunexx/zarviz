@@ -97,11 +97,12 @@ export function assembleCore({ facts = [], commitments = [], commitmentRows = nu
   };
 }
 
-/** L1 Working layer (S04): operational open items, promises, and active lanes that survive fold & restart. */
-export function assembleWorking({ workingItems = [], activeLanes = [], pendingCount = 0, budgetTokens = 800 } = {}) {
+/** L1 Working layer (S04 + S12): operational open items, promises, active lanes, and stale codemap warnings. */
+export function assembleWorking({ workingItems = [], activeLanes = [], pendingCount = 0, codemapPointer = null, budgetTokens = 800 } = {}) {
   const open = (workingItems ?? []).filter((w) => !w.status || w.status === 'open');
   const lanes = (activeLanes ?? []).filter((l) => l && (!l.state || ['working', 'running', 'waiting', 'stop_failed'].includes(String(l.state))));
-  if (!open.length && !lanes.length && !pendingCount) {
+  const staleCodemap = codemapPointer && codemapPointer.stale === true ? codemapPointer : null;
+  if (!open.length && !lanes.length && !pendingCount && !staleCodemap) {
     return { text: '', workingIds: [], laneIds: [], chars: 0, tokens: 0, over: false };
   }
   let rowChars = Infinity;
@@ -116,6 +117,9 @@ export function assembleWorking({ workingItems = [], activeLanes = [], pendingCo
       for (const l of lanes) {
         lines.push(clip(`- ${l.id}: ${cleanRow(l.name || l.title || l.id)} [${l.state || 'working'}]`, rowChars));
       }
+    }
+    if (staleCodemap) {
+      lines.push(clip(`- codemap (${staleCodemap.id || 'jarvis'}): ${staleCodemap.label || 'STALE'} — refresh before relying on line numbers.`, rowChars));
     }
     if (pendingCount > 0) {
       lines.push(`Pending review queue items: ${pendingCount}`);
@@ -235,15 +239,19 @@ export async function assembleDeepRecall({
 }
 
 const defaultSectionSig = (s) => createHash('sha256').update(String(s ?? '')).digest('hex').slice(0, 8);
+export const CORE_REFRESH_TURNS = 6;
+/** SK3 (rule f5af9aa): Unconditional skill-check bootstrap injected at session start and after every fold/compaction. */
+export const SKILL_BOOTSTRAP_BLOCK = 'Skill check (LAW — unconditional): Before every reply, check the skills catalog; if a trigger fits, call use_skill for it first.';
 
 /**
- * S08 (B8): Per-section memory delta composer.
+ * S08 (B8) + C2: Per-section memory delta composer.
  * Each section ({ key, label, text, sigInput? }) is hashed independently so unchanged sections are never resent,
- * and #work can hash via agentMonitor.workSignature() (stableWorkSignature) so ticking timestamps / latestActivity
- * churn does not invalidate prompt-cache prefixes.
+ * unless listed in `forceKeys` (e.g. Core memory resent when a high-stakes intent fires or every CORE_REFRESH_TURNS turns).
  */
-export function composeMemorySections(sections = [], carriedSigs = null, sigFn = defaultSectionSig) {
+export function composeMemorySections(sections = [], carriedSigs = null, sigFn = defaultSectionSig, { forceKeys = [] } = {}) {
   const prev = carriedSigs && typeof carriedSigs === 'object' ? carriedSigs : {};
+  const hashFn = typeof sigFn === 'function' ? sigFn : defaultSectionSig;
+  const forceSet = new Set(Array.isArray(forceKeys) ? forceKeys : []);
   const nextSigs = {};
   const sentSigs = {};
   const reliesSigs = {};
@@ -255,9 +263,9 @@ export function composeMemorySections(sections = [], carriedSigs = null, sigFn =
     const text = String(sec.text ?? '').trim();
     if (!text) continue;
     const basis = sec.sigInput != null ? String(sec.sigInput) : text;
-    const secSig = sigFn(basis);
+    const secSig = hashFn(basis);
     nextSigs[sec.key] = secSig;
-    if (prev[sec.key] === secSig) {
+    if (prev[sec.key] === secSig && !forceSet.has(sec.key)) {
       reliesSigs[sec.key] = secSig;
       continue;
     }
@@ -267,6 +275,6 @@ export function composeMemorySections(sections = [], carriedSigs = null, sigFn =
   }
 
   const block = parts.join('');
-  const sig = sigFn(JSON.stringify(nextSigs));
+  const sig = hashFn(JSON.stringify(nextSigs));
   return { block, changedKeys, nextSigs, sentSigs, reliesSigs, sig };
 }

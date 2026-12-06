@@ -95,8 +95,9 @@ assert.match(src, /filterReviewableTurns/, 'memory input passes through the revi
 assert.doesNotMatch(src, /lastWrittenSource/, 'no single latest-request provenance leaks across turns');
 assert.match(src, /onEnd:\s*\(messages, why\)[\s\S]{0,180}voice/i, 'Live-call memory is marked as voice');
 
-// Learn Skills off stops automatic fact candidates too.
-assert.match(src, /learnFacts\(out\.facts, \{[\s\S]{0,220}on:\s*config\.learnSkills !== false/, 'fact candidates honor the Learn Skills switch');
+// D3 split (Q1=A / C3): fact learning reads only resolveCaptureSwitches(config).learnFacts, independent of learnSkills.
+assert.match(src, /async function learnFacts[\s\S]{0,220}const factOn = resolveCaptureSwitches\(config\)\.learnFacts;/, 'fact candidates honor resolveCaptureSwitches(config).learnFacts');
+assert.doesNotMatch(src, /learnFacts\(out\.facts, \{[\s\S]{0,220}learnSkills/, 'fact learning never reads config.learnSkills');
 
 // Quiet review-count notices must not steal focus by opening the panel.
 const offer = src.slice(src.indexOf('function offerReviewQueue'), src.indexOf('function dropLearn'));

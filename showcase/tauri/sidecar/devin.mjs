@@ -54,7 +54,10 @@ export function writeDevinConfig(dir = os.tmpdir()) {
 }
 const STDERR_TAIL_CHARS = 4_000;
 const KILL_GRACE_MS = 3_000;
-const START_TIMEOUT_MS = 60_000;
+const START_TIMEOUT_MS = (() => {
+  const n = Number(process.env.JARVIS_DEVIN_START_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 60_000;
+})();
 
 export const NOT_FOUND = 'Devin CLI not found. Install the Devin app (it puts devin on your PATH).';
 export const SIGNED_OUT = 'Devin is signed out. Run devin auth login in a terminal.';
@@ -289,7 +292,21 @@ export class DevinLink {
   }
 
   /** Starts the process, the socket and the session (once; later calls wait on the first). Throws in words. */
-  start() { this.#starting ??= this.#start(); return this.#starting; }
+  start() {
+    this.#starting ??= new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#dead ??= `Devin start got no answer in ${START_TIMEOUT_MS / 1000} s`;
+        this.close({ now: true });
+        reject(new Error(devinError(this.#dead, this.#o.model)));
+      }, START_TIMEOUT_MS);
+      timer.unref?.();
+      this.#start().then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); },
+      );
+    });
+    return this.#starting;
+  }
   async #start() {
     const o = this.#o;
     const bridge = createToolBridge({ tools: o.tools, signal: o.signal, onEvent: (e) => this.#push(e) });
@@ -334,14 +351,17 @@ export class DevinLink {
 
   /** One turn: blocks in, events to sink while it runs. → { stopReason, usage } in gg-agent's terms. Throws in words.
    *  Turns go one after another: a cancelled one ends (its last chunks with it) before the next one listens. */
-  async prompt(blocks, sink) {
+  async prompt(blocks, sink, { signal } = {}) {
     const prev = this.#last;
     let done;
     this.#last = new Promise((r) => { done = r; });
     try {
       await prev;
+      if (signal?.aborted) return { stopReason: 'cancelled', usage: { inputTokens: 0, outputTokens: 0 } };
       await this.start();
+      if (signal?.aborted) return { stopReason: 'cancelled', usage: { inputTokens: 0, outputTokens: 0 } };
       this.sink = sink;
+      this.#push({ type: 'prompt_dispatched' });
       const r = await this.#request('session/prompt', { sessionId: this.#sessionId, prompt: blocks });
       if (r.error) throw new Error(devinError(r.error.message, this.#o.model));
       const u = r.result?.usage ?? {}, cached = u.cachedReadTokens ?? 0;
@@ -379,7 +399,7 @@ async function* turnOn(link, blocks, signal, onAbort) {
   let failure = null, end = null;
   const abort = () => { onAbort(); q.close(); };
   if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
-  const turn = link.prompt(blocks, (e) => { if (!signal?.aborted) q.push(e); }).then((r) => { end = r; }, (e) => { failure = e.message; }).finally(() => q.close());
+  const turn = link.prompt(blocks, (e) => { if (!signal?.aborted) q.push(e); }, { signal }).then((r) => { end = r; }, (e) => { failure = e.message; }).finally(() => q.close());
   try {
     for await (const e of q.drain()) yield e;
     if (!signal?.aborted) await turn;
@@ -479,6 +499,7 @@ export class DevinChatAgent {
     this.messages = [...(options.system ? [{ role: 'system', content: options.system }] : []), ...(options.priorMessages ?? [])];
   }
   get running() { return this.#running; }
+  get emitsPromptDispatched() { return true; }
   /** Devin keeps the conversation in its own session and is sent only the new message: the tokens it reports are its
    *  prompt and history, not ours, so the chat measures how full its history is itself (sidekick's compaction meter). */
   get ownsContext() { return true; }

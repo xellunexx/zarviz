@@ -112,9 +112,148 @@ function readTurnFromArchives(sessionId, seq, sessionsDir) {
 }
 
 /**
+ * F7: Tool-argument provenance usage computation for recall_usage.
+ * - "used" = the id, slug, or canon path appears in a tool call's arguments OR in a use_skill call that turn.
+ * - reply-text regex hits are tracked separately as secondary replyMentions.
+ * - everything else injected is marked "unmeasured", NEVER "unused".
+ */
+export function computeRecallUsage({
+  injected = {},
+  toolCalls = [],
+  skillsInlined = [],
+  skillsCalledViaTool = [],
+  gateResults = [],
+  replyText = '',
+} = {}) {
+  const argsBlob = (Array.isArray(toolCalls) ? toolCalls : [])
+    .map((tc) => {
+      try { return JSON.stringify(tc?.args ?? {}); } catch { return ''; }
+    })
+    .join('\n');
+  const argsLower = argsBlob.toLowerCase();
+  const replyStr = String(replyText ?? '');
+  const replyLower = replyStr.toLowerCase();
+  const usedSkillSet = new Set(Array.isArray(skillsCalledViaTool) ? skillsCalledViaTool.map(String) : []);
+  const inlinedSet = new Set(Array.isArray(skillsInlined) ? skillsInlined.map(String) : []);
+
+  const candidates = new Map();
+  const addCand = (kind, id, extraMatchers = []) => {
+    const sid = String(id ?? '').trim();
+    if (!sid) return;
+    const key = `${kind}:${sid}`;
+    if (!candidates.has(key)) candidates.set(key, { key, kind, id: sid, matchers: [] });
+    const c = candidates.get(key);
+    for (const m of extraMatchers) {
+      const s = String(m ?? '').trim();
+      if (s && !c.matchers.includes(s)) c.matchers.push(s);
+    }
+  };
+
+  for (const id of injected?.core?.identityIds ?? []) addCand('fact', id);
+  for (const id of injected?.core?.ruleIds ?? []) addCand('fact', id);
+  for (const id of injected?.core?.commitmentIds ?? []) addCand('commitment', id);
+  for (const id of injected?.workingIds ?? []) addCand('working', id);
+  for (const id of injected?.baseFactIds ?? []) addCand('fact', id);
+  for (const ce of injected?.canonIds ?? []) {
+    const cid = typeof ce === 'string' ? ce : ce?.id;
+    const cPaths = Array.isArray(ce?.paths) ? ce.paths : [];
+    const basenames = cPaths.map((p) => path.basename(String(p)));
+    addCand('canon', cid, [...cPaths, ...basenames]);
+  }
+  for (const te of injected?.triangle ?? []) {
+    if (te?.id && te?.kind) addCand(te.kind, te.id);
+  }
+  for (const slug of inlinedSet) addCand('skill', slug);
+  for (const slug of usedSkillSet) addCand('skill', slug);
+
+  const items = [];
+  const usedIds = [];
+  const unmeasuredIds = [];
+  const replyMentions = [];
+
+  for (const c of candidates.values()) {
+    let status = 'unmeasured';
+    let signal = null;
+    if (c.kind === 'skill' && usedSkillSet.has(c.id)) {
+      status = 'used';
+      signal = 'use_skill';
+    } else if (
+      (c.id.length >= 3 && argsLower.includes(c.id.toLowerCase()))
+      || c.matchers.some((m) => m.length >= 4 && argsLower.includes(m.toLowerCase()))
+    ) {
+      status = 'used';
+      signal = 'tool_arg';
+    } else if (
+      (c.id.length >= 4 && replyLower.includes(c.id.toLowerCase()))
+      || c.matchers.some((m) => m.length >= 4 && replyLower.includes(m.toLowerCase()))
+    ) {
+      // Secondary signal: reply-text mention stays unmeasured (never falsely promoted to tool-proven used, never 'unused')
+      signal = 'reply_mention';
+      replyMentions.push(c.id);
+    }
+    items.push({ id: c.key, kind: c.kind, status, ...(signal ? { signal } : {}) });
+    if (status === 'used') usedIds.push(c.key);
+    else unmeasuredIds.push(c.key);
+  }
+
+  // Also scan reply for explicit short IDs / canon filenames
+  for (const m of replyStr.matchAll(/\b(?:(?:f|j|w|c)[0-9a-f]{6}|f_[a-z0-9_]+)\b/gi)) {
+    if (!replyMentions.includes(m[0])) replyMentions.push(m[0]);
+  }
+
+  return {
+    items,
+    usedIds,
+    unmeasuredIds,
+    replyMentions,
+    skillsInlined: [...inlinedSet],
+    skillsCalledViaTool: [...usedSkillSet],
+    gateResults: Array.isArray(gateResults) ? gateResults : [],
+  };
+}
+
+/** Appends a redacted recall_trace / recall_usage JSONL record to Data/logs/recall-trace-YYYY-MM-DD.jsonl (0600). */
+export function appendRecallTraceRecord(record, { logDir = path.join(DIR, 'logs'), now = new Date() } = {}) {
+  try {
+    const dir = logDir || path.join(DIR, 'logs');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const day = now.toLocaleDateString('en-CA');
+    const file = path.join(dir, `recall-trace-${day}.jsonl`);
+    const safeLine = redact(JSON.stringify(record));
+    fs.appendFileSync(file, `${safeLine}\n`, { encoding: 'utf8', mode: 0o600 });
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function readRecallTraceByTurn(turnNum, logDir) {
+  if (!Number.isInteger(turnNum) || turnNum < 1 || !fs.existsSync(logDir)) return [];
+  const files = fs.readdirSync(logDir)
+    .filter((n) => /^recall-trace-\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))
+    .sort()
+    .reverse();
+  const hits = [];
+  for (const name of files) {
+    try {
+      const lines = fs.readFileSync(path.join(logDir, name), 'utf8').split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        try {
+          const rec = JSON.parse(line);
+          if (Number(rec?.turn) === turnNum) hits.push(rec);
+        } catch {}
+      }
+      if (hits.length) break;
+    } catch {}
+  }
+  return hits;
+}
+
+/**
  * Read-only originals provenance lookup (`ctx_source`):
  * - `turn:<sessionId>:<seq>` -> archived raw message from `sessions/<id>.folded.jsonl` or `sessions/<id>.json`
  * - `card:<reviewId>` -> archived confirmed review card from `pending/confirmed/<reviewId>.json`
+ * - `trace:<turn>` -> machine-logged recall_trace + recall_usage records for that turn
  * - `file:<path>` -> read-only file slice gated strictly by `checkRead`
  */
 export async function ctxSource({
@@ -123,10 +262,20 @@ export async function ctxSource({
   limit = DEFAULT_SOURCE_LIMIT,
   sessionsDir = path.join(DIR, 'sessions'),
   confirmedDir = path.join(DIR, 'pending', 'confirmed'),
+  logDir = path.join(DIR, 'logs'),
   checkRead = null,
 } = {}) {
   const rawRef = String(ref ?? '').trim();
-  if (!rawRef) return { ok: false, error: 'ctx_source needs a ref (turn:<session>:<seq>, card:<id>, or file:<path>).' };
+  if (!rawRef) return { ok: false, error: 'ctx_source needs a ref (turn:<session>:<seq>, card:<id>, trace:<turn>, or file:<path>).' };
+
+  if (rawRef.startsWith('trace:')) {
+    const turnNum = Number(rawRef.slice(6).trim());
+    if (!Number.isInteger(turnNum) || turnNum < 1) return { ok: false, error: `Invalid trace ref "${rawRef}".` };
+    const records = readRecallTraceByTurn(turnNum, logDir);
+    if (!records.length) return { ok: false, error: `Recall trace not found for ${rawRef}.` };
+    const sliced = sliceWithOffset(JSON.stringify(records, null, 2), offset, limit);
+    return { ok: true, ref: rawRef, records, ...sliced };
+  }
 
   if (rawRef.startsWith('turn:')) {
     const parts = rawRef.split(':');
@@ -171,16 +320,16 @@ export async function ctxSource({
 }
 
 /** Tool descriptor factory for registering read-only `ctx_source` alongside sidecar tools. */
-export function createCtxSourceTool({ sessionsDir, confirmedDir, checkRead } = {}) {
+export function createCtxSourceTool({ sessionsDir, confirmedDir, logDir, checkRead } = {}) {
   return {
     name: 'ctx_source',
-    description: 'Fetch verbatim original text for a compacted turn (turn:<session>:<seq>), confirmed review card (card:<id>), or permitted file (file:<path>). Read-only, <=4000 chars per call.',
+    description: 'Fetch verbatim original text for a compacted turn (turn:<session>:<seq>), confirmed review card (card:<id>), recall trace (trace:<turn>), or permitted file (file:<path>). Read-only, <=4000 chars.',
     parameters: z.object({
       ref: z.string().min(3).max(300),
       offset: z.number().int().min(0).optional(),
     }),
     execute: async ({ ref, offset }) => {
-      const res = await ctxSource({ ref, offset, sessionsDir, confirmedDir, checkRead });
+      const res = await ctxSource({ ref, offset, sessionsDir, confirmedDir, logDir, checkRead });
       if (!res.ok) throw new Error(res.error);
       return res.text;
     },

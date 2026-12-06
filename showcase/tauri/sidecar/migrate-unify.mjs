@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isIdentityFact } from './ctxlayers.mjs';
-import { loadCanonStaging, normalizeKeyword } from './memunify.mjs';
+import { BUILTIN_CANON_ENTRIES, FILLER_KEYWORDS, loadCanonStaging, normalizeKeyword } from './memunify.mjs';
+import { DEPRECATED_MEMORY_SERVERS, READ_ONLY_MEMORY_SERVERS } from './memsink.mjs';
 import { detectContradictions, scoreDedupe } from './reviewqueue.mjs';
 
 const RULE_TEXT_RE = /\b(always|never|must|rule:|as a rule|forbidden|read-only|untouchable|do not|don't)\b/i;
@@ -78,6 +79,7 @@ function detectExpiredTimestamp(fact, runTime) {
 export async function runMigrationStaging({
   dataDir,
   skillsDir = null,
+  secondBrainSkillsDir = null,
   canonFile = null,
   outDir,
   runTime = Date.now(),
@@ -87,6 +89,7 @@ export async function runMigrationStaging({
   const absData = path.resolve(dataDir);
   const absOut = path.resolve(outDir);
   const absSkills = skillsDir ? path.resolve(skillsDir) : null;
+  const absSbSkills = secondBrainSkillsDir ? path.resolve(secondBrainSkillsDir) : null;
   if (absOut === absData || absOut.startsWith(absData + path.sep)) {
     throw new Error('Refusing to write staging output inside source dataDir (originals must stay untouched).');
   }
@@ -98,7 +101,7 @@ export async function runMigrationStaging({
   const stamp = new Date(runTime).toISOString().replace(/[:.]/g, '-');
   const backupDir = path.join(absOut, 'backups', `pre-unify-${stamp}`);
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  for (const name of ['memory.json', 'knowledge-index.json', 'jobs.json', 'working-set.json']) {
+  for (const name of ['memory.json', 'knowledge-index.json', 'jobs.json', 'working-set.json', 'settings.json', 'canon.json']) {
     const src = path.join(absData, name);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(backupDir, name));
   }
@@ -110,10 +113,14 @@ export async function runMigrationStaging({
   const mem = readJsonSafe(path.join(absData, 'memory.json'), { version: 1, facts: [], commitments: [] });
   const idx = readJsonSafe(path.join(absData, 'knowledge-index.json'), { version: 1, subjects: {}, entries: {} });
   const jobsData = readJsonSafe(path.join(absData, 'jobs.json'), { version: 1, jobs: [] });
+  const workingData = readJsonSafe(path.join(absData, 'working-set.json'), { version: 1, items: [] });
+  const settingsData = readJsonSafe(path.join(absData, 'settings.json'), {});
   const facts = Array.isArray(mem?.facts) ? mem.facts : [];
   const entries = idx?.entries && typeof idx.entries === 'object' ? idx.entries : {};
   const skills = readSkillsFromDir(absSkills);
-  const canonEntries = canonFile ? loadCanonStaging(canonFile) : [];
+  const sbSkills = readSkillsFromDir(absSbSkills);
+  const resolvedCanonFile = canonFile || (fs.existsSync(path.join(absData, 'canon.json')) ? path.join(absData, 'canon.json') : null);
+  const canonEntries = resolvedCanonFile ? loadCanonStaging(resolvedCanonFile) : [];
 
   const batch1 = []; // Rules / Identity
   const batch2 = []; // Contradictions / Expired
@@ -127,9 +134,11 @@ export async function runMigrationStaging({
   for (const f of facts) {
     if (!f?.id || !f?.text) continue;
     const idxEntry = entries[`fact:${f.id}`] ?? entries[`memory:${f.id}`] ?? null;
-    const hydratedKw = Array.isArray(f.keywords) && f.keywords.length
+    const rawKw = Array.isArray(f.keywords) && f.keywords.length
       ? f.keywords.map(normalizeKeyword).filter(Boolean)
       : (Array.isArray(idxEntry?.keywords) ? idxEntry.keywords.map(normalizeKeyword).filter(Boolean) : []);
+    const removedFiller = rawKw.filter((k) => FILLER_KEYWORDS.has(k));
+    const hydratedKw = rawKw.filter((k) => !FILLER_KEYWORDS.has(k));
     const hydratedCtx = String(f.context || idxEntry?.context || '').trim();
     const hydratedType = f.memoryType || idxEntry?.memoryType || null;
     const needsManualKeyword = hydratedKw.length === 0;
@@ -196,7 +205,7 @@ export async function runMigrationStaging({
         tag: 'DETERMINISTIC',
         proposed: { duplicateOf: dupMatch.id, existingText: dupMatch.text, keywords: hydratedKw, memoryType: hydratedType || 'history', context: hydratedCtx || f.text },
         rationale: `C01 ${dupMatch.score.decision} duplicate of ${dupMatch.id} (overlap=${dupMatch.score.overlap.toFixed(2)}, jaccard=${dupMatch.score.jaccard.toFixed(2)})`,
-        override: { selected: true, memoryType: null, keywords: null, action: 'merge_or_replace' },
+        override: { selected: true, memoryType: null, keywords: null, action: 'supersede_duplicate' },
       });
       seenPriorFacts.push({ ...f, keywords: hydratedKw });
       continue;
@@ -204,25 +213,31 @@ export async function runMigrationStaging({
 
     // Check 4: Identity or Rule -> Batch 1
     const isId = isIdentityFact({ ...f, memoryType: hydratedType });
-    const isRule = f.rule === true || hydratedType === 'rule' || RULE_TEXT_RE.test(f.text);
+    const textIsRule = RULE_TEXT_RE.test(f.text);
+    const isMisPinnedRule = f.rule === true && !isId && !textIsRule;
+    const isRule = f.rule === true || hydratedType === 'rule' || textIsRule;
     if (isId || isRule) {
       batch1.push({
         id: f.id,
         kind: 'fact',
-        category: isId ? 'identity' : 'rule',
+        category: isId ? 'identity' : isMisPinnedRule ? 'unpin_rule' : 'rule',
         originalText: f.text,
-        sourceMethod: isId ? 'script:identity' : 'script:rule',
+        sourceMethod: isId ? 'script:identity' : isMisPinnedRule ? 'script:rule-audit' : 'script:rule',
         tag: 'DETERMINISTIC',
         proposed: {
           identity: isId || undefined,
-          rule: isRule || undefined,
-          memoryType: isRule ? 'rule' : (hydratedType || 'preference'),
+          rule: isMisPinnedRule ? false : (isRule || undefined),
+          memoryType: isMisPinnedRule ? 'history' : (isRule ? 'rule' : (hydratedType || 'preference')),
           keywords: hydratedKw,
           needsManualKeyword,
           context: hydratedCtx || f.text,
         },
-        rationale: isId ? 'Matched deterministic identity classifier' : 'Matched deterministic rule marker or existing rule index',
-        override: { selected: true, memoryType: null, keywords: null, action: 'confirm' },
+        rationale: isId
+          ? 'Matched deterministic identity classifier'
+          : isMisPinnedRule
+            ? 'Pinned as rule without imperative rule phrasing; candidate to unpin'
+            : 'Matched deterministic rule marker or existing rule index',
+        override: { selected: true, memoryType: null, keywords: null, action: isMisPinnedRule ? 'unpin_rule' : 'confirm' },
       });
       seenPriorFacts.push({ ...f, keywords: hydratedKw });
       continue;
@@ -232,17 +247,20 @@ export async function runMigrationStaging({
     const staged = {
       id: f.id,
       kind: 'fact',
-      category: needsManualKeyword ? 'needs_keyword' : 'keyword_hydrated',
+      category: removedFiller.length ? 'filler_stripped' : needsManualKeyword ? 'needs_keyword' : 'keyword_hydrated',
       originalText: f.text,
-      sourceMethod: 'script:keyword-hydrate',
+      sourceMethod: removedFiller.length ? 'script:filler-strip' : 'script:keyword-hydrate',
       tag: 'DETERMINISTIC',
       proposed: {
         keywords: hydratedKw,
+        ...(removedFiller.length ? { removedFiller } : {}),
         needsManualKeyword,
         memoryType: hydratedType || 'history',
         context: hydratedCtx || '',
       },
-      rationale: needsManualKeyword ? 'No existing subject keyword; flagged for manual keyword or Pass B proposal' : 'Hydrated from existing knowledge-index.json',
+      rationale: removedFiller.length
+        ? `Stripped filler keyword(s): ${removedFiller.join(', ')}`
+        : needsManualKeyword ? 'No existing subject keyword; flagged for manual keyword or Pass B proposal' : 'Hydrated from existing knowledge-index.json',
       override: { selected: true, memoryType: null, keywords: null, action: 'confirm' },
     };
     batch3.push(staged);
@@ -250,7 +268,99 @@ export async function runMigrationStaging({
     seenPriorFacts.push({ ...f, keywords: hydratedKw });
   }
 
-  // Batch 4: Skills & Canon entries (plus jobs inventory summary)
+  // Batch 2 extensions (AC8): stale/contradictory open working items, closed working items, completed one-off jobs.
+  const workingItems = Array.isArray(workingData?.items) ? workingData.items : [];
+  const seenOpenWorking = [];
+  for (const w of workingItems) {
+    if (!w?.id) continue;
+    const status = String(w.status ?? 'open').toLowerCase();
+    if (status !== 'open') {
+      batch2.push({
+        id: w.id,
+        kind: 'working',
+        category: 'closed_working',
+        originalText: String(w.text ?? ''),
+        sourceMethod: 'script:closed-working',
+        tag: 'DETERMINISTIC',
+        proposed: { status, keywords: ['workingset'], context: 'Closed working item still retained on disk' },
+        rationale: 'Closed working item ready to prune from active index',
+        override: { selected: true, memoryType: null, keywords: null, action: 'prune_closed_working' },
+      });
+      continue;
+    }
+    const wText = String(w.text ?? '');
+    const contradictsCtxLayers = settingsData?.ctxLayers === 'on' && /\bctxLayers\b.*\b(?:off|disabled|needs enabling)\b/i.test(wText);
+    const dupOpen = seenOpenWorking.find((prev) => {
+      const sc = scoreDedupe(wText, String(prev.text ?? ''), { kind: 'fact' });
+      return sc.decision === 'block' || sc.decision === 'warn';
+    });
+    if (contradictsCtxLayers || dupOpen) {
+      batch2.push({
+        id: w.id,
+        kind: 'working',
+        category: 'stale_working',
+        originalText: wText,
+        sourceMethod: contradictsCtxLayers ? 'script:working-settings-contradiction' : 'script:working-duplicate',
+        tag: 'DETERMINISTIC',
+        proposed: {
+          keywords: ['workingset'],
+          ...(dupOpen ? { duplicateOf: dupOpen.id } : {}),
+          context: contradictsCtxLayers ? 'Contradicts settings.json (ctxLayers is already on)' : `Duplicate of open working item ${dupOpen.id}`,
+        },
+        rationale: contradictsCtxLayers
+          ? 'Open working item claims ctxLayers is off, but settings.json has ctxLayers="on"'
+          : `Duplicate open working item of ${dupOpen.id}`,
+        override: { selected: true, memoryType: null, keywords: null, action: 'close_working' },
+      });
+    }
+    seenOpenWorking.push(w);
+  }
+  const jobsList = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+  for (const j of jobsList) {
+    if (!j?.id) continue;
+    if (!j.repeat && j.due == null && Number(j.runs ?? 0) >= 1) {
+      batch2.push({
+        id: j.id,
+        kind: 'job',
+        category: 'completed_job',
+        originalText: `${j.title || j.id}: ${j.brief || ''}`.trim(),
+        sourceMethod: 'script:completed-oneoff-job',
+        tag: 'DETERMINISTIC',
+        proposed: { keywords: ['jobs'], runs: Number(j.runs ?? 0), context: 'Completed one-off job (repeat=null, due=null)' },
+        rationale: `One-off job already ran ${j.runs} time(s) with no future due date`,
+        override: { selected: true, memoryType: null, keywords: null, action: 'archive_job' },
+      });
+    }
+  }
+
+  // Batch 3 extension (AC8): D1-blocked / read-only memory sinks still listed in settings.json.
+  const rawSinks = Array.isArray(settingsData?.memorySinks) ? settingsData.memorySinks : [];
+  for (const sink of rawSinks) {
+    const key = String(sink ?? '').trim().toLowerCase();
+    if (!key) continue;
+    if (DEPRECATED_MEMORY_SERVERS.has(key) || READ_ONLY_MEMORY_SERVERS.has(key)) {
+      batch3.push({
+        id: key,
+        kind: 'setting',
+        category: 'prune_sink',
+        originalText: `Remove ${key} from settings.memorySinks`,
+        sourceMethod: 'script:d1-memory-sink',
+        tag: 'DETERMINISTIC',
+        proposed: {
+          sink: key,
+          keywords: ['memory-sinks'],
+          context: DEPRECATED_MEMORY_SERVERS.has(key)
+            ? 'Deprecated D1 write-through sink'
+            : 'Read-only deep recall server (must not be in write-through memorySinks)',
+        },
+        rationale: `D1 policy excludes ${key} from automatic memorySinks write-through`,
+        override: { selected: true, memoryType: null, keywords: null, action: 'prune_sink' },
+      });
+    }
+  }
+
+  // Batch 4: Skills, shadowed second-brain skills, & Canon entries (plus missing built-in canon seeds).
+  const ownBySlug = new Map(skills.map((s) => [s.slug, s]));
   for (const sk of skills) {
     const idxEntry = entries[`skill:${sk.slug}`] ?? null;
     batch4.push({
@@ -271,7 +381,32 @@ export async function runMigrationStaging({
       override: { selected: true, memoryType: null, keywords: null, action: 'confirm' },
     });
   }
+  for (const sb of sbSkills) {
+    const own = ownBySlug.get(sb.slug);
+    if (!own || sb.raw.length <= own.raw.length) continue;
+    batch4.push({
+      id: sb.slug,
+      kind: 'skill',
+      category: 'shadowed_skill',
+      originalText: `Second-brain skill "${sb.slug}" (${sb.raw.length} B) is shadowed by smaller Jarvis/Skills copy (${own.raw.length} B)`,
+      sourceMethod: 'script:shadowed-sb-skill',
+      tag: 'DETERMINISTIC',
+      proposed: {
+        slug: sb.slug,
+        name: sb.name,
+        description: sb.description,
+        ownBytes: own.raw.length,
+        secondBrainBytes: sb.raw.length,
+        keywords: [normalizeKeyword(sb.slug)],
+        context: `Second-brain copy is ${sb.raw.length - own.raw.length} B larger than local Jarvis/Skills copy`,
+      },
+      rationale: `Local Skills/${sb.slug}/SKILL.md (${own.raw.length} B) shadows richer Second Brain copy (${sb.raw.length} B)`,
+      override: { selected: true, memoryType: null, keywords: null, action: 'review_shadowed_skill' },
+    });
+  }
+  const existingCanonIds = new Set();
   for (const ce of canonEntries) {
+    existingCanonIds.add(ce.id);
     batch4.push({
       id: ce.id,
       kind: 'canon',
@@ -281,10 +416,37 @@ export async function runMigrationStaging({
       tag: 'DETERMINISTIC',
       proposed: {
         keywords: ce.keywords ?? ['canon'],
+        paths: ce.paths,
+        intents: ce.intents,
+        templateSha256: ce.templateSha256,
+        checkCommand: ce.checkCommand,
+        required: ce.required,
         context: ce.context || ce.text,
       },
       rationale: 'Loaded from S6 canon staging file',
       override: { selected: true, memoryType: null, keywords: null, action: 'confirm' },
+    });
+  }
+  for (const ce of BUILTIN_CANON_ENTRIES) {
+    if (existingCanonIds.has(ce.id)) continue;
+    batch4.push({
+      id: ce.id,
+      kind: 'canon',
+      category: 'canon',
+      originalText: ce.text,
+      sourceMethod: 'script:builtin-canon-seed',
+      tag: 'DETERMINISTIC',
+      proposed: {
+        keywords: ce.keywords ?? ['canon'],
+        paths: ce.paths,
+        intents: ce.intents,
+        templateSha256: ce.templateSha256,
+        checkCommand: ce.checkCommand,
+        required: ce.required,
+        context: ce.context || ce.text,
+      },
+      rationale: 'Missing built-in canon entry staged for operator confirmation',
+      override: { selected: true, memoryType: null, keywords: null, action: 'confirm_canon' },
     });
   }
 

@@ -28,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { classifyQuotaEvidence, defaultIsPidAlive, inspectExternalRun } from './agentmonitor.mjs';
+import { detectStaleBriefs, hashDepFile } from './handoff.mjs';
 import { checkCodemapStaleness } from './projectmap.mjs';
 import { LANE_ENDS, MAX_ITEM_LANES, freshness, itemMayMove, laneId, newId, newItemId, notifyKey } from './ledger.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
@@ -193,11 +194,13 @@ export function createLanes({
   ledger, agentsManager = null, agentsDir = null, enabled = () => true, now = () => Date.now(), log = () => {}, userName = 'the user',
   home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), extraRunsDirs = [], sessionsDir = path.join(home, '.claude', 'sessions'),
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
-  noTouch = null, onDeadLaneNotification = null, onDelivered = null, statSync = fs.statSync, readFileSync = fs.readFileSync,
+  noTouch = null, onDeadLaneNotification = null, onStaleBriefAlert = null, onDelivered = null, statSync = fs.statSync, readFileSync = fs.readFileSync,
 } = {}) {
   const agentopsScanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const reportedDeadLanes = new Set();
   const deadProgressByLane = new Map();
+  const trackedBriefDeps = new Map();
+  const reportedStaleBriefKeys = new Set();
   const say = (kind, data) => { try { log(kind, data); } catch { /* the log never breaks a request */ } };
   const failed = (what, e) => say('ledger_error', { what, error: one(e?.message ?? e, 160) });
   // The record as it is now, or null when it can not be read. Never changed here: every change is an event.
@@ -534,18 +537,60 @@ export function createLanes({
           }
         }
       }
+      // AC8 / S12: detectStaleBriefs wired inside lanes.reconcile() cycle (one-shot per dep drift, active lanes only).
+      const staleBriefAlerts = [];
+      const afterStale = read();
+      if (afterStale && trackedBriefDeps.size) {
+        const briefCheckLanes = [];
+        for (const [lid, meta] of trackedBriefDeps.entries()) {
+          const rec = afterStale.lanes?.[lid];
+          if (!rec || rec.ended) continue;
+          const stName = String(rec.state || '');
+          if (!['working', 'running', 'waiting'].includes(stName)) continue;
+          briefCheckLanes.push({
+            id: lid,
+            name: rec.title || lid,
+            state: stName,
+            briefDeps: meta.briefDeps,
+            briefHead: meta.briefHead || '',
+            currentHead: typeof meta.getCurrentHead === 'function' ? meta.getCurrentHead() : (meta.currentHead || ''),
+          });
+        }
+        const detected = detectStaleBriefs(briefCheckLanes);
+        for (const alert of detected) {
+          const dedupeKey = `${alert.laneId}|${(alert.changed ?? []).join(',')}`;
+          if (reportedStaleBriefKeys.has(dedupeKey)) continue;
+          reportedStaleBriefKeys.add(dedupeKey);
+          staleBriefAlerts.push(alert);
+          if (!silent && typeof onStaleBriefAlert === 'function') {
+            try { onStaleBriefAlert(alert); } catch {}
+          }
+        }
+      }
+      c.staleBriefAlerts = staleBriefAlerts;
     } else { c.failed = SOURCES.length; c.errors.push('the record could not be read'); }
     lastCycleAt = now();
+    const staleBriefAlertsOut = Array.isArray(c.staleBriefAlerts) ? c.staleBriefAlerts : [];
+    delete c.staleBriefAlerts;
     const out = { ...c, ms: Date.now() - t0 };
     if (!out.errors.length) delete out.errors;
     if (c.registered || c.adopted || c.observed || c.same || c.ended) { try { await ledger.saveSnapshot(); } catch (e) { failed('snapshot', e); } }
     say('ledger_lanes', deadLaneCount ? { ...out, deadLanes: deadLaneCount } : out);
-    return { ...out, deadLanes: deadLaneCount, deadNotifications };
+    return { ...out, deadLanes: deadLaneCount, deadNotifications, staleBriefAlerts: staleBriefAlertsOut };
   }
   /** Looks at every source again. One cycle at a time: a call during one gets that one's result. Never throws. */
   function reconcile(opts = {}) {
-    if (!on()) return Promise.resolve({ lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, ms: 0, off: true, deadLanes: 0, deadNotifications: [] });
-    return (running ??= cycle(opts).catch((e) => { failed('cycle', e); return { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: SOURCES.length, ms: 0, deadLanes: 0, deadNotifications: [] }; }).finally(() => { running = null; }));
+    if (!on()) return Promise.resolve({ lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, ms: 0, off: true, deadLanes: 0, deadNotifications: [], staleBriefAlerts: [] });
+    return (running ??= cycle(opts).catch((e) => { failed('cycle', e); return { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: SOURCES.length, ms: 0, deadLanes: 0, deadNotifications: [], staleBriefAlerts: [] }; }).finally(() => { running = null; }));
+  }
+
+  /** Records brief dependency hashes/HEAD for an active lane so reconcile() runs detectStaleBriefs(). */
+  function trackBriefDeps(id, { briefDeps = [], briefHead = '', getCurrentHead = null } = {}) {
+    if (!id) return;
+    const normalized = (Array.isArray(briefDeps) ? briefDeps : [])
+      .map((d) => (typeof d === 'string' ? { path: d, hash: hashDepFile(d) } : (d?.path ? { path: d.path, hash: d.hash || hashDepFile(d.path) } : null)))
+      .filter((d) => d && d.path && d.hash);
+    trackedBriefDeps.set(String(id), { briefDeps: normalized, briefHead: String(briefHead || ''), getCurrentHead });
   }
 
   // ---------- the agents' own start and finish (agents.mjs calls these) ----------
@@ -791,7 +836,7 @@ export function createLanes({
     },
   ];
 
-  return { tools, reconcile, liveLine, recordPlan, stepSettled, stepLanes, laneStarted, laneFinished, notifyPending, delivered, status };
+  return { tools, reconcile, liveLine, recordPlan, stepSettled, stepLanes, laneStarted, laneFinished, trackBriefDeps, notifyPending, delivered, status };
 }
 
 /** S12 / T23: Returns a visible staleness warning before a lane brief relies on an outdated codemap ('' if fresh). */

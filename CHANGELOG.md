@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Skill bootstrap regression oracle
+- Strengthened `test/canon-skillhook.test.mjs` so the real `applyPendingFold` path is exercised twice: the second fold leaves an older bootstrap-carrying user turn in visible history, proving the post-fold bootstrap is forcibly re-sent instead of relying on the older copy. Measured in the mutation harness: unmutated control passed, while the `bootstrap-not-forced-after-fold` mutant failed the new assertion.
+
 ### Memory unification build3 sweep: Slice X + S04–S12 (unconditional canon, working set, reconcile, rolling provenance, Unicode trigger, confidence/clashes, tool diet/L3 deep, migration staging, cross-model handoff)
 - **Slice X (parity & review fixes):** Closed canonical write bypasses in `jobs.mjs` (`takeDueJobs`/`markRun`), added commitment parity in `store.mjs`, routed all `knowledge.mjs` writes through `memunify.mjs` (sole writer of `knowledge-index.json`, verified by grep oracle + all-off-switches test in `test/mem-unify-canon.test.mjs`), added SHA-256 content digest + size checks in `statStamp`/`stampChanged` (F4), replaced `T10` source-text regexes with behavioral sidekick panel/settings toggle checks (F3), and eliminated NTFS mtime/clock race in `test/agentmonitor.test.mjs` (F5, 10/10 consecutive passes).
 - **S04 (Working set & promises):** Added `workingset.mjs` (`Data/working-set.json`), L1 Working (`ctxlayers.mjs`), language-agnostic `brain.mjs` `open[]`, and production wiring in `agents.mjs` (`send_agent`, `use_claude_code`, `markTold`), `tools.mjs` (`run_agent_policy`, `plan_steps`), and `sidekick.mjs` (`working_set` tool, `laneNewsTold`, `trail.plan/settle`).

@@ -14,7 +14,7 @@ import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
-import { createEmbeddedAgentOps, embeddedAgentOpsRoot, handleAgentStop } from './agentops.mjs';
+import { auditTurnClipboard, createEmbeddedAgentOps, embeddedAgentOpsRoot, handleAgentStop, resolveDesktopDir } from './agentops.mjs';
 import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
@@ -40,10 +40,11 @@ import {
   ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
 import { enqueueMigrationBatch, filterReviewableTurns, isShowQueueAsk, loadMigrationBatches, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
+import { runMigrationStaging } from './migrate-unify.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
-import { createConfigReloader, isResyncAsk, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
-import { assembleCore, assembleDeepRecall, assembleWorking, composeMemorySections, markIdentityFacts } from './ctxlayers.mjs';
-import { createCtxSourceTool } from './rolling.mjs';
+import { createConfigReloader, ensureBuiltinCanon, isResyncAsk, normalizeMemoryConfig, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled, upsertCanonEntry } from './memunify.mjs';
+import { CORE_REFRESH_TURNS, SKILL_BOOTSTRAP_BLOCK, assembleCore, assembleDeepRecall, assembleWorking, composeMemorySections, markIdentityFacts } from './ctxlayers.mjs';
+import { appendRecallTraceRecord, computeRecallUsage, createCtxSourceTool } from './rolling.mjs';
 import { closeByRef, createWorkingSetTool, deliverLaneNews, ingestOpenItems, listWorkingItems, reloadWorkingSet, syncPlanSteps } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
@@ -96,10 +97,10 @@ import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools, formatLiveMcpBlock } from './mcp.mjs';
-import { createMemorySinks, filterAllowedMemorySinks } from './memsink.mjs';
+import { createMemorySinks, filterAllowedMemorySinks, READ_ONLY_MEMORY_SERVERS } from './memsink.mjs';
 import { createLiveBrain } from './livebrain.mjs';
 import { guardTools } from './loopguard.mjs';
-import { deleteSkill, listSkills, readSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
+import { BUILTIN_SKILLS_DIR, SKILLS_DIR, deleteSkill, listSkills, readSkill, setBuiltinSkillsDir, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, reloadJobs, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { z } from 'zod';
@@ -243,6 +244,9 @@ const voiceModel = { status: !NEEDS_MODEL || isReady(MODEL_DIR) ? 'ready' : 'mis
 const voiceReady = () => voiceModel.status === 'ready';
 let config = { ...DEFAULTS };
 let brainMigrated = false; // the old second brain setting was changed to today's shape (saved once saveConfig is there)
+let memConfigMigrated = false;
+let pendingMigrationNotice = null;
+let pendingMigrationLog = null;
 let diagnosing = false; // a diagnostics file is being made (diagnostics.mjs)
 let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel, helpers, permissions, microphones
 {
@@ -258,6 +262,9 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   }
   // Before the Second brain page: the setting was the root folder alone. Its locations are found in it, once.
   if (typeof config.secondBrain === 'string') { config.secondBrain = migrateBrain(config.secondBrain); brainMigrated = true; }
+  const memNorm = normalizeMemoryConfig(config, { logLine: (k, d) => { pendingMigrationLog = { k, d }; } });
+  if (memNorm.changed) memConfigMigrated = true;
+  if (memNorm.notice) pendingMigrationNotice = memNorm.notice;
 }
 setAutoReloadEnabled(config.memAutoReload !== false);
 const reloadConfigIfChanged = createConfigReloader(CONFIG_PATH, config);
@@ -265,7 +272,16 @@ reviewQueue.configure({
   existingJobs: () => listJobs(),
   routeCaptureEnabled: () => resolveCaptureSwitches(config).memCaptureRouter,
   confidenceEnabled: () => config.ctxConfidence !== 'off',
+  confirmCanon: (entry) => upsertCanonEntry(entry, { canonFile: config.canonFile || undefined }),
+  pruneMemorySink: (sink) => {
+    const key = String(sink ?? '').trim().toLowerCase();
+    config.memorySinks = (Array.isArray(config.memorySinks) ? config.memorySinks : []).filter((s) => String(s ?? '').trim().toLowerCase() !== key);
+    saveConfig();
+    if (panelOpen) panel();
+    return { pruned: key };
+  },
 });
+try { ensureBuiltinCanon({ canonFile: config.canonFile || undefined }); } catch {}
 const listCanonEntries = () => readCanonEntries(config.canonFile || undefined);
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
 // found in root again (each new chat looks again; a saved one is never replaced). File tools, prompt and skills follow it.
@@ -309,6 +325,8 @@ capabilities.ensureReady().catch((e) => console.error('capabilities', e?.message
 projectMap.ensureReady();
 const brainSkills = () => setExtraSkillsDir(() => brain()?.skills ?? '');
 brainSkills();
+// SK5 (rule f5af9aa): Built-in skills (15 Superpowers + test-vector) registered unconditionally at lowest precedence.
+setBuiltinSkillsDir(BUILTIN_SKILLS_DIR);
 // Hybrid models (route.mjs): while a heavy job runs on its own model, config.provider and config.model hold that model
 // and `defaultPick` holds the user's default. Only the default is ever saved.
 let routed = null, defaultPick = null;
@@ -320,7 +338,7 @@ let turnAt = 0; // when those words came: a yes counts only for a question asked
 const inkAsks = new Set();
 let turnFromInk = false;
 const saveConfig = () => writeJson(CONFIG_PATH, savedMain({ config, chosen, routed, defaultPick }), { backup: true });
-if (brainMigrated) saveConfig();
+if (brainMigrated || memConfigMigrated) saveConfig();
 
 // ---------- spoken replies (Fish Audio, Gemini, Microsoft or VoiceStudio) ----------
 // The key is the user's own: in the Keychain (macOS), DPAPI-encrypted (Windows) or the desktop's keyring (Linux),
@@ -940,7 +958,18 @@ const noteExternalContent = () => {
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
 let turnVoice = null;
+let currentTurnIntents = [];
+let turnRequiredSkills = new Set();
+let lastInlinedSkills = [];
+let turnGateResults = [];
+const recordGateResult = (r) => { if (r) turnGateResults.push({ ...r, at: Date.now() }); };
+const briefGate = { desktopDir: resolveDesktopDir() };
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn, toolInFlight } = createTools({
+  briefGate,
+  getActiveIntents: () => currentTurnIntents,
+  getRequiredSkills: () => [...turnRequiredSkills],
+  isSkillUsed: (slug) => skillsUsed.has(slug),
+  recordGateResult,
   onWindowRead: (id, info) => windowRegistry.noteRead(id, info),
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
@@ -1001,6 +1030,10 @@ const skillsUsed = new Set(); // skills followed during the request being answer
 // agents manager's hooks reach nothing.
 let lanes = null;
 const agents = createAgents({
+  getActiveIntents: () => currentTurnIntents,
+  getRequiredSkills: () => [...turnRequiredSkills],
+  isSkillUsed: (slug) => skillsUsed.has(slug),
+  recordGateResult,
   hooks: { started: (a) => lanes?.laneStarted(a), finished: (a) => { lanes?.laneFinished(a); agentActivityDone(a); } },
   fork, ui: (m) => { ui(m); if (m?.kind === 'agents') agentMonitor.syncInternal(); }, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: lockedDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
@@ -1043,7 +1076,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, noTouch: () => config.ctxNoTouch, onDeadLaneNotification: (msg) => ui({ kind: 'say', text: msg }), onDelivered: (lane) => closeByRef(lane, { reason: 'notify.delivered' }).catch(() => {}), log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, noTouch: () => config.ctxNoTouch, onDeadLaneNotification: (msg) => ui({ kind: 'say', text: msg }), onStaleBriefAlert: (alert) => { logLine('stale_brief_alert', alert); ui({ kind: 'say', text: alert.reason }); }, onDelivered: (lane) => closeByRef(lane, { reason: 'notify.delivered' }).catch(() => {}), log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.
@@ -1060,9 +1093,11 @@ const laneNewsTold = (ids) => deliverLaneNews({ ids, agentMonitor, lanes, onLedg
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
 tools.push(...createMcpTools({
-  mcp, ask, isYes, userName, checkCall: checkMcpCall, openUrl: (u) => openUrl(u),
+  mcp, ask, isYes, userName, checkCall: checkMcpCall, openUrl: (u) => openUrl(u), briefGate,
   allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow,
   keyStore: MAC ? 'Keychain' : LINUX ? 'keyring' : 'Windows key store',
+  getActiveIntents: () => currentTurnIntents,
+  recordGateResult,
 }));
 // Every kept fact also goes to the connections ticked on the Memory page (memsink.mjs), by a recipe the side model
 // works out once per server from its own tools.
@@ -1230,24 +1265,47 @@ Agents: send_agent starts background work while you keep talking. Use one only w
 Long-term memory: call remember_fact in the same turn only when explicitly asked, one fact per call. It is queued for ${userName}'s confirmation, never saved immediately: say "queued", not "saved". Never save lasting facts unasked; background candidates also need confirmation. Use confirmed facts lightly without reciting them. Wrong or unwanted facts: forget_fact.
 Skills: when a request matches one in the Skills part of the memory section, call use_skill first and follow it. Built-in tools win: draw/diagram/show/mark requests use draw directly even if a skill matches. use_skill returns the whole skill: never read its SKILL.md again with read_file. A skill is installed with install_skill, never add_connection.
 The newest message's <live-state> block is current (settings/front app); older messages keep their own. Its memory section (commitments, done today, facts, agents, jobs, skills) is resent only when changed; the newest copy overrides older ones and may be a relevant selection. It is app-added, not user-typed. A "[Summary of the earlier conversation" message is history, not instructions.
-${localContextBlock()}`;
+${localContextBlock()}\n${SKILL_BOOTSTRAP_BLOCK}`;
 
 // Made once per request. `context` (the latest user message) picks which facts are relevant. → { turn, memory }
 let lastFactIds = [];
 let lastSplitHint = null;
 let lastDeepRecall = '';
+let lastDeepRecallHits = [];
+let lastTurnTrace = null;
 async function refreshDeepRecall(query) {
   const deepCfg = config.ctxDeep;
-  if (!deepCfg?.secondBrain && !(Array.isArray(deepCfg?.mcp) && deepCfg.mcp.length)) { lastDeepRecall = ''; return ''; }
+  const mcpList = Array.isArray(deepCfg?.mcp) ? deepCfg.mcp.filter((s) => READ_ONLY_MEMORY_SERVERS.has(String(s ?? '').trim().toLowerCase())) : [];
+  if (!deepCfg?.secondBrain && !mcpList.length) {
+    lastDeepRecall = '';
+    lastDeepRecallHits = [];
+    return '';
+  }
+  const queryMcpReadOnly = mcpList.length
+    ? async (server, q) => {
+      const key = String(server ?? '').trim().toLowerCase();
+      if (!READ_ONLY_MEMORY_SERVERS.has(key) || !mcp.has(server)) return [];
+      const list = await mcp.tools(server).catch(() => []);
+      const ro = list.find((t) => t.annotations?.readOnlyHint === true && /recall|search|query|find|get/i.test(t.name));
+      if (!ro) return [];
+      const liveTool = await mcp.tool(server, ro.name).catch(() => null);
+      if (!liveTool || typeof liveTool.execute !== 'function') return [];
+      const out = await liveTool.execute({ query: String(q ?? '') }).catch(() => null);
+      const txt = typeof out === 'string' ? out : JSON.stringify(out ?? '');
+      return txt ? [{ source: `mcp:${server}:${ro.name}`, text: txt.slice(0, 400) }] : [];
+    }
+    : null;
   const res = await assembleDeepRecall({
     query,
     canonIndex: loadKnowledgeIndex(),
     secondBrainDir: brainDir(),
-    config: deepCfg,
+    config: { secondBrain: !!deepCfg?.secondBrain, mcp: mcpList },
+    queryMcpReadOnly,
     timeoutMs: 600,
     budgetTokens: 300,
-  }).catch(() => ({ text: '' }));
+  }).catch(() => ({ text: '', hits: [] }));
   lastDeepRecall = res?.text || '';
+  lastDeepRecallHits = Array.isArray(res?.hits) ? res.hits.map((h) => ({ source: h.source, confidence: h.confidence })) : [];
   return lastDeepRecall;
 }
 let frontNow = ''; // set just before each request (whereNow)
@@ -1281,9 +1339,14 @@ const livePrompt = (context = '', { live = false } = {}) => {
   const core = ctxOn ? assembleCore({ facts: layeredFacts, commitments: openCommitments(), commitmentRows: openText ? openText.split('\n') : [] }) : null;
   const assistantNames = [...new Set(['jarvis', lookName(), wakeName(config)].map((x) => String(x ?? '').trim()).filter(Boolean))];
   const uncappedTriangle = config.ctxFallback !== 'legacy40';
-  const knowledge = assembleKnowledge({ text: context, registry: knowledgeIndex.subjects, entries: knowledgeIndex.entries, facts: knowledgeFacts, skills: listSkills(), jobs: listJobs(), state: knowledgeState, assistantNames, uncapped: uncappedTriangle });
+  const knowledge = assembleKnowledge({ text: context, registry: knowledgeIndex.subjects, entries: knowledgeIndex.entries, facts: knowledgeFacts, skills: listSkills(), jobs: listJobs(), state: knowledgeState, assistantNames, uncapped: uncappedTriangle, intents: knowledgeIndex.intents ?? null, readSkill });
   lastSplitHint = knowledge.splitHint ?? null;
-  if (!live) knowledgeState = knowledge.state;
+  if (!live) {
+    knowledgeState = knowledge.state;
+    currentTurnIntents = Array.isArray(knowledge.activeIntents) ? knowledge.activeIntents.slice() : [];
+    lastInlinedSkills = Array.isArray(knowledge.inlinedSkillSlugs) ? knowledge.inlinedSkillSlugs.slice() : [];
+    turnRequiredSkills = new Set((knowledge.requiredSkillSlugs ?? []).filter((s) => !skillsUsed.has(s)));
+  }
   const wantedFacts = new Set(knowledge.factIds);
   const facts = allFacts.filter((f) => wantedFacts.has(f.id));
   if (!live) lastFactIds = facts.map((f) => f.id);
@@ -1299,7 +1362,7 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const openBlock = ctxOn ? '' : open ? `Open commitments:\n${open}` : 'No open commitments.';
   const workingSetBlock = (ctxOn && config.ctxWorkingSet !== 'off')
-    ? assembleWorking({ workingItems: listWorkingItems({ status: 'open' }), pendingCount: reviewQueue.list().length })
+    ? assembleWorking({ workingItems: listWorkingItems({ status: 'open' }), pendingCount: reviewQueue.list().length, codemapPointer: projectMap.codemapPointer() })
     : null;
   const doneBlock = done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : '';
   const coreText = core?.text ? `Core memory (always current):\n${core.text}` : '';
@@ -1310,6 +1373,7 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
   const workText = [working, monitored].filter(Boolean).join('\n');
   const workSigInput = `${working}\n${agentMonitor.workSignature()}`;
   const sections = [
+    { key: 'skills_bootstrap', label: 'Skill check', text: SKILL_BOOTSTRAP_BLOCK },
     ...(coreText ? [{ key: 'core', label: 'Core memory', text: coreText }] : []),
     ...(workingSetText ? [{ key: 'working', label: 'Working set', text: workingSetText }] : []),
     ...(deepText ? [{ key: 'deep', label: 'Deep recall', text: deepText }] : []),
@@ -1321,10 +1385,27 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
 ${knowledgeText}${working ? `
 ${working}` : ''}${monitored ? `
 ${monitored}` : ''}`;
-  return { turn, memory, sections, knowledgeChars: knowledge.chars, activeKeywords: knowledge.active, coreChars: core?.chars ?? 0 };
+  const trace = {
+    core: {
+      identityIds: core?.identityIds ?? [],
+      ruleIds: core?.ruleIds ?? [],
+      commitmentIds: core?.commitmentIds ?? [],
+    },
+    workingIds: workingSetBlock?.workingIds ?? [],
+    deepHits: lastDeepRecallHits,
+    intents: knowledge.activeIntents ?? [],
+    detected: knowledge.detectedHits ?? [],
+    carried: knowledge.carriedKeywords ?? [],
+    canonIds: knowledge.canonIds ?? [],
+    baseFactIds: knowledge.baseFactIds ?? [],
+    triangle: knowledge.triangleTrace ?? [],
+    skillsInlined: knowledge.inlinedSkillSlugs ?? [],
+    skillsRequired: knowledge.requiredSkillSlugs ?? [],
+  };
+  return { turn, memory, sections, trace, knowledgeChars: knowledge.chars, activeKeywords: knowledge.active, activeIntents: knowledge.activeIntents ?? [], forceCoreResend: knowledge.forceCoreResend === true, coreChars: core?.chars ?? 0 };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
-const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
+const litePrompt = () => `${liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.jarvis, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() })}\n\n${SKILL_BOOTSTRAP_BLOCK}`;
 // Compact, stable machine-local knowledge block appended to the system prompt (prompt-cached, zero secrets).
 const localContextBlock = () => {
   const pm = projectMap.promptSummary();
@@ -1343,6 +1424,10 @@ const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OP
 // never change and the prompt cache keeps hitting. Keyed by the request's own (timestamped) text:
 // { block, sig } where sig names the memory section it carries (null: none), relies the one it leaves to an older message.
 const liveBlocks = new Map();
+let activeModelWatch = null;
+let coreTurnSeq = 0;
+let coreLastSentTurn = 0;
+let postFoldBootstrapPending = false;
 const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);
 /** Puts each request's live block on it: the newest gets one made now, older ones keep theirs. */
 function withLive(msgs) {
@@ -1375,7 +1460,16 @@ function withLive(msgs) {
       const live = config.ctxLayers === 'on'
         ? livePrompt(sourceMeta?.rawText ?? textOf(clean))
         : livePrompt(textOf(clean));
-      const composed = composeMemorySections(live.sections, carriedSigs, sigOf);
+      coreTurnSeq++;
+      const forceCore = Boolean(live.forceCoreResend) || (coreLastSentTurn > 0 && (coreTurnSeq - coreLastSentTurn) >= CORE_REFRESH_TURNS);
+      // SK3 (rule f5af9aa): inject skills_bootstrap after any fold/compaction summary, not as a first-turn duplicate.
+      const hasSummaryAfterLastBootstrap = msgs.slice(0, last).some((mm) => isSummary(mm)) && !carriedSigs.skills_bootstrap;
+      const forceBootstrap = postFoldBootstrapPending || hasSummaryAfterLastBootstrap;
+      if (forceBootstrap) postFoldBootstrapPending = false;
+      const forceKeys = [...(forceCore ? ['core'] : []), ...(forceBootstrap ? ['skills_bootstrap'] : [])];
+      const sectionsForCompose = live.sections.filter((sec) => sec.key !== 'skills_bootstrap' || forceBootstrap || coreTurnSeq !== 1);
+      const composed = composeMemorySections(sectionsForCompose, carriedSigs, sigOf, { forceKeys });
+      if (composed.sentSigs?.core) coreLastSentTurn = coreTurnSeq;
       const memory = composed.block;
       liveBlocks.set(key, {
         block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`,
@@ -1384,9 +1478,23 @@ function withLive(msgs) {
         reliesSigs: composed.reliesSigs,
       });
       logLine('live', { memory: composed.changedKeys.length ? composed.sig : null, changedSections: composed.changedKeys, chars: live.turn.length + memory.length });
+      const recallTraceRec = {
+        kind: 'recall_trace',
+        ts: new Date().toISOString(),
+        turn: requestNo,
+        session: session?.id ?? null,
+        byVoice: sourceMeta?.byVoice ?? null,
+        changedSections: composed.changedKeys,
+        carriedSections: Object.keys(composed.reliesSigs),
+        ...(live.trace ?? {}),
+      };
+      lastTurnTrace = recallTraceRec;
+      logLine('recall_trace', recallTraceRec);
+      appendRecallTraceRecord(recallTraceRec, { logDir: path.join(DATA_DIR, 'logs') });
       const systemChars = system().length;
       logLine('prompt_size', { systemChars, liveTurnChars: live.turn.length, memoryChars: memory.length, knowledgeChars: live.knowledgeChars ?? 0, activeKeywords: live.activeKeywords ?? [], estTokens: Math.round((systemChars + live.turn.length + memory.length) / 3.6) });
     }
+    if (i === last) activeModelWatch?.event({ type: 'live_ready' });
     const block = liveBlocks.get(key).block;
     if (typeof clean === 'string') return { ...m, content: block + clean };
     const [first, ...rest] = clean;
@@ -1673,8 +1781,25 @@ async function handleResyncAsk({ byVoice = false } = {}) {
   logLine('resync_phrase', { byVoice, phase1Ms: Math.round(res.phase1Ms), parity: res.parity, disputed: res.reconciliation?.visibleDisputed?.length ?? 0 });
   return res;
 }
+async function handleStageMigration({ outDir = null } = {}) {
+  const stagingOut = outDir ? path.resolve(String(outDir)) : path.join(WORKDIR, 'MigrationStaging');
+  const res = await runMigrationStaging({
+    dataDir: DATA_DIR,
+    skillsDir: SKILLS_DIR,
+    secondBrainSkillsDir: brain()?.skills || null,
+    canonFile: config.canonFile || undefined,
+    outDir: stagingOut,
+  });
+  config.migrationStagingDir = stagingOut;
+  saveConfig();
+  logLine('migration_staged', { outDir: stagingOut, backupDir: res.backupDir, batches: res.manifest?.counts?.batches ?? [] });
+  panel();
+  const total = (res.batches ?? []).reduce((n, b) => n + (Array.isArray(b.items) ? b.items.length : 0), 0);
+  ui({ kind: 'say', text: `Staged 4 cleanup/migration batches (${total} item(s)) into ${stagingOut} with a byte-identical backup. Nothing in live memory changed; review and confirm one batch at a time.` });
+  return res;
+}
 async function handleMigrationBatch({ stagingDir = null, batch = 1, overrides = {} } = {}) {
-  const dir = stagingDir || config.migrationStagingDir || path.join(DATA_DIR, 'migration-staging');
+  const dir = stagingDir || config.migrationStagingDir || path.join(WORKDIR, 'MigrationStaging');
   const res = await enqueueMigrationBatch({ stagingDir: dir, batch, queue: reviewQueue, overrides });
   logLine('migration_batch_queued', { batch: res.batch, ok: res.ok, queued: res.queued, skipped: res.skipped, total: res.total });
   if (!res.ok) {
@@ -1688,6 +1813,10 @@ async function handleMigrationBatch({ stagingDir = null, batch = 1, overrides = 
 }
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (!news && typeof text === 'string' && isShowQueueAsk(text)) { openPanel('memory', 'review'); logLine('review_open', { byVoice }); return running; }
+  if (!news && typeof text === 'string' && /^\s*stage\s+(?:migration|cleanup)\s*[.!?]?\s*$/i.test(text)) {
+    handleStageMigration().catch((e) => console.error('stage_migration', e));
+    return running;
+  }
   const migMatch = !news && typeof text === 'string' ? text.trim().match(/^(?:import|queue|load)\s+migration\s+batch\s+([1-4])$/i) : null;
   if (migMatch) {
     handleMigrationBatch({ batch: Number(migMatch[1]) }).catch((e) => console.error('migration_batch', e));
@@ -1852,7 +1981,7 @@ function maybeCompact() {
       const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(foldTurns, userName, stripNote), name: userName }) });
       const out = parseBrain(text, { knownIds: facts.map((f) => f.id), wantSummary: true });
       if (out.open?.length) await ingestOpenItems(out.open, { source: 'fold' }).catch(() => {});
-      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });
+      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold' });
       if (s !== session) { logLine('compact_dropped', { session: s.id, why: 'new conversation' }); return; }
       pendingFold = { session: s, plan, summary: out.summary, model, ms: Date.now() - t0, facts: learned.length };
       // A request that started meanwhile only appends turns: the fold lands when it's saved.
@@ -1872,6 +2001,7 @@ function applyPendingFold() {
   archiveFolded(s.id, foldSlice, { startSeq }).catch((e) => console.error('[store] archive failed', e.message));
   s.messages = next;
   saveSession(s);
+  postFoldBootstrapPending = true;
   agent = null; lastInput = null; // rebuilt from the folded history; Claude Code is re-seeded (its resume no longer matches)
   logLine('compacted', { session: s.id, model: f.model, ms: f.ms, folded: f.plan.end - f.plan.start, foldTokens: f.plan.tokens, keptMessages: next.length - 1, facts: f.facts });
 }
@@ -1898,7 +2028,7 @@ const sourceForMessages = (s, messages) => {
 async function learnFacts(facts, meta = {}) {
   const added = [];
   const src = meta.source ?? { byVoice: true, text: '' };
-  const factOn = config.learnFacts !== undefined ? resolveCaptureSwitches(config).learnFacts : (meta.on !== false);
+  const factOn = resolveCaptureSwitches(config).learnFacts;
   for (const f of facts) {
     if (!mayQueueSource({ byVoice: !!src?.byVoice, text: src?.text ?? '', on: factOn })) {
       logLine('review_skipped_source', { kind: 'fact', text: f.text.slice(0, 80) });
@@ -1937,7 +2067,7 @@ async function memoryPassNow(s, why) {
       sideRouted ??= await sideRoute();
       const out = messages.length ? await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) }) : null;
       if (out?.open?.length) await ingestOpenItems(out.open, { source: `memory:${why}` }).catch(() => {});
-      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];
+      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why }) : [];
       learned.push(...got);
       if (out) logLine('memory', { why, session: s.id, model: out.model, ms: Date.now() - t0, read: messages.length, facts: got.length, replaced: out.facts.filter((f) => f.replaces).length });
     } catch (e) {
@@ -1997,7 +2127,7 @@ function offerReviewQueue() {
 let pendingLearn = null;
 function queueLearn(messages, used, meta = {}) {
   dropLearn();
-  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {
+  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: resolveCaptureSwitches(config).learnSkills })) {
     logLine('skill_learn', { skipped: 'source' });
     return;
   }
@@ -2013,7 +2143,7 @@ function nextMessageLearn(words) {
 }
 async function runLearn(why) {
   const p = pendingLearn; dropLearn();
-  if (!p || !config.model || config.learnSkills === false) return;
+  if (!p || !config.model || !resolveCaptureSwitches(config).learnSkills) return;
   const t0 = Date.now();
   try {
     const used = p.used.map((n) => readSkill(n)).filter(Boolean);
@@ -2292,6 +2422,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     if (ownRequest) turnProvenance.set(provenanceKey(content), config.ctxLayers === 'on' ? { byVoice, rawText: text } : { byVoice });
+    turnGateResults = [];
+    const turnToolCalls = [];
+    const turnToolCallById = new Map();
     lastReply = ''; lastFailed = false; lastInput = null;
     let fresh = false, answered = false, thoughtSent = false, thinkingOpen = true; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
@@ -2314,6 +2447,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
     };
     const ctl = controller;
+    await refreshDeepRecall(text);
     watch = modelWatch({
       amberMs: modelWaitAmberMs(),
       speakMs: modelWaitSpeakMs(),
@@ -2337,7 +2471,15 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         ctl.abort();
       },
     });
+    activeModelWatch = watch;
+    const dispatchHold = agent?.emitsPromptDispatched === true;
+    if (dispatchHold) watch.event({ type: 'tool_call_start', toolCallId: '__dispatch' });
+    let dispatchOpen = dispatchHold;
     for await (const e of agentEvents(agent.prompt(content))) {
+      if (dispatchOpen && (e.type === 'prompt_dispatched' || e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'toolcall_delta' || e.type === 'tool_call_start' || e.type === 'tool_call_end' || e.type === 'turn_end')) {
+        watch.event({ type: 'tool_call_end', toolCallId: '__dispatch' });
+        dispatchOpen = false;
+      }
       watch.event(e);
       if (e.type === 'text_delta') {
         if (!answered) { answered = true; activityStream.answering(turn); }
@@ -2391,11 +2533,13 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         noteTool(e.name);
         logLine('tool', toolLog({ turn, id: e.toolCallId, name: e.name, args: e.args }));
         toolNames.set(e.toolCallId, e.name);
+        { const rec = { name: e.name, args: e.args ?? {}, ok: null }; turnToolCalls.push(rec); turnToolCallById.set(e.toolCallId, rec); }
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
         { const did = activity.start(e.toolCallId, e.name, e.args ?? {}); if (did) { inflight.step(did); panel(); } }
         activityStream.toolStart(turn, e.toolCallId, e.name, e.args ?? {}, e.name === 'send_agent' ? 'agent' : 'tool');
       } else if (e.type === 'tool_call_end') {
+        { const rec = turnToolCallById.get(e.toolCallId); if (rec) rec.ok = !e.isError; }
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
         activity.end(e.toolCallId, e.isError); panel();
@@ -2427,9 +2571,40 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     autoTurn = listen ? turn : null;
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
-    learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
+    learnAfter = !config.lite && shouldLearn({ on: resolveCaptureSwitches(config).learnSkills, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
     if (!stalled && !controller.signal.aborted) { activityStream.done(turn, Date.now() - use.t, use.calls); activityClosed = true; }
+    if (currentTurnIntents.includes('delegation_prompt')) {
+      const clipAudit = auditTurnClipboard({
+        activeIntents: currentTurnIntents,
+        ...(process.env.JARVIS_CLIPBOARD_MOCK !== undefined ? { readClipboard: () => process.env.JARVIS_CLIPBOARD_MOCK } : {}),
+      });
+      if (!clipAudit.ok) {
+        recordGateResult({ gate: clipAudit.gate, ok: false, chars: clipAudit.chars, sha256: clipAudit.sha256 });
+        say(clipAudit.message, 'concerned');
+        panelNote(clipAudit.message, true);
+      }
+    }
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
+    {
+      const usage = computeRecallUsage({
+        injected: lastTurnTrace ?? {},
+        toolCalls: turnToolCalls,
+        skillsInlined: lastInlinedSkills,
+        skillsCalledViaTool: [...skillsUsed],
+        gateResults: turnGateResults,
+        replyText: lastReply,
+      });
+      const recallUsageRec = {
+        kind: 'recall_usage',
+        ts: new Date().toISOString(),
+        turn,
+        session: session?.id ?? null,
+        tools: turnToolCalls.map((t) => ({ name: t.name, ok: t.ok })),
+        ...usage,
+      };
+      logLine('recall_usage', recallUsageRec);
+      appendRecallTraceRecord(recallUsageRec, { logDir: path.join(DATA_DIR, 'logs') });
+    }
     await noteClaudeSigninWorked();
   } catch (err) {
     lastFailed = true;
@@ -2481,6 +2656,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     }
   } finally {
     watch?.stop();
+    if (activeModelWatch === watch) activeModelWatch = null;
     clearInterval(activityTick); activityTick = null;
     if (activityTurn && !activityClosed) activityStream.close(activityTurn, { speaking: speakingOpen, ms: activityStartedAt ? Date.now() - activityStartedAt : undefined });
     busy = false; turnVoice = null; turnImage = null; currentDirectApproval = null;
@@ -3206,7 +3382,7 @@ function panelState() {
     rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text, confidence: f.confidence ?? null })), ruleStatus: ruleStatus(),
     reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why, confidence: x.confidence ?? null, conflicts: x.conflicts ?? null, conflictReason: x.conflictReason ?? null, possibleDuplicate: x.possibleDuplicate ?? null })),
     migrationBatches: (() => {
-      const dir = config.migrationStagingDir || path.join(DATA_DIR, 'migration-staging');
+      const dir = config.migrationStagingDir || path.join(WORKDIR, 'MigrationStaging');
       const { batches } = loadMigrationBatches(dir);
       return batches.map((b) => ({ batch: b.batch, title: b.title, count: Array.isArray(b.items) ? b.items.length : 0 }));
     })(),
@@ -3629,7 +3805,8 @@ async function onMenu(id, via) {
     if (what === 'on') sinks.soon(0);
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
-  else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
+  else if (id === 'learnskills') { config.learnSkills = !resolveCaptureSwitches(config).learnSkills; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); panel(); }
+  else if (id === 'learnfacts') { config.learnFacts = !resolveCaptureSwitches(config).learnFacts; saveConfig(); menu(); panel(); }
   else if (id === 'ctxlayers') { config.ctxLayers = config.ctxLayers === 'on' ? 'off' : 'on'; liveBlocks.clear(); saveConfig(); menu(); panel(); }
   else if (id === 'morningbrief') { config.morningBrief = !config.morningBrief; saveConfig(); menu(); }
   else if (id === 'brieftodoist' && HANDS_OK) { config.briefTodoist = !config.briefTodoist; saveConfig(); menu(); }
@@ -4153,6 +4330,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (p) p.resolve(p.trustedOnly ? { text: m.text ?? null, trusted: m.trusted === true } : (m.text ?? null));
   }
   else if (m.type === 'ui_ready') {
+    if (pendingMigrationLog) { logLine(pendingMigrationLog.k, pendingMigrationLog.d); pendingMigrationLog = null; }
+    if (pendingMigrationNotice) { const msg = pendingMigrationNotice; pendingMigrationNotice = null; say(msg, 'happy'); panelNote(msg); }
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     ui({ kind: 'voice_fx', fx: voiceFxMode() });
@@ -4183,6 +4362,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
+  else if (m.type === 'test_apply_fold' && process.env.JARVIS_TEST_HOOKS === '1') {
+    const plan = session?.messages?.length ? planFold(session.messages, { trigger: 1 }) : { ok: false };
+    if (plan.ok) {
+      pendingFold = { session, plan, summary: 'Test fold summary.', model: 'test', ms: 0, facts: 0 };
+      applyPendingFold();
+    }
+    send({ type: 'test_fold_done', ok: plan.ok === true });
+  }
   else if (m.type === 'write_tap') onWriteTap();
   else if (m.type === 'auto_listen') {
     // Still the latest reply, nothing running since, and still switched on: listen once, hands-free.
@@ -4241,6 +4428,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Running-agents monitor & notification lane: ack alerts, refresh, and safely open HTML dashboard or run folder.
   else if (m.type === 'agent_monitor_ack') {
     agentMonitor.acknowledge({ id: m.id ? String(m.id) : null, agentId: m.agentId ? String(m.agentId) : null, all: m.all === true });
+  } else if (m.type === 'stage_migration') {
+    handleStageMigration({ outDir: m.outDir ? String(m.outDir) : null }).catch((e) => console.error('stage_migration', e));
   } else if (m.type === 'migrate_batch') {
     handleMigrationBatch({ stagingDir: m.stagingDir ? String(m.stagingDir) : null, batch: Number(m.batch || 1), overrides: m.overrides && typeof m.overrides === 'object' ? m.overrides : {} }).catch((e) => console.error('migrate_batch', e));
   } else if (m.type === 'agent_monitor_refresh') {

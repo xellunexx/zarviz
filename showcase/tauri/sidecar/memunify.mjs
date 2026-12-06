@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { normalizeTriggerText } from './ctxtrigger.mjs';
 import { dataPaths } from './datadir.mjs';
 import { reconcileState } from './reconcile.mjs';
 import { unicodeWords } from './textnorm.mjs';
@@ -15,6 +16,15 @@ import { unicodeWords } from './textnorm.mjs';
 const STOP = new Set(
   'the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '),
 );
+
+/** Curated filler denylist (AC1 / S1:171): never auto-indexed as subject keywords. */
+export const FILLER_KEYWORDS = new Set([
+  ...STOP,
+  'ochak', 'jarvis', 'wants', 'want', 'says', 'say', 'make', 'made', 'all', 'give', 'stop', 'check',
+  'under', 'entirely', 'creates', 'create', 'something', 'actually', 'now', 'one', 'only', 'also',
+  'asked', 'put', 'exact', 'new', 'must', 'before', 'after', 'first', 'every', 'run', 'real',
+  'test', 'tests', 'old', 'empty', 'three', 'seen', 'files', 'file', 'folder', 'own', 'rule', 'rules', '2026',
+]);
 
 /** Data-driven English default phrases for manual resync (Fixed Decision 10: zero language-specific code). */
 export const RESYNC_PHRASES = [
@@ -44,16 +54,24 @@ export function normalizeKeyword(text) {
     .trim();
 }
 
-function deriveKeywords(text, explicit = [], fallback = 'general') {
+function deriveKeywords(_text, explicit = [], fallback = null) {
   const fromExplicit = Array.isArray(explicit)
-    ? [...new Set(explicit.map(normalizeKeyword).filter(Boolean))]
+    ? [...new Set(explicit.map(normalizeKeyword).filter((k) => k && k.length >= 2 && !FILLER_KEYWORDS.has(normalizeTriggerText(k))))]
     : [];
   if (fromExplicit.length) return fromExplicit.slice(0, 8);
-  const tokens = [...unicodeWords(String(text ?? ''), { stop: STOP })]
+  return fallback ? [fallback] : [];
+}
+
+/** Filtered non-filler title-word fallback for unkeyworded jobs ONLY (Q3=A). */
+function deriveJobTitleKeywords(title, explicit = []) {
+  const fromExplicit = deriveKeywords('', explicit, null);
+  if (fromExplicit.length) return fromExplicit;
+  const JOB_NOISE = new Set(['routine', 'job', 'scheduled', 'check', 'status']);
+  const tokens = [...unicodeWords(String(title ?? ''), { stop: STOP })]
     .map(normalizeKeyword)
-    .filter((w) => w.length >= 2);
-  const uniq = [...new Set(tokens)].slice(0, 6);
-  return uniq.length ? uniq : [fallback];
+    .filter((w) => w.length >= 3 && !FILLER_KEYWORDS.has(normalizeTriggerText(w)) && !JOB_NOISE.has(normalizeTriggerText(w)));
+  const uniq = [...new Set(tokens)].slice(0, 4);
+  return uniq.length ? uniq : ['routine'];
 }
 
 const MAX_HASH_BYTES = 2 * 1024 * 1024;
@@ -128,15 +146,25 @@ function writeJsonAtomicSync(file, data, { backup = true } = {}) {
 }
 
 function ensureSubjects(index, keywords) {
-  for (const k of keywords) {
+  const byNorm = new Map();
+  for (const existingKey of Object.keys(index.subjects ?? {})) {
+    const n = normalizeTriggerText(existingKey);
+    if (n && !byNorm.has(n)) byNorm.set(n, existingKey);
+  }
+  for (const k of keywords ?? []) {
     if (!k) continue;
-    const cur = index.subjects[k];
+    const norm = normalizeTriggerText(k);
+    if (!norm || FILLER_KEYWORDS.has(norm)) continue;
+    const targetKey = byNorm.get(norm) ?? k;
+    const cur = index.subjects[targetKey];
     if (!cur || typeof cur !== 'object') {
-      index.subjects[k] = { label: k, aliases: [k] };
+      index.subjects[targetKey] = { label: targetKey, aliases: [targetKey] };
+      byNorm.set(norm, targetKey);
     } else {
       const aliases = Array.isArray(cur.aliases) ? cur.aliases.slice() : [];
-      if (!aliases.includes(k)) aliases.unshift(k);
-      index.subjects[k] = { ...cur, label: cur.label || k, aliases };
+      if (!aliases.some((a) => normalizeTriggerText(a) === norm)) aliases.push(k);
+      if (!aliases.includes(targetKey)) aliases.unshift(targetKey);
+      index.subjects[targetKey] = { ...cur, label: cur.label || targetKey, aliases };
     }
   }
 }
@@ -145,7 +173,7 @@ export function buildFactIndexEntry(fact, existing = null) {
   const id = String(fact.id);
   const isRule = fact.rule === true || fact.memoryType === 'rule';
   const memoryType = isRule ? 'rule' : (fact.memoryType || existing?.memoryType || 'history');
-  const keywords = deriveKeywords(fact.text, fact.keywords?.length ? fact.keywords : existing?.keywords, isRule ? 'rule' : 'memory');
+  const keywords = deriveKeywords(fact.text, fact.keywords?.length ? fact.keywords : existing?.keywords, null);
   const context = String(fact.context || existing?.context || fact.text || '').trim().slice(0, 400);
   const source = String(fact.source || existing?.source || 'memory.json');
   const confidence = String(fact.confidence || existing?.confidence || 'verified');
@@ -156,6 +184,7 @@ export function buildFactIndexEntry(fact, existing = null) {
     rule: isRule,
     text: String(fact.text ?? ''),
     keywords,
+    ...(keywords.length === 0 ? { needsKeywords: true } : {}),
     context,
     source,
     confidence,
@@ -167,15 +196,17 @@ export function buildFactIndexEntry(fact, existing = null) {
 export function buildSkillIndexEntry(skill, existing = null) {
   const slug = String(skill.slug);
   const desc = String(skill.description || existing?.howToSummary || skill.name || slug).trim();
-  const seedKw = Array.isArray(skill.keywords) && skill.keywords.length
+  const explicitKw = Array.isArray(skill.keywords) && skill.keywords.length
     ? skill.keywords
-    : (Array.isArray(existing?.keywords) && existing.keywords.length ? existing.keywords : [slug, ...deriveKeywords(`${skill.name ?? ''} ${desc}`, [], slug)]);
-  const keywords = [...new Set(seedKw.map(normalizeKeyword).filter(Boolean))].slice(0, 8);
+    : (Array.isArray(existing?.keywords) && existing.keywords.length ? existing.keywords : []);
+  const filteredExplicit = deriveKeywords('', explicitKw, null);
+  const slugKw = normalizeKeyword(slug);
+  const keywords = [...new Set([...filteredExplicit, ...(slugKw ? [slugKw] : [])])].slice(0, 8);
   return {
     kind: 'skill',
     id: slug,
     name: String(skill.name || slug),
-    keywords: keywords.length ? keywords : [normalizeKeyword(slug) || 'skill'],
+    keywords: keywords.length ? keywords : [slugKw || 'skill'],
     context: String(skill.context || existing?.context || desc).trim().slice(0, 400),
     source: String(skill.source || existing?.source || `Skills/${slug}/SKILL.md`),
     confidence: String(skill.confidence || existing?.confidence || 'verified'),
@@ -189,7 +220,7 @@ export function buildJobIndexEntry(job, existing = null) {
   const id = String(job.id);
   const title = String(job.title || 'Scheduled routine').trim();
   const brief = String(job.brief || title).trim();
-  const keywords = deriveKeywords(`${title} ${brief}`, job.keywords?.length ? job.keywords : existing?.keywords, 'routine');
+  const keywords = deriveJobTitleKeywords(title, job.keywords?.length ? job.keywords : existing?.keywords);
   return {
     kind: 'job',
     id,
@@ -214,7 +245,8 @@ export function buildJobIndexEntry(job, existing = null) {
 export function buildCommitmentIndexEntry(commitment, existing = null) {
   const id = String(commitment.id);
   const text = String(commitment.text ?? '').trim();
-  const keywords = deriveKeywords(text, commitment.keywords?.length ? commitment.keywords : existing?.keywords, commitment.kind === 'reminder' ? 'reminder' : 'commitment');
+  const explicit = deriveKeywords(text, commitment.keywords?.length ? commitment.keywords : existing?.keywords, null);
+  const keywords = explicit.length ? explicit : [commitment.kind === 'reminder' ? 'reminder' : 'commitment'];
   const defaultConfidence = commitment.status === 'done' && commitment.doneBy === 'model' ? 'inferred' : 'verified';
   return {
     kind: 'commitment',
@@ -361,7 +393,7 @@ export function syncCommitmentToIndex(commitment, indexFile = defaultIndexFile()
   const key = `commitment:${commitment.id}`;
   const entry = buildCommitmentIndexEntry(commitment, index.entries[key]);
   index.entries[key] = entry;
-  ensureSubjects(index, entry.keywords);
+  if (Array.isArray(commitment.keywords) && commitment.keywords.length) ensureSubjects(index, entry.keywords);
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
   return entry;
 }
@@ -385,7 +417,7 @@ export function syncCommitmentsBatchToIndex(commitments = [], indexFile = defaul
     const key = `commitment:${c.id}`;
     const entry = buildCommitmentIndexEntry(c, index.entries[key]);
     index.entries[key] = entry;
-    ensureSubjects(index, entry.keywords);
+    if (Array.isArray(c.keywords) && c.keywords.length) ensureSubjects(index, entry.keywords);
   }
   for (const k of Object.keys(index.entries)) {
     if (k.startsWith('commitment:') && !liveIds.has(k.slice(11))) delete index.entries[k];
@@ -418,7 +450,7 @@ export function syncWorkingItemToIndex(item, indexFile = defaultIndexFile()) {
   const key = `working:${item.id}`;
   const entry = buildWorkingIndexEntry(item, index.entries[key]);
   index.entries[key] = entry;
-  ensureSubjects(index, entry.keywords);
+  // AC1: working:* entries NEVER add subjects to index.subjects.
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
   return entry;
 }
@@ -442,7 +474,7 @@ export function syncWorkingBatchToIndex(items = [], indexFile = defaultIndexFile
     const key = `working:${w.id}`;
     const entry = buildWorkingIndexEntry(w, index.entries[key]);
     index.entries[key] = entry;
-    ensureSubjects(index, entry.keywords);
+    // AC1: working:* entries NEVER add subjects to index.subjects.
   }
   for (const k of Object.keys(index.entries)) {
     if (k.startsWith('working:') && !liveIds.has(k.slice(8))) delete index.entries[k];
@@ -459,6 +491,33 @@ export function resolveCaptureSwitches(config = {}) {
     learnFacts: config?.learnFacts !== false,
     memCaptureRouter: config?.memCaptureRouter !== false,
   };
+}
+
+/**
+ * AC7 / Item 8 / F8: Normalizes ctxDeep.mcp shape ({} -> []) and performs the one-time idempotent
+ * D3 migration flipping legacy learnSkills:true -> false (per standing rule f7399fb) with a visible notice.
+ */
+export function normalizeMemoryConfig(cfg, { logLine = null } = {}) {
+  if (!cfg || typeof cfg !== 'object') return { changed: false, migratedLearnSkills: false, deepChanged: false, notice: null };
+  const rawDeep = cfg.ctxDeep && typeof cfg.ctxDeep === 'object' ? cfg.ctxDeep : {};
+  const normMcp = Array.isArray(rawDeep.mcp)
+    ? [...new Set(rawDeep.mcp.map((s) => String(s ?? '').trim()).filter(Boolean))]
+    : [];
+  const deepChanged = !cfg.ctxDeep || typeof cfg.ctxDeep !== 'object' || !Array.isArray(rawDeep.mcp) || typeof rawDeep.secondBrain !== 'boolean';
+  cfg.ctxDeep = {
+    secondBrain: rawDeep.secondBrain === true,
+    mcp: normMcp,
+  };
+  let migratedLearnSkills = false;
+  let notice = null;
+  if (cfg.d3LearnSkillsMigrated !== true && cfg.learnSkills === true) {
+    cfg.learnSkills = false;
+    cfg.d3LearnSkillsMigrated = true;
+    migratedLearnSkills = true;
+    notice = 'Auto-learning skills has been switched off (per standing rule f7399fb). Facts still learn normally; you can re-enable Learn skills anytime on the General page.';
+    logLine?.('settings_migrated', { key: 'learnSkills', from: true, to: false, reason: 'D3/f7399fb' });
+  }
+  return { changed: deepChanged || migratedLearnSkills, migratedLearnSkills, deepChanged, notice };
 }
 
 const RECURRING_CUE_RE = /\b(?:every\s+\d*\s*(?:min|minute|minutes|hour|hours|day|days|week|weeks|weekday|weekdays|month|months|morning|evening|night)|daily|weekly|monthly|weekdays|on\s+(?:mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?))\b/i;
@@ -505,17 +564,53 @@ export function routeCapture({ kind, candidate = {}, jobs = [], skills = [], fac
   return { action: 'allow' };
 }
 
+/** Built-in canonical policies (AC3 / Design 1A): seeded once without overwriting operator edits. */
+export const BUILTIN_CANON_ENTRIES = [
+  {
+    id: 'agentops-v4-delegation-policy',
+    intents: ['delegation_prompt'],
+    keywords: ['agentops', 'delegation', 'brief', 'lane-brief', 'prompt-kit'],
+    paths: [
+      'C:\\Users\\ochak\\agentops\\briefs\\DELEGATION-BRIEF-v4.template.md',
+      'C:\\Users\\ochak\\agentops\\briefs\\check-brief-v4.ps1',
+      'C:\\Users\\ochak\\agentops\\briefs\\LANE-RULES-v2.md',
+      'C:\\Users\\ochak\\agentops\\scripts\\lane-init.ps1',
+      'C:\\Users\\ochak\\agentops\\scripts\\lane-test.ps1',
+      'C:\\Users\\ochak\\agentops\\scripts\\lane-snap.ps1',
+      'C:\\Users\\ochak\\agentops\\scripts\\lane-verify.ps1',
+      'C:\\lab\\jbuz\\install-agentops-v4.1.ps1',
+      'C:\\lab\\jbuz\\AGENTOPS-V4-GUIDEv4.1.md',
+    ],
+    templateSha256: '70F06F88D508',
+    checkCommand: 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\ochak\\agentops\\briefs\\check-brief-v4.ps1" "<brief>"',
+    required: true,
+    text: 'AgentOps v4.2 Delegation Brief Policy (LAW): Every delegated lane brief or agent prompt (Claude Code, Gemini NEON, Devin) MUST be built from C:\\Users\\ochak\\agentops\\briefs\\DELEGATION-BRIEF-v4.template.md (SHA256 70F06F88D508, includes Shell discipline), follow C:\\Users\\ochak\\agentops\\briefs\\LANE-RULES-v2.md, use lane-init.ps1 / lane-test.ps1 / lane-snap.ps1 / lane-verify.ps1, pass check-brief-v4.ps1 -> CANON OK before filing to Desktop\\PROMPTS\\<agent>\\ or copying to clipboard (exact UTF-8 ROUNDTRIP_EQUAL=True), and name effort level (Medium FIX / High DESIGN|REVIEW|RESEARCH). Guide & installer: C:\\lab\\jbuz\\AGENTOPS-V4-GUIDEv4.1.md & C:\\lab\\jbuz\\install-agentops-v4.1.ps1.',
+  },
+];
+
 export function buildCanonIndexEntry(entry, existing = null) {
   const id = String(entry.id);
   const text = String(entry.text ?? '').trim();
   const keywords = deriveKeywords(text, entry.keywords?.length ? entry.keywords : existing?.keywords, 'canon');
+  const paths = Array.isArray(entry.paths) ? entry.paths.map((p) => String(p)).filter(Boolean) : (Array.isArray(existing?.paths) ? existing.paths : []);
+  const intents = Array.isArray(entry.intents) ? entry.intents.map((i) => String(i)).filter(Boolean) : (Array.isArray(existing?.intents) ? existing.intents : []);
+  const checkCommand = String(entry.checkCommand || existing?.checkCommand || '').trim();
+  const templateSha256 = String(entry.templateSha256 || existing?.templateSha256 || '').trim();
+  const sha256 = String(entry.sha256 || existing?.sha256 || '').trim();
+  const required = entry.required !== undefined ? Boolean(entry.required) : Boolean(existing?.required);
   return {
     kind: 'canon',
     id,
     text,
     keywords,
+    ...(paths.length ? { paths } : {}),
+    ...(intents.length ? { intents } : {}),
+    ...(checkCommand ? { checkCommand } : {}),
+    ...(templateSha256 ? { templateSha256 } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(required ? { required: true } : {}),
     context: String(entry.context || existing?.context || text).trim().slice(0, 400),
-    source: String(entry.source || existing?.source || 'canon-staging'),
+    source: String(entry.source || existing?.source || 'canon.json'),
     confidence: String(entry.confidence || existing?.confidence || 'verified'),
   };
 }
@@ -539,6 +634,53 @@ export function readCanonEntries(file = defaultCanonFile()) {
   return loadCanonStaging(file);
 }
 
+/** Canonical writer for Data/canon.json: writes atomically and immediately syncs to knowledge-index.json via syncCanonEntriesToIndex. */
+export function writeCanonEntries(entries = [], opts = {}) {
+  const canonFile = typeof opts === 'string' ? opts : (opts?.canonFile || defaultCanonFile());
+  const indexFile = typeof opts === 'object' && opts?.indexFile ? opts.indexFile : defaultIndexFile();
+  const clean = (Array.isArray(entries) ? entries : []).filter((e) => e && typeof e.id === 'string' && typeof e.text === 'string' && e.text.trim());
+  writeJsonAtomicSync(canonFile, { version: 1, entries: clean }, { backup: true });
+  syncCanonEntriesToIndex(clean, indexFile);
+  return clean;
+}
+
+/** Upserts a single canon entry into Data/canon.json and syncs to knowledge-index.json. */
+export function upsertCanonEntry(entry, { canonFile = defaultCanonFile(), indexFile = defaultIndexFile(), overwrite = true } = {}) {
+  if (!entry || typeof entry.id !== 'string' || !entry.id.trim() || typeof entry.text !== 'string' || !entry.text.trim()) {
+    throw new Error('upsertCanonEntry requires id and non-empty text.');
+  }
+  const existing = readCanonEntries(canonFile) ?? [];
+  const idx = existing.findIndex((e) => e.id === entry.id);
+  if (idx >= 0) {
+    if (!overwrite) return existing[idx];
+    existing[idx] = { ...existing[idx], ...entry };
+  } else {
+    existing.push({ ...entry });
+  }
+  writeCanonEntries(existing, { canonFile, indexFile });
+  return idx >= 0 ? existing[idx] : existing.at(-1);
+}
+
+/** Idempotent startup seed: adds missing built-in canon entries without EVER overwriting an operator-edited entry. */
+export function ensureBuiltinCanon({ canonFile = defaultCanonFile(), indexFile = defaultIndexFile() } = {}) {
+  const existing = readCanonEntries(canonFile) ?? [];
+  const existingIds = new Set(existing.map((e) => e.id));
+  const merged = existing.slice();
+  let added = 0;
+  for (const builtin of BUILTIN_CANON_ENTRIES) {
+    if (existingIds.has(builtin.id)) continue;
+    merged.push({ ...builtin });
+    existingIds.add(builtin.id);
+    added++;
+  }
+  if (added > 0 || !existsSync(canonFile)) {
+    writeCanonEntries(merged, { canonFile, indexFile });
+  } else if (merged.length > 0) {
+    syncCanonEntriesToIndex(merged, indexFile);
+  }
+  return { added, total: merged.length, entries: merged };
+}
+
 export function syncCanonEntriesToIndex(entries = [], indexFile = defaultIndexFile()) {
   if (!Array.isArray(entries) || !entries.length) return [];
   const { index } = readIndexSync(indexFile);
@@ -556,16 +698,13 @@ export function syncCanonEntriesToIndex(entries = [], indexFile = defaultIndexFi
 }
 
 /** S12: Unconditionally syncs the tracked repo's codemap freshness pointer into canonical knowledge-index.json. */
-export function syncCodemapPointerToIndex(pointer, indexFile = defaultIndexFile()) {
-  if (!pointer || typeof pointer !== 'object') return null;
-  const { index } = readIndexSync(indexFile);
+export function buildCodemapIndexEntry(pointer) {
   const id = String(pointer.id || 'jarvis');
-  const key = `codemap:${id}`;
   const stale = Boolean(pointer.stale);
   const commit = String(pointer.commit || '');
   const head = String(pointer.head || '');
   const label = stale && commit && head ? `STALE (${commit} vs HEAD ${head})` : (commit ? `FRESH (${commit})` : 'MISSING');
-  const entry = {
+  return {
     kind: 'codemap',
     id,
     commit,
@@ -573,13 +712,19 @@ export function syncCodemapPointerToIndex(pointer, indexFile = defaultIndexFile(
     stale,
     label,
     dir: String(pointer.dir || ''),
-    keywords: deriveKeywords(`codemap ${id}`, pointer.keywords, 'codemap'),
+    keywords: deriveKeywords('', pointer.keywords, 'codemap'),
     context: String(pointer.context || `Codemap pointer for ${id}: ${label}`).trim().slice(0, 400),
     source: String(pointer.source || 'codemap/latest.json'),
     confidence: stale ? 'disputed' : 'verified',
   };
-  index.entries[key] = entry;
-  ensureSubjects(index, entry.keywords);
+}
+
+export function syncCodemapPointerToIndex(pointer, indexFile = defaultIndexFile()) {
+  if (!pointer || typeof pointer !== 'object') return null;
+  const { index } = readIndexSync(indexFile);
+  const entry = buildCodemapIndexEntry(pointer);
+  index.entries[`codemap:${entry.id}`] = entry;
+  // AC1: codemap:* entries NEVER add subjects to index.subjects.
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
   return entry;
 }
@@ -668,18 +813,7 @@ export function ensureIndexParity({
     for (const w of workingItems) {
       if (!w?.id) continue;
       const key = `working:${w.id}`;
-      expected.set(key, {
-        kind: 'working',
-        id: String(w.id),
-        workingKind: String(w.kind || 'open'),
-        text: String(w.text ?? ''),
-        ref: w.ref ?? null,
-        status: String(w.status || 'open'),
-        keywords: deriveKeywords(w.text, w.keywords?.length ? w.keywords : index.entries[key]?.keywords, 'working'),
-        context: String(w.context || w.text || '').trim().slice(0, 400),
-        source: String(w.source || 'working-set.json'),
-        confidence: String(w.confidence || 'verified'),
-      });
+      expected.set(key, buildWorkingIndexEntry(w, index.entries[key]));
     }
   }
   if (Array.isArray(canonEntries)) {
@@ -687,54 +821,36 @@ export function ensureIndexParity({
     for (const ce of canonEntries) {
       if (!ce?.id) continue;
       const key = `canon:${ce.id}`;
-      expected.set(key, {
-        kind: 'canon',
-        id: String(ce.id),
-        text: String(ce.text ?? ''),
-        keywords: deriveKeywords(ce.text, ce.keywords?.length ? ce.keywords : index.entries[key]?.keywords, 'canon'),
-        context: String(ce.context || ce.text || '').trim().slice(0, 400),
-        source: String(ce.source || 'canon'),
-        confidence: String(ce.confidence || 'verified'),
-      });
+      expected.set(key, buildCanonIndexEntry(ce, index.entries[key]));
     }
   }
   if (codemapPointer && typeof codemapPointer === 'object') {
     managedPrefixes.push('codemap:');
-    const id = String(codemapPointer.id || 'repo');
-    const key = `codemap:${id}`;
-    expected.set(key, {
-      kind: 'codemap',
-      id,
-      commit: String(codemapPointer.commit || ''),
-      head: String(codemapPointer.head || ''),
-      stale: Boolean(codemapPointer.stale),
-      dir: String(codemapPointer.dir || ''),
-      keywords: deriveKeywords(`codemap ${codemapPointer.repo || 'jarvis'}`, codemapPointer.keywords, 'codemap'),
-      context: String(codemapPointer.context || `Codemap @${codemapPointer.commit || 'unknown'}`).trim().slice(0, 400),
-      source: String(codemapPointer.source || 'codemap/latest.json'),
-      confidence: codemapPointer.stale ? 'disputed' : 'verified',
-    });
+    const cmEntry = buildCodemapIndexEntry(codemapPointer);
+    expected.set(`codemap:${cmEntry.id}`, cmEntry);
   }
 
   let rebuilt = 0;
   let updated = 0;
   let pruned = 0;
   let dirty = missingOrCorrupt;
+  const addsSubjects = (entry) => entry && entry.kind !== 'working' && entry.kind !== 'codemap'
+    && !(entry.kind === 'commitment' && entry.keywords?.length === 1 && (entry.keywords[0] === 'commitment' || entry.keywords[0] === 'reminder'));
 
   // Rebuild missing or stale entries.
   for (const [key, entry] of expected) {
     const cur = index.entries[key];
     if (!cur) {
       index.entries[key] = entry;
-      ensureSubjects(index, entry.keywords);
+      if (addsSubjects(entry)) ensureSubjects(index, entry.keywords);
       rebuilt++;
       dirty = true;
     } else if (!entriesEqual(cur, entry)) {
       index.entries[key] = entry;
-      ensureSubjects(index, entry.keywords);
+      if (addsSubjects(entry)) ensureSubjects(index, entry.keywords);
       updated++;
       dirty = true;
-    } else {
+    } else if (addsSubjects(entry)) {
       // Ensure every keyword exists in subjects without disturbing operator aliases[].
       const beforeKeys = Object.keys(index.subjects).length;
       ensureSubjects(index, entry.keywords);
@@ -748,6 +864,26 @@ export function ensureIndexParity({
     if (managed && !expected.has(key)) {
       delete index.entries[key];
       pruned++;
+      dirty = true;
+    }
+  }
+
+  // Prune orphan subjects that have 0 referencing entries, <=1 alias (not operator-curated), and no intent reference.
+  const referencedNorms = new Set();
+  for (const entry of Object.values(index.entries)) {
+    if (!addsSubjects(entry)) continue;
+    for (const kw of entry.keywords ?? []) referencedNorms.add(normalizeTriggerText(kw));
+  }
+  const intentReferencedNorms = new Set();
+  for (const rule of Object.values(index.intents ?? {})) {
+    for (const grp of rule?.requireGroups ?? []) for (const s of grp ?? []) intentReferencedNorms.add(normalizeTriggerText(s));
+    for (const e of rule?.continuationEntities ?? []) intentReferencedNorms.add(normalizeTriggerText(e));
+  }
+  for (const [sk, sv] of Object.entries(index.subjects ?? {})) {
+    const norm = normalizeTriggerText(sk);
+    const curatedAliases = Array.isArray(sv?.aliases) && sv.aliases.length > 1;
+    if (!referencedNorms.has(norm) && !curatedAliases && !intentReferencedNorms.has(norm)) {
+      delete index.subjects[sk];
       dirty = true;
     }
   }
@@ -823,6 +959,7 @@ export function createConfigReloader(configPath, configObj, { onReload = null } 
       const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
       if (!parsed || typeof parsed !== 'object') return false;
       Object.assign(configObj, parsed);
+      normalizeMemoryConfig(configObj);
       setAutoReloadEnabled(configObj.memAutoReload !== false);
       onReload?.(parsed);
       return true;

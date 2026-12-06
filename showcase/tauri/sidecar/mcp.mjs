@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { BLOCK, MCP_NAME, checkMcpServer } from './safety.mjs';
+import { classifyMcpDelegationGate } from './agentops.mjs';
 import { DIR, readJson, writeJson } from './store.mjs';
 
 export const SECRET_MARK = '@jarvis-secret'; // an env or header value kept in the secret store
@@ -209,7 +210,7 @@ async function defaultManager() {
 // bridge, stays the same whatever is connected. ask: the input bubble (the chat input); keys typed there go
 // straight to the secret store and never into the conversation.
 const clipText = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
-export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, skipAllow = () => false, openUrl = () => {}, userName = 'the user', keyStore = 'secret store', checkCall }) {
+export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, skipAllow = () => false, openUrl = () => {}, userName = 'the user', keyStore = 'secret store', checkCall, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = null }) {
   const confirm = async (question, ctx, always = false) => {
     if (!always && skipAllow()) return true;
     return isYes(await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal));
@@ -293,6 +294,22 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
         try { parsed = JSON.parse(args || '{}'); } catch { throw new Error('args must be a JSON object in a string, like {"query": "x"}.'); }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('args must be a JSON object, like {"query": "x"}.');
         const t = await mcp.tool(server, tool);
+        const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
+        const mcpGate = classifyMcpDelegationGate({
+          server,
+          tool,
+          args: parsed,
+          annotations: t.annotations,
+          activeIntents,
+          ledgerPath: briefGate?.ledgerPath,
+          checkerPath: briefGate?.checkerPath,
+          execFn: briefGate?.execFn,
+          desktopDir: briefGate?.desktopDir,
+        });
+        if (!mcpGate.allow) {
+          recordGateResult({ gate: 'mcp_delegation', tool: 'use_connection', server, mcpTool: tool, ok: false });
+          throw new Error(mcpGate.reason);
+        }
         const v = checkCall({ name: tool, annotations: t.annotations });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
         if (v.level !== 'safe' && !(await confirm(`${server}: ${tool} ${clipText(JSON.stringify(parsed), 160)}`, ctx, v.always))) throw new Error(`${userName} said no, so ${tool} wasn't run.`);

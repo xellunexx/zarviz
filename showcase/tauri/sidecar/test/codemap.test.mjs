@@ -87,8 +87,8 @@ test('CM-T01', async () => {
     });
   }
   assert.deepEqual(missing, [], `unmapped export lines (${missing.length}/${exportLines})`);
-  // 56 base tools + 2 deliberate slice tools: working_set (S04, sidekick.mjs) and ctx_source (S06, sidekick.mjs).
-  assert.equal(r.map.tools.length, 58);
+  // 56 base tools + 3 deliberate slice tools: working_set (S04, sidekick.mjs), ctx_source (S06, sidekick.mjs), ship_brief (AC4/F3, tools.mjs).
+  assert.equal(r.map.tools.length, 59);
   assert.equal(r.map.boundary.tauriCommands.length, 23);
   const tests = execFileSync('git', ['ls-files', 'showcase/tauri/sidecar/test/*.test.mjs'], { cwd: repoRoot, encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   const missingLinks = [];
@@ -105,8 +105,8 @@ test('CM-T01', async () => {
 
 test('CM-T02', async () => {
   const r = await realBuild();
-  // 56 base tools + 2 deliberate slice tools: working_set (S04, sidekick.mjs) and ctx_source (S06, sidekick.mjs).
-  assert.equal(r.map.tools.length, 58);
+  // 56 base tools + 3 deliberate slice tools: working_set (S04, sidekick.mjs), ctx_source (S06, sidekick.mjs), ship_brief (AC4/F3, tools.mjs).
+  assert.equal(r.map.tools.length, 59);
   for (const t of r.map.tools) {
     assert.match(t.name, /^[a-z][a-z0-9_-]*$/);
     assert.ok(t.parameters > t.line, `${t.name} has parameters after its name line`);
@@ -228,22 +228,22 @@ test('CM-T09', async () => {
   assert.equal(stdin?.line, stdinLine.line);
   const onMenuLine = uniqueSourceLine(sidekickFile, /^async function onMenu\(id, via\) \{$/, 'onMenu function');
   assert.ok(r.map.internals.some((x) => x.name === 'onMenu' && x.line === onMenuLine.line));
-  const learnskillsLine = uniqueSourceLine(sidekickFile, "else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }", 'learnskills menu id');
+  const learnskillsLine = uniqueSourceLine(sidekickFile, "else if (id === 'learnskills') { config.learnSkills = !resolveCaptureSwitches(config).learnSkills; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); panel(); }", 'learnskills menu id');
   const menu = r.map.boundary.menu.find((x) => x.id === 'learnskills');
   assert.equal(menu?.line, learnskillsLine.line);
   assert.equal(menu?.handler, 'onMenu');
   assert.ok(menu.config.includes('learnSkills'));
-  assert.ok(r.map.config.learnSkills, 'config.learnSkills readers exist');
-  const readerAnchors = [
-    ['fold', "const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });"],
-    ['memory', "const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];"],
-    ['queue source gate', "if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {"],
-    ['run gate', 'if (!p || !config.model || config.learnSkills === false) return;'],
-    ['shouldLearn', 'learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });'],
+  // D3 split (Q1=A / C3): fact learning reads only resolveCaptureSwitches(config).learnFacts; skill learning reads only .learnSkills.
+  const d3Anchors = [
+    ['fold', "const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold' });"],
+    ['learnFacts', 'const factOn = resolveCaptureSwitches(config).learnFacts;'],
+    ['memory', 'const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why }) : [];'],
+    ['queue source gate', "if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: resolveCaptureSwitches(config).learnSkills })) {"],
+    ['run gate', 'if (!p || !config.model || !resolveCaptureSwitches(config).learnSkills) return;'],
+    ['shouldLearn', 'learnAfter = !config.lite && shouldLearn({ on: resolveCaptureSwitches(config).learnSkills, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });'],
   ];
-  for (const [label, anchor] of readerAnchors) {
-    const line = uniqueSourceLine(sidekickFile, anchor, `config.learnSkills ${label}`).line;
-    assert.ok(r.map.config.learnSkills.reads.includes(line), `config.learnSkills missing ${label} reader ${line}`);
+  for (const [label, anchor] of d3Anchors) {
+    uniqueSourceLine(sidekickFile, anchor, `D3 capture switch ${label}`);
   }
 });
 
@@ -404,7 +404,7 @@ test('CM-T25', async () => {
   for (const expected of ['show', 'ask', 'stop', 'thoughts', 'new', 'review_confirm_all', 'voicestudio_check']) {
     assert.ok(ids.has(expected), `real onMenu id "${expected}" must be extracted`);
   }
-  assert.equal(menu.length, 94, 'exact proven onMenu id count (94) must be extracted');
+  assert.equal(menu.length, 95, 'exact proven onMenu id count (95, incl. AC7/S1:326 learnfacts) must be extracted');
 });
 
 test('CM-T26', async () => {
@@ -526,7 +526,7 @@ test('CM-T29', async () => {
   const geminiProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.geminiModel = id.slice(12); saveConfig(); if (tts().id === 'gemini') speech.setModel(config.geminiModel); menu();", 'gemini property access');
   const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === elevenProp.line) || (x.id === 'gemini' && x.line === geminiProp.line));
   assert.deepEqual(falseProps, [], 'property access tts().id === must never count as a menu id');
-  assert.equal(menu.length, 94, 'exact proven onMenu id count without property-access false positives');
+  assert.equal(menu.length, 95, 'exact proven onMenu id count without property-access false positives');
   assert.deepEqual(menu.filter((x) => x.handler !== 'onMenu'), [], 'all remaining menu ids are inside onMenu');
 
   const repo = tempRepo();

@@ -504,11 +504,13 @@
             ]));
     }, { label: 'Review queue', empty: 'Nothing waiting. Automatic learning puts candidates here, never straight into memory or skills.' });
     const batches = Array.isArray(state.migrationBatches) ? state.migrationBatches.filter((b) => b.count > 0) : [];
-    const batchBar = batches.length
-      ? el('div', { className: 'group', id: 'migration-batches' },
-        el('p', { className: 'usage', textContent: 'Staged migration batches (queue one batch at a time for review; nothing writes until confirmed):' }),
-        el('span', { className: 'row-btns' }, ...batches.map((b) => btn(`Queue ${b.title} (${b.count})`, () => send({ type: 'migrate_batch', batch: b.batch }), { k: `migrate_batch:${b.batch}` }))))
-      : null;
+    const batchBar = el('div', { className: 'group', id: 'migration-batches' },
+      el('p', { className: 'usage', textContent: batches.length
+        ? 'Staged migration batches (queue one batch at a time for review; nothing writes until confirmed):'
+        : 'Stage a zero-loss cleanup & migration backup (4 review batches; nothing writes until confirmed):' }),
+      el('span', { className: 'row-btns' },
+        btn(batches.length ? 'Re-stage cleanup' : 'Stage cleanup', () => send({ type: 'stage_migration' }), { k: 'stage_migration' }),
+        ...batches.map((b) => btn(`Queue ${b.title} (${b.count})`, () => send({ type: 'migrate_batch', batch: b.batch }), { k: `migrate_batch:${b.batch}` }))));
     return [batchBar, el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-review' }, box),
       foot(list.length ? el('span', { className: 'row-btns' }, btn('Confirm all', () => act('review_confirm_all'), { k: 'review_confirm_all' }), btn('Deny all', () => act('review_deny_all'), { k: 'review_deny_all', kind: 'danger' })) : null, nav)];
   }
@@ -1116,6 +1118,7 @@
         state.actions ? toggle('Skip Allow prompts', "Go ahead without asking first for ordinary file and app steps: commands outside Jarvis run without asking. Blocked steps stay blocked. Still asked every time: changes to Jarvis itself, destructive in-house commands, safety-core files, a Claude Code run's start, coding-tool changes, installing a skill, adding a connection, connected-app actions that send, pay or delete. Switching file edits off switches this off too.", state.skipAllow, () => act('skipallow'), 'skipallow') : null,
         toggle('Allow Jarvis in-house edits', 'Jarvis may edit its own source, config, data or skills only after your own direct typed or spoken instruction; safety-core files still show a yes card every time. Read-only diagnostics stay on.', state.selfEdit, () => act('selfedit'), 'selfedit'),
         state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, the how-to waits in the review queue. Nothing goes into Skills unless you confirm it there.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
+        state.learnFacts != null ? toggle('Learn facts', 'Background fact candidates wait in the review queue. Nothing enters memory unless you confirm it there.', state.learnFacts, () => act('learnfacts'), 'learnfacts') : null,
         state.ctxLayers != null ? toggle('Context layers', 'Pins your identity, standing rules and open commitments into Core memory on every turn.', state.ctxLayers, () => act('ctxlayers'), 'ctxlayers') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
         state.sync ? el('div', { className: 'setting' },
