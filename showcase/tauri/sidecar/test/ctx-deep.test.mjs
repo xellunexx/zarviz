@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
-const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
+const modUrl = (name, qs = '') => `${pathToFileURL(path.join(sidecarDir, name)).href}${qs}`;
 const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s11-'));
@@ -22,15 +22,15 @@ process.env.USERPROFILE = tmpHome;
 delete process.env.JARVIS_DATA_DIR;
 delete process.env.JARVIS_SKILLS_DIR;
 
-const toolsMod = await import(modUrl('tools.mjs'));
 const mcpMod = await import(modUrl('mcp.mjs'));
 const memsink = await import(modUrl('memsink.mjs'));
 const ctxlayers = await import(modUrl('ctxlayers.mjs'));
 
-// 1. P4 Tool-description diet: total description chars cut measurably (baseline 23,931 -> <= 16,500 chars)
-//    with 6 longest tools (draw, holo_spawn, remember_commitment, schedule_job, plan_steps, save_skill) all trimmed.
-function testP4ToolDescriptionDiet() {
-  const { tools } = toolsMod.createTools({
+// 1. P4 Tool-description diet: test BOTH hands-OFF (JARVIS_HANDS unset) and hands-ON (JARVIS_HANDS set, production)
+//    explicitly; the <=16,500 budget applies to the production hands-ON set, and all hands safety rules stay intact.
+async function testP4ToolDescriptionDiet() {
+  const prevHands = process.env.JARVIS_HANDS;
+  const makeOpts = () => ({
     allowActions: () => false,
     ask: async () => '',
     openUrl: async () => {},
@@ -44,16 +44,45 @@ function testP4ToolDescriptionDiet() {
     capabilityRegistry: { promptSummary: () => '' },
     projectMap: { promptSummary: () => '' },
   });
-  const byName = new Map(tools.map((t) => [t.name, (t.description || '').length]));
-  const totalChars = [...byName.values()].reduce((s, n) => s + n, 0);
-  assert.ok(totalChars <= 16_500, `S11(P4): total tool description chars (${totalChars}) must be <= 16,500 (baseline was 23,931)`);
-  assert.ok(byName.get('draw') <= 3200, `S11(P4): draw description trimmed (${byName.get('draw')} <= 3200)`);
-  assert.ok(byName.get('holo_spawn') <= 1800, `S11(P4): holo_spawn description trimmed (${byName.get('holo_spawn')} <= 1800)`);
-  assert.ok(byName.get('remember_commitment') <= 800, `S11(P4): remember_commitment trimmed (${byName.get('remember_commitment')} <= 800)`);
-  assert.ok(byName.get('schedule_job') <= 700, `S11(P4): schedule_job trimmed (${byName.get('schedule_job')} <= 700)`);
-  assert.ok(byName.get('plan_steps') <= 700, `S11(P4): plan_steps trimmed (${byName.get('plan_steps')} <= 700)`);
-  assert.ok(byName.get('save_skill') <= 550, `S11(P4): save_skill trimmed (${byName.get('save_skill')} <= 550)`);
-  console.log(`P4 pass: tool descriptions cut from 23,931 to ${totalChars} chars (-${23931 - totalChars} chars)`);
+
+  let toolsOff, toolsOn;
+  try {
+    delete process.env.JARVIS_HANDS;
+    const modOff = await import(modUrl('tools.mjs', '?hands=off'));
+    toolsOff = modOff.createTools(makeOpts()).tools;
+
+    process.env.JARVIS_HANDS = path.join(tmpHome, 'jarvis-hands-dummy.exe');
+    const modOn = await import(modUrl('tools.mjs', '?hands=on'));
+    toolsOn = modOn.createTools(makeOpts()).tools;
+  } finally {
+    if (prevHands === undefined) delete process.env.JARVIS_HANDS;
+    else process.env.JARVIS_HANDS = prevHands;
+  }
+
+  const byOff = new Map(toolsOff.map((t) => [t.name, (t.description || '').length]));
+  const byOn = new Map(toolsOn.map((t) => [t.name, (t.description || '').length]));
+  const totalOff = [...byOff.values()].reduce((s, n) => s + n, 0);
+  const totalOn = [...byOn.values()].reduce((s, n) => s + n, 0);
+
+  assert.ok(byOn.has('list_windows') && byOn.has('read_window') && byOn.has('act_in_app'), 'S11(P4): hands-ON includes list_windows, read_window, act_in_app');
+  assert.ok(totalOff <= 16_500, `S11(P4): hands-OFF tool description chars (${totalOff}) must be <= 16,500`);
+  assert.ok(totalOn <= 16_500, `S11(P4): hands-ON (production) tool description chars (${totalOn}) must be <= 16,500`);
+
+  assert.ok(byOn.get('draw') <= 3200, `S11(P4): draw description trimmed (${byOn.get('draw')} <= 3200)`);
+  assert.ok(byOn.get('holo_spawn') <= 1800, `S11(P4): holo_spawn description trimmed (${byOn.get('holo_spawn')} <= 1800)`);
+  assert.ok(byOn.get('remember_commitment') <= 800, `S11(P4): remember_commitment trimmed (${byOn.get('remember_commitment')} <= 800)`);
+  assert.ok(byOn.get('schedule_job') <= 700, `S11(P4): schedule_job trimmed (${byOn.get('schedule_job')} <= 700)`);
+  assert.ok(byOn.get('plan_steps') <= 700, `S11(P4): plan_steps trimmed (${byOn.get('plan_steps')} <= 700)`);
+  assert.ok(byOn.get('save_skill') <= 550, `S11(P4): save_skill trimmed (${byOn.get('save_skill')} <= 550)`);
+
+  // Verify every required safety rule stays intact in act_in_app description!
+  const actDesc = toolsOn.find((t) => t.name === 'act_in_app').description;
+  assert.match(actDesc, /one fill per field/i, 'S11(P4): act_in_app preserves one-fill-per-field rule');
+  assert.match(actDesc, /Never submit payments, send messages or delete/i, 'S11(P4): act_in_app preserves never-submit-payments/messages/delete rule');
+  assert.match(actDesc, /delete, pay, send or sign-out buttons always ask the user first/i, 'S11(P4): act_in_app preserves ask-before-risky-click rule');
+  assert.match(actDesc, /After a click that sends \(Reply, Send, Post, Comment, Submit\), take_screenshot to check it went through before saying so\./, 'S11(P4): act_in_app preserves post-send screenshot rule');
+
+  console.log(`P4 pass: hands-OFF=${totalOff} chars (${toolsOff.length} tools), hands-ON=${totalOn} chars (${toolsOn.length} tools <=16500; act_in_app=${byOn.get('act_in_app')}, read_window=${byOn.get('read_window')}, list_windows=${byOn.get('list_windows')})`);
 }
 
 // 2. T11: 3 external memory MCP servers (24 tools each = 72 tools):
@@ -203,7 +232,7 @@ async function testS11W1FreshConfigDefaultsOffInLiveSidekick() {
 }
 
 try {
-  testP4ToolDescriptionDiet();
+  await testP4ToolDescriptionDiet();
   await testT11McpNoDumpAndExternalMemoryCleanupD1();
   await testL3DeepRecallCanonAndReadOnlyExternal();
   await testS11W1FreshConfigDefaultsOffInLiveSidekick();
