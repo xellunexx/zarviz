@@ -144,9 +144,95 @@ async function testT16OriginalsPreservedAndSpokenFoldB7() {
   console.log('T16 pass: post-fold keeps rule+open item, B7 spoken turn preserved, ctx_source fetches verbatim turn-2 & confirmed card');
 }
 
+// S06-W1: Real ClaudeCodeAgent production loop emits compacted tool receipts WITH real turn:<sessionId>:<seq>
+// ctx_source refs AND rolling state receipts via buildRollingState/renderRollingState.
+async function testS06W1RealClaudeCodeAgentEmitsProvenanceSeed() {
+  const sid = '20261206-042000-w1seed';
+  const priorMessages = [
+    { role: 'user', content: 'Turn 1: check deployment artifact checksums.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'tc1', name: 'read_file', args: { path: 'deploy.log' } },
+        { type: 'tool_result', toolCallId: 'tc1', content: 'DEPLOY_LOG_HEADER\n' + 'ok line payload '.repeat(120) },
+        { type: 'text', text: 'Deployment log inspected.' },
+      ],
+    },
+    { role: 'user', content: 'Turn 2: confirm signing.' },
+    { role: 'assistant', content: 'Signing verified.' },
+  ];
+
+  const capturedPrompts = [];
+  const fakeQuery = ({ prompt }) => {
+    const gen = (async function* () {
+      for await (const msg of prompt) {
+        capturedPrompts.push(msg);
+        break;
+      }
+      yield { type: 'system', subtype: 'init', session_id: 'sdk-sess-w1' };
+      yield {
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } },
+      };
+      yield { type: 'result', subtype: 'success', usage: { input_tokens: 10, output_tokens: 5 } };
+    })();
+    gen.close = () => {};
+    return gen;
+  };
+
+  const agent = new cc.ClaudeCodeAgent({
+    model: 'claude-sonnet-4-5',
+    system: 'Test system',
+    sessionId: sid,
+    priorMessages,
+    executable: process.execPath,
+    cwd: tmpHome,
+    query: fakeQuery,
+  });
+
+  const stream = agent.prompt('What did turn 1 show?');
+  for await (const _ev of stream) {}
+
+  assert.ok(capturedPrompts.length >= 1, 'S06-W1: ClaudeCodeAgent sent initial prompt to SDK query');
+  const firstText = capturedPrompts[0].message.content.map((p) => p.text || '').join('\n');
+  assert.ok(firstText.includes(`src=turn:${sid}:`), `S06-W1: production ClaudeCodeAgent seed must carry real turn:<sessionId>:<seq> ctx_source ref (got: ${firstText.slice(0, 300)})`);
+  assert.ok(firstText.includes('Rolling state receipts (use ctx_source(ref)'), 'S06-W1: production ClaudeCodeAgent seed must include renderRollingState output');
+  console.log('S06-W1 pass: real ClaudeCodeAgent loop emits turn:<sessionId>:<seq> ctx_source refs and rolling receipts');
+}
+
+// S06-W2: Repeated store.archiveFolded() calls without explicit startSeq assign monotonic turnSeq (1,2,3,4),
+// never duplicating turn:<id>:1 refs, and ctxSource fetches every turn from both folds verbatim.
+async function testS06W2RepeatedFoldsKeepMonotonicTurnSeq() {
+  const sid = '20261206-042100-w2fold';
+  const batch1 = [
+    { role: 'user', content: 'Fold1-Turn1: alpha token 111' },
+    { role: 'assistant', content: 'Fold1-Reply1: acknowledged 111' },
+  ];
+  const batch2 = [
+    { role: 'user', content: 'Fold2-Turn3: beta token 222' },
+    { role: 'assistant', content: 'Fold2-Reply4: exact verbatim second-fold reply 999' },
+  ];
+
+  // Call without explicit startSeq (exact production sidekick call pattern).
+  await store.archiveFolded(sid, batch1);
+  await store.archiveFolded(sid, batch2);
+
+  const foldedFile = path.join(store.DIR, 'sessions', `${sid}.folded.jsonl`);
+  const rows = fs.readFileSync(foldedFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.deepEqual(rows.map((r) => r.turnSeq), [1, 2, 3, 4], `S06-W2: repeated folds must produce monotonic turnSeq [1,2,3,4] (got ${JSON.stringify(rows.map((r) => r.turnSeq))})`);
+  assert.deepEqual(rows.map((r) => r.src), [`turn:${sid}:1`, `turn:${sid}:2`, `turn:${sid}:3`, `turn:${sid}:4`], 'S06-W2: unique src pointers across repeated folds');
+
+  const fetched4 = await rolling.ctxSource({ ref: `turn:${sid}:4`, sessionsDir: path.join(store.DIR, 'sessions') });
+  assert.equal(fetched4.ok, true, 'S06-W2: ctxSource fetches turn 4 from second fold');
+  assert.ok(fetched4.text.includes('exact verbatim second-fold reply 999'), 'S06-W2: turn 4 content matches second fold verbatim');
+  console.log('S06-W2 pass: repeated archiveFolded calls maintain monotonic unique turnSeq and ctx_source retrieval');
+}
+
 try {
   await testT12TokenCutAndGoldenRecall();
   await testT16OriginalsPreservedAndSpokenFoldB7();
+  await testS06W1RealClaudeCodeAgentEmitsProvenanceSeed();
+  await testS06W2RepeatedFoldsKeepMonotonicTurnSeq();
   console.log('ctx-rolling tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

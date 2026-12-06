@@ -8,7 +8,7 @@ import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { pickMain, savedMain } from './mainmodel.mjs';
 import { applyEnvKeys, envName, envNamesWithValue, keySlots } from './envkeys.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
-import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
+import { ClaudeCodeAgent, LEGACY_MAX_SEED_CHARS, MAX_SEED_CHARS, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
 import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto, devinFamilyOf, devinLevels, devinModelInfos, devinModels, devinVariant, probeDevin, resolveDevin } from './devin.mjs';
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
@@ -1539,6 +1539,9 @@ function makeAgent(cc) {
     const sid = session?.id;
     agent = new ClaudeCodeAgent({
       ...common, executable: cc.executable, env: cc.env, cwd: WORKDIR, keepWarm: true,
+      sessionId: sid ?? null,
+      compactTools: config.ctxReseed !== 'off',
+      maxSeedChars: config.ctxReseed === 'off' ? LEGACY_MAX_SEED_CHARS : MAX_SEED_CHARS,
       resume: ccResume?.session === sid ? ccResume.state : null,
       onResume: (state) => { ccResume = { session: sid, state }; },
     });
@@ -1790,7 +1793,10 @@ function applyPendingFold() {
   const f = pendingFold; pendingFold = null;
   const s = f.session, next = applyFold(s.messages, f.plan, f.summary);
   if (!next) { logLine('compact_dropped', { session: s.id, why: 'history changed' }); saveSession(s); return; }
-  archiveFolded(s.id, s.messages.slice(f.plan.start, f.plan.end)).catch((e) => console.error('[store] archive failed', e.message));
+  const foldSlice = s.messages.slice(f.plan.start, f.plan.end);
+  const startSeq = (s.archivedTurns ?? 0) + 1;
+  s.archivedTurns = (s.archivedTurns ?? 0) + foldSlice.length;
+  archiveFolded(s.id, foldSlice, { startSeq }).catch((e) => console.error('[store] archive failed', e.message));
   s.messages = next;
   saveSession(s);
   agent = null; lastInput = null; // rebuilt from the folded history; Claude Code is re-seeded (its resume no longer matches)

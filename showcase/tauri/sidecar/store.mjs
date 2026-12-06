@@ -107,16 +107,24 @@ export async function pruneSessions() {
   }
 }
 
-/** Keeps the raw turns a summary replaced, on this computer only, next to their session, stamped with turnSeq & src. */
-export async function archiveFolded(id, messages, { startSeq = 1 } = {}) {
+/** Keeps the raw turns a summary replaced, on this computer only, next to their session, stamped with monotonic turnSeq & src. */
+export async function archiveFolded(id, messages, { startSeq = null } = {}) {
   if (!messages.length || !/^\d{8}-\d{6}-[a-z0-9]{6}$/.test(id)) return;
   await fs.mkdir(SESSIONS, { recursive: true, mode: 0o700 });
+  const foldedFile = path.join(SESSIONS, `${id}.folded.jsonl`);
+  let baseSeq = Number.isInteger(startSeq) && startSeq >= 1 ? startSeq : 1;
+  if (startSeq == null && existsSync(foldedFile)) {
+    try {
+      const existing = readFileSync(foldedFile, 'utf8').split(/\r?\n/).filter(Boolean).length;
+      baseSeq = existing + 1;
+    } catch {}
+  }
   const at = Date.now();
   const lines = messages.map((m, idx) => {
-    const turnSeq = Number.isInteger(m?.turnSeq) ? m.turnSeq : startSeq + idx;
+    const turnSeq = Number.isInteger(m?.turnSeq) ? m.turnSeq : baseSeq + idx;
     return JSON.stringify({ at, turnSeq, src: `turn:${id}:${turnSeq}`, ...m });
   }).join('\n') + '\n';
-  await fs.appendFile(path.join(SESSIONS, `${id}.folded.jsonl`), lines, { mode: 0o600 });
+  await fs.appendFile(foldedFile, lines, { mode: 0o600 });
 }
 
 // Screenshots stay in memory for the current turn only: never written to disk. The marker says the

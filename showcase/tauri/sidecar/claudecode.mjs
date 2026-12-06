@@ -7,6 +7,7 @@ import { environmentSecrets, redactValue, resolveToolSchema } from '@kenkaiiii/g
 import { recordClaudeCodeRateLimit } from '@kenkaiiii/gg-core';
 import { ZodError, prettifyError } from 'zod';
 import crypto from 'node:crypto';
+import { buildRollingState, renderRollingState } from './rolling.mjs';
 
 export const MCP_SERVER = 'gg';
 const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
@@ -108,11 +109,19 @@ export function renderTranscript(messages, maxChars = MAX_SEED_CHARS, { compactT
   const entries = [];
   let used = 0, dropped = 0;
   const keepRawTail = 2;
+  // Precompute 1-based non-system turn sequence numbers so src=turn:<sessionId>:<seq> aligns with archiveFolded/buildRollingState.
+  const seqByIndex = new Map();
+  let nextSeq = 1;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === 'system') continue;
+    seqByIndex.set(i, Number.isInteger(messages[i].turnSeq) ? messages[i].turnSeq : nextSeq);
+    nextSeq++;
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === 'system') continue;
     const isOld = i < messages.length - keepRawTail;
-    const src = sessionId ? `turn:${sessionId}:${Number.isInteger(m.turnSeq) ? m.turnSeq : i + 1}` : null;
+    const src = sessionId ? `turn:${sessionId}:${seqByIndex.get(i)}` : null;
     const mine = messageEntries(m, { compactTools: compactTools && isOld, src })
       .map(([who, text]) => [who, text.trim()])
       .filter(([, text]) => text)
@@ -458,7 +467,16 @@ async function* claudeCodeLoop(messages, o) {
   while (start > 0 && messages[start - 1].role === 'user') start--;
   const prior = messages.slice(0, start);
   const first = messages.slice(start).flatMap((m) => toSdkUserContent(m.content));
-  if (!o.resume && prior.some((m) => m.role !== 'system')) first.unshift({ type: 'text', text: renderTranscript(prior, MAX_SEED_CHARS) });
+  if (!o.resume && prior.some((m) => m.role !== 'system')) {
+    const compactTools = o.compactTools !== false;
+    const seedBudget = Number.isFinite(o.maxSeedChars) ? o.maxSeedChars : MAX_SEED_CHARS;
+    const seedSid = o.sessionId ?? null;
+    const transcriptSeed = renderTranscript(prior, seedBudget, { compactTools, sessionId: seedSid });
+    const rollingBlock = (compactTools && seedSid)
+      ? renderRollingState(buildRollingState(prior, { sessionId: seedSid }))
+      : '';
+    first.unshift({ type: 'text', text: rollingBlock ? `${rollingBlock}\n\n${transcriptSeed}` : transcriptSeed });
+  }
   if (!first.length) first.push({ type: 'text', text: 'Continue.' });
 
   // A warm spare if one was started for exactly this; else (or if it turns out dead) a fresh process.
