@@ -4,10 +4,10 @@
 // canonical store selection first; keyword cards are appended after it and deduplicated.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DIR, readJson, selectFacts, selectRelevantFacts } from './store.mjs';
+import { DIR, hydrateFactsFromKnowledge, readJson, selectFacts, selectRelevantFacts } from './store.mjs';
 import { removeIndexEntry, upsertIndexEntry, writeIndexOverlay } from './memunify.mjs';
 import { DEFAULT_INTENTS, DEFAULT_SUBJECT_ALIASES, detectIntents, detectSubjectsUnicode, normalizeTriggerText, unicodeTokens } from './ctxtrigger.mjs';
-import { estTokens } from './ctxlayers.mjs';
+import { assembleCore, estTokens, markIdentityFacts } from './ctxlayers.mjs';
 import { SKILL_TRIGGER_RE, matchSkillTriggers } from './skills.mjs';
 
 export const KNOWLEDGE_FILE = path.join(DIR, 'knowledge-index.json');
@@ -227,7 +227,41 @@ const clip = (x, n = 110) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
+/** Token estimate of the pinned-rule rows really present in `text` (rows `- <id>: ...` whose id is a rule id). */
+export function ruleRowTokens(text = '', ruleIds = []) {
+  const ids = new Set(ruleIds);
+  const rows = String(text ?? '').split('\n').filter((l) => {
+    const m = /^- ([^:\s]+): /.exec(l);
+    return m && ids.has(m[1]);
+  });
+  return rows.length ? estTokens(rows.join('\n')) : 0;
+}
+
+/** Core identity and pinned rules, classified and rendered exactly as the core layer does it (hydrate from the
+ *  index, then assembleCore: verbatim, never trimmed). `otherFacts` is everything else, for relevance selection. */
+export function standingMemory(facts = [], entries = {}, now = Date.now()) {
+  const list = (Array.isArray(facts) ? facts : []).filter((f) => f && typeof f === 'object');
+  const hydrated = hydrateFactsFromKnowledge(list, entries);
+  const marked = markIdentityFacts(hydrated);
+  const core = assembleCore({ facts: hydrated, commitments: [], now });
+  const otherFacts = list.filter((_, i) => marked[i]?.identity !== true && marked[i]?.rule !== true);
+  return {
+    text: core.text,
+    ids: [...new Set([...core.identityIds, ...core.ruleIds])],
+    identityIds: core.identityIds,
+    ruleIds: core.ruleIds,
+    ruleBlockTokens: ruleRowTokens(core.text, core.ruleIds),
+    otherFacts,
+  };
+}
+
 export function assembleKnowledge({ text = '', registry = {}, entries = {}, facts = [], skills = [], jobs = [], now = Date.now(), state = null, assistantNames = ['jarvis'], baseFacts = null, uncapped = false, splitHintTokens = SPLIT_HINT_TOKENS, intents = null, readSkill = null, intentSkillBudgetTokens = INTENT_SKILL_BUDGET_TOKENS, selectAmbient = selectRelevantFacts } = {}) {
+  // F1 (turn 6): core identity and pinned rules never compete for relevance (design O9 section 7 "Standing rules",
+  // wishes (c)/(d), risk R7). They are rendered here, outside selection, so they reach the prompt on every turn
+  // whatever config.ctxLayers is and even when selection throws. With ctxLayers on, the composer has already moved
+  // them into the core block and passes none of them here, so they are never listed twice.
+  const standing = standingMemory(facts, entries, now);
+  facts = standing.otherFacts;
   const cleanText = stripAssistantNames(text, assistantNames);
   let nextState = noteUserTurn(state ?? emptyState(), now);
   const priorActive = activeSubjects(nextState, now);
@@ -401,6 +435,7 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   }
   const tagged = [...taggedMap.values()].map((x) => x.entry);
   const lines = [];
+  if (standing.text) lines.push(...standing.text.split('\n'));
 
   // Base layer first: O9 (T5-1) meaning-only ambient selection (cap 8, >=2 distinctive shared tokens, no 40-fact fill),
   // plus O9 (T5-3) full facts from explicit keyword sets <= splitHintTokens (2,500 t).
@@ -638,8 +673,11 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     ids: tagged.map((e) => `${e.kind}:${e.id}`),
     ambientFactIds,
     selectionError,
+    standingIdentityIds: standing.identityIds,
+    standingRuleIds: standing.ruleIds,
+    ruleBlockTokens: standing.ruleBlockTokens,
     baseFactIds: baseIds,
-    factIds: [...baseIds, ...extraFactIds],
+    factIds: [...standing.ids, ...baseIds, ...extraFactIds],
     cleanText,
     splitHint,
   };

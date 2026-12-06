@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Memory recall turn-6 fixes (pinned rules always sent)
+- **F1 Pinned rules and core identity on every turn:** O9's ambient selector scored `rule: true` facts like any other fact, so with `ctxLayers` off (the default) pinned rules reached the prompt only by chance and never after a selection error. `assembleKnowledge` now renders core identity and pinned rules through the core layer's own renderer (`hydrateFactsFromKnowledge` + `assembleCore`: verbatim, never trimmed) outside selection, and leaves them out of selection and keyword assembly; with `ctxLayers` on the composer still moves them into the core block, so they appear exactly once in either mode. New exports `standingMemory` and `ruleRowTokens` in `knowledge.mjs`.
+- **F1c Honest `ruleBlockTokens`:** `recall_trace.ruleBlockTokens` now counts only the rule rows really handed to the composer (core rows plus the standing block in Knowledge); before, it summed every `rule: true` fact, including expired ones and, with `ctxLayers` off, rules that were never sent.
+- **Tests:** new `test/recall-rules-always.test.mjs` (assembleKnowledge and the spawned composer, `ctxLayers` off and on, selection throw, 320+ char rule, expired rule, keyword-linked and index-typed rules); restored the three pinned-rule assertions in `test/knowledge.test.mjs` verbatim from af61130.
+
 ### Memory recall selection (O9), turn-4 close-out tests, and Desktop pop-ups toggle (UI-1)
 - **O9 Ambient fact selection (T5-1):** Added `selectRelevantFacts` in `store.mjs` (Unicode tokens, distinctive df <= 5% over fact+skill corpus, morph-tolerant match, >=2 shared tokens, cap 8, no newest-8 or 40-fact fill) and wired `knowledge.mjs` to render `Memory (relevant):` instead of `Memory fallback`.
 - **O9 Explicit keyword gate, alias merge & tool-backed catalog (T5-2, Q1=A, Q5=A):** Added `computeKeywordStats` and `isExplicitKeyword` (unconditional <= 5% entry share and `kwDf/textDf >= 0.5`; multi-word subjects always pass) cached per index write; merged `DEFAULT_SUBJECT_ALIASES` into existing registry subjects in `detectKeywords`; replaced the per-turn keyword catalog with `Keywords: N; say one to load its items (list_keywords)` backed by the new `list_keywords` tool in `tools.mjs`.

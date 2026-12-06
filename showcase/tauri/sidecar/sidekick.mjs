@@ -41,7 +41,7 @@ import {
 } from './store.mjs';
 import { enqueueMigrationBatch, filterReviewableTurns, isShowQueueAsk, loadMigrationBatches, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { runMigrationStaging } from './migrate-unify.mjs';
-import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
+import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry, ruleRowTokens } from './knowledge.mjs';
 import { createConfigReloader, ensureBuiltinCanon, isResyncAsk, normalizeMemoryConfig, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled, upsertCanonEntry } from './memunify.mjs';
 import { CORE_REFRESH_TURNS, SKILL_BOOTSTRAP_BLOCK, assembleCore, assembleDeepRecall, assembleWorking, composeMemorySections, markIdentityFacts } from './ctxlayers.mjs';
 import { appendRecallTraceRecord, computeRecallUsage, createCtxSourceTool } from './rolling.mjs';
@@ -1386,8 +1386,9 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
 ${knowledgeText}${working ? `
 ${working}` : ''}${monitored ? `
 ${monitored}` : ''}`;
-  const ruleFacts = layeredFacts.filter((f) => f.rule === true && f.confidence !== 'replaced');
-  const ruleBlockTokens = ruleFacts.length ? Math.ceil(ruleFacts.reduce((n, f) => n + String(f.text ?? '').length + String(f.id ?? '').length + 5, 0) / 3.6) : 0;
+  // F1c (turn 6): only the rule rows really handed to the composer count: core rows (ctxLayers on) plus the standing
+  // block inside Knowledge (ctxLayers off). A rule that is not in the prompt adds nothing.
+  const ruleBlockTokens = ruleRowTokens(core?.text ?? '', core?.ruleIds ?? []) + (knowledge.ruleBlockTokens ?? 0);
   const trace = {
     core: {
       identityIds: core?.identityIds ?? [],

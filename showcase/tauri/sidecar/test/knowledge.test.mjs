@@ -68,6 +68,7 @@ assert.ok(assembled.text.includes('C:/creator-tools'));
 assert.ok(assembled.text.includes('jb32975'), 'the keyword routine remains reachable through its card or the always-present catalog');
 assert.ok(!assembled.text.includes('out1'), 'unrelated memory stays out while youtube is active');
 assert.ok(!assembled.text.includes('outreach context'), 'unrelated full memory card stays lazy');
+assert.ok(assembled.text.includes('rule1'), 'pinned rule still loads');
 const idle = K.assembleKnowledge({ text: 'hello', registry, entries, facts, skills, jobs, now });
 // O9 (T5-1/T5-2, Q3 OBSOLETE replacements): no 40-fact fallback on "hello"; per-turn keyword catalog replaced by Keywords: N line.
 assert.equal(idle.baseFactIds.length, 0, 'O9 T5-1: "hello" loads 0 ambient facts (no 40-fact fill)');
@@ -76,6 +77,7 @@ assert.ok(!idle.text.includes('YouTube context'), 'no active keyword: triangle c
 assert.match(idle.text, /^Keywords: \d+; say one to load its items \(list_keywords\)$/m, 'O9 T5-2: per-turn prompt carries Keywords: N pointer line');
 assert.ok(idle.text.includes('yt-card'), 'compact skill catalog is always present');
 assert.ok(idle.text.includes('jb32975'), 'compact job catalog is always present');
+assert.ok(idle.text.includes('rule1'), 'pinned rules load with no active keyword');
 
 
 // A keyword adds its triangle on top of meaning-relevant ambient memory selection; it never replaces relevant matches.
@@ -101,11 +103,14 @@ assert.ok(idle.text.includes('jb32975'), 'compact job catalog is always present'
 // Relevant ambient facts render at full text, never clipped like keyword cards.
 {
   const longFact = `telemetry calibration exact ${'x'.repeat(320)} with tail`;
+  const longRule = `pinned rule exact ${'r'.repeat(320)} with tail`;
   const padFacts = Array.from({ length: 40 }, (_, i) => ({ id: `lp${i}`, text: `Ordinary archive note number ${i} about routine.` }));
-  const out = K.assembleKnowledge({ text: 'telemetry calibration check', registry: {}, entries: {}, facts: [{ id: 'longfact', text: longFact }, ...padFacts], skills: [], jobs: [], now });
+  const out = K.assembleKnowledge({ text: 'telemetry calibration check', registry: {}, entries: {}, facts: [{ id: 'longfact', text: longFact }, { id: 'longrule', text: longRule, rule: true }, ...padFacts], skills: [], jobs: [], now });
   assert.ok(out.text.includes('Memory (relevant):'), 'O9 T5-1: relevant header used');
   assert.ok(out.text.includes(longFact), 'relevant ambient fact appears at full text');
+  assert.ok(out.text.includes(longRule), 'pinned rule appears at full text');
   assert.ok(!/^- longfact: .{150,180}…$/m.test(out.text), 'relevant rows are not clipped like keyword cards');
+  assert.ok(!/^- long(?:fact|rule): .{150,180}…$/m.test(out.text), 'base rows are not clipped like keyword cards');
 }
 
 // The assistant's own name is stripped anywhere in the message before keyword detection, so address/wake words
