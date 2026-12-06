@@ -14,7 +14,7 @@ import { DEVIN_PREFIX, DEVIN_PROVIDER, DevinChatAgent, closeDevinChat, devinAuto
 import { READ_ONLY_REASON, SAFE, checkDrawAction, checkLedgerRoot, checkLink, checkMcpCall, checkOpen, checkProjectFolder, checkRead, checkWrite, isYes, namedReadOnly, toolLog } from './safety.mjs';
 import { scrubAuditText } from './selfedit.mjs';
 import { createAgentPolicyStore } from './agentpolicy.mjs';
-import { createEmbeddedAgentOps, embeddedAgentOpsRoot } from './agentops.mjs';
+import { createEmbeddedAgentOps, embeddedAgentOpsRoot, handleAgentStop } from './agentops.mjs';
 import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
@@ -35,11 +35,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
+  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
   ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
+import { createConfigReloader, isResyncAsk, prepareTurnParity, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, markIdentityFacts } from './ctxlayers.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
@@ -96,7 +97,7 @@ import { createLiveBrain } from './livebrain.mjs';
 import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
-import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
+import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, reloadJobs, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -155,7 +156,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off',
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -254,6 +255,8 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   // Before the Second brain page: the setting was the root folder alone. Its locations are found in it, once.
   if (typeof config.secondBrain === 'string') { config.secondBrain = migrateBrain(config.secondBrain); brainMigrated = true; }
 }
+setAutoReloadEnabled(config.memAutoReload !== false);
+const reloadConfigIfChanged = createConfigReloader(CONFIG_PATH, config);
 // The second brain's locations in use (null when off or its root is gone): the saved ones, and each one left unset
 // found in root again (each new chat looks again; a saved one is never replaced). File tools, prompt and skills follow it.
 const brain = () => resolveBrain(config.secondBrain, HOME);
@@ -994,7 +997,7 @@ const agents = createAgents({
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, requestTurn: () => requestNo,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
-    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage,
+    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage, verifiedTreeStop: () => config.verifiedTreeStop !== false,
     agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile, agentOpsRoot: AGENTOPS_CODE_ROOT, runsDir: AGENTOPS_RUNS_DIR },
     // How long a background agent may work: "agentLimits": { "turns": 250, "minutes": 120 } in the settings. agents.mjs
     // checks the values and uses its default for any it can't use. Read when a run starts.
@@ -1214,9 +1217,20 @@ const crewLine = () => { const t = crewText(crewNow(), (sp) => modelName(sp.mode
 const LIVE_VOICE_LINE = () => `- Voice: this is a Live call: ${userName} just talks, with nothing to hold, and you hear when they stop${HOTKEYS_OK ? `; a tap of ${talkWords()} hangs up` : ''}${MAC && keys().highlight ? `; holding ${highlightWords()} and circling something shows it to you` : ''}.${HANDS_OK ? `\n- Other apps in this call: do one click, one scroll or opening a link yourself, then take_screenshot after each step to check it worked before the next (nothing changed: try a different step, never the same one again). Filling in a few fields from what you know about them is the exception: do it yourself, as the fill-in rule says, since an operator doesn't know the values. A task with many steps across apps or windows (filling a long form, copying things from one app into another, several clicks in a row) is too long for a call: call send_agent with type operator and a complete brief (every app, page, name and value), and only once it has started say one short line ("My operator's on it, I'll tell you when it's done"); if it fails, say plainly that it didn't start and why. Then keep talking with ${userName}. While an operator works, don't use act_in_app yourself; when its news comes, tell them briefly.` : ''}`;
 let knowledgeState = null;
 const livePrompt = (context = '', { live = false } = {}) => {
+  // Unconditional pre-prompt canonical parity & optional outside-edit reload before reading any store/index.
+  prepareTurnParity({
+    autoReload: config.memAutoReload !== false,
+    reloadConfig: reloadConfigIfChanged,
+    reloadMemory,
+    reloadJobs,
+    listFacts,
+    listSkills,
+    listJobs,
+    logLine,
+  });
   const allFacts = listFacts(), knowledgeIndex = loadKnowledgeIndex();
   const ctxOn = config.ctxLayers === 'on';
-  const layeredFacts = ctxOn ? markIdentityFacts(allFacts) : allFacts;
+  const layeredFacts = ctxOn ? markIdentityFacts(hydrateFactsFromKnowledge(allFacts, knowledgeIndex.entries)) : allFacts;
   const knowledgeFacts = ctxOn ? layeredFacts.filter((f) => f.identity !== true && f.rule !== true) : layeredFacts;
   const openText = commitmentsText();
   const core = ctxOn ? assembleCore({ facts: layeredFacts, commitments: openCommitments(), commitmentRows: openText ? openText.split('\n') : [] }) : null;
@@ -1527,8 +1541,38 @@ function watchWindows() {
 }
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
+async function handleResyncAsk({ byVoice = false } = {}) {
+  const res = await runResync({
+    flushWrites,
+    reloadConfig: reloadConfigIfChanged,
+    reloadMemory,
+    reloadJobs,
+    getRecoveryInfo: getMemoryRecoveryInfo,
+    listFacts,
+    listSkills,
+    listJobs,
+    clearLiveBlocks: () => liveBlocks.clear(),
+    config,
+    logLine,
+    backgroundProbe: async () => {
+      const driftNotes = [];
+      try { await projects.reconcile?.(); } catch (e) { driftNotes.push(`projects: ${e?.message ?? e}`); }
+      try { await lanes.reconcile?.(); } catch (e) { driftNotes.push(`lanes: ${e?.message ?? e}`); }
+      try { agentMonitor.poll({ forceEmit: true }); } catch {}
+      return { drift: driftNotes.length > 0, message: driftNotes.join('; ') };
+    },
+    onDrift: (msg) => { ui({ kind: 'say', text: `Background resync found drift: ${msg}` }); },
+  });
+  ui({ kind: 'say', text: res.summary });
+  logLine('resync_phrase', { byVoice, phase1Ms: Math.round(res.phase1Ms), parity: res.parity });
+  return res;
+}
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (!news && typeof text === 'string' && isShowQueueAsk(text)) { openPanel('memory', 'review'); logLine('review_open', { byVoice }); return running; }
+  if (!news && typeof text === 'string' && isResyncAsk(text, { assistantNames: ['jarvis', lookName(), wakeName(config)] })) {
+    handleResyncAsk({ byVoice }).catch((e) => console.error('resync', e));
+    return running;
+  }
   if (interrupt && busy) interruptQuietly('new request');
   queued++;
   running = running.then(() => prompt(text, image, note, byVoice, news, listenAfter)).catch((e) => console.error('prompt', e))
@@ -3031,7 +3075,7 @@ function panelState() {
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
-    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: config.learnSkills !== false,
+    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: config.learnSkills !== false, ctxLayers: config.ctxLayers === 'on',
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
@@ -3448,6 +3492,7 @@ async function onMenu(id, via) {
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
   else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
+  else if (id === 'ctxlayers') { config.ctxLayers = config.ctxLayers === 'on' ? 'off' : 'on'; liveBlocks.clear(); saveConfig(); menu(); panel(); }
   else if (id === 'morningbrief') { config.morningBrief = !config.morningBrief; saveConfig(); menu(); }
   else if (id === 'brieftodoist' && HANDS_OK) { config.briefTodoist = !config.briefTodoist; saveConfig(); menu(); }
   else if (id === 'focusstop') stopFocus(true);
@@ -4028,13 +4073,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'set_activity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
   else if (m.type === 'agent_stop') {
-    const id = String(m.id ?? '');
-    if (!agents.stop(id)) {
-      const row = agentMonitor.inspectAgent(id);
-      if (row && row.source === 'external' && row.runDir && agentOps.ownsRunDir(row.runDir)) {
-        agentOps.stop(row.id).then(() => agentMonitor.poll({ forceEmit: true })).catch((e) => console.error('agentops stop', e));
-      }
-    }
+    handleAgentStop(m.id, { agents, agentMonitor, agentOps, ui, logLine, onError: (e) => console.error('agentops stop', e) });
   }
   else if (m.type === 'agent_answer') agents.answer(String(m.id), m.allow === true, { trusted: m.trusted === true });
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));

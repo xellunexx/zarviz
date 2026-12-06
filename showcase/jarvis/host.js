@@ -642,9 +642,15 @@
       // The same agents in the main capsule (notch.js): what each one is doing now, with its own Cancel.
       const ag = m.e?.agent;
       if (ag?.id) {
-        if (ag.state === 'working' || ag.state === 'waiting') liveAgents.set(ag.id, ag); else liveAgents.delete(ag.id);
+        if (ag.state === 'working' || ag.state === 'waiting' || ag.state === 'stop_failed') liveAgents.set(ag.id, ag); else liveAgents.delete(ag.id);
         Jarvis.notch?.setAgents?.([...liveAgents.values()]);
       }
+      return;
+    }
+    if (m.kind === 'agent_stop_failed') {
+      Jarvis.agentHome?.onStopFailed?.(m);
+      Jarvis.notch?.onStopFailed?.(m);
+      Jarvis.processCard?.onStopFailed?.(m);
       return;
     }
     if (m.kind === 'activity') { Jarvis.notch?.activity?.(m.e); return; }

@@ -699,6 +699,12 @@
   // The agents strip: one row per background agent still working or waiting, with what it is doing now and its own
   // Cancel. Rows are kept by id and updated in place. They used to be rebuilt on every re-fit (several times a
   // second while a reply streams), which swapped the Cancel button out from under the cursor mid-press.
+  const formatStopFailed = (reason, survivors) => {
+    const pids = Array.isArray(survivors) && survivors.length ? survivors.filter((p) => p != null) : [];
+    const base = String(reason || 'Could not stop process');
+    const needPid = pids.length > 0 && !pids.some((p) => base.includes(String(p)));
+    return `Stop failed: ${base}${needPid ? ` (PID ${pids.join(', ')})` : ''}`;
+  };
   const agentRows = new Map(); // id → { row, name, step, stop }
   const renderAgents = () => {
     const live = st.agents;
@@ -725,8 +731,18 @@
         agentRows.set(a.id, r); changed = true;
       }
       r.name.textContent = `${a.title || 'Agent'} `;
-      r.step.textContent = `· ${a.state === 'waiting' ? 'Waiting for your OK' : (a.step || 'Working')}`;
-      r.row.title = `${a.title || 'Agent'}: ${a.state === 'waiting' ? (a.ask?.question || 'waiting for your OK') : (a.step || 'working')}`;
+      if (a.state === 'stop_failed') {
+        const msg = formatStopFailed(a.reason, a.survivors);
+        r.step.textContent = `· ${msg}`;
+        r.row.title = `${a.title || 'Agent'}: ${msg}`;
+        r.row.dataset.state = 'stop_failed';
+        r.stop.disabled = false;
+        r.stop.textContent = 'Cancel';
+      } else {
+        r.step.textContent = `· ${a.state === 'waiting' ? 'Waiting for your OK' : (a.step || 'Working')}`;
+        r.row.title = `${a.title || 'Agent'}: ${a.state === 'waiting' ? (a.ask?.question || 'waiting for your OK') : (a.step || 'working')}`;
+        r.row.dataset.state = a.state || 'working';
+      }
       r.stop.title = `Cancel ${a.title || 'agent'}`;
     }
     if (changed) agentsEl.replaceChildren(...[...agentRows.values()].map((r) => r.row));
@@ -1703,7 +1719,7 @@
     // when the last one ends, a capsule with nothing else in it folds away.
     setAgents(list) {
       const had = st.agents.length;
-      st.agents = Array.isArray(list) ? list.filter((a) => a && a.id && (a.state === 'working' || a.state === 'waiting')) : [];
+      st.agents = Array.isArray(list) ? list.filter((a) => a && a.id && (a.state === 'working' || a.state === 'waiting' || a.state === 'stop_failed')) : [];
       renderAgents();
       syncControls();
       const n = st.agents.length, idle = !R.notch._busy?.() && !st.prompt && (st.mode == null || st.mode === 'done' || st.mode === 'agents');
@@ -1715,6 +1731,20 @@
         if (!st.text && !st.pinnedText && !st.prompt && !R.notch._busy?.()) linger();
         refit();
       }
+    },
+    onStopFailed(m) {
+      const id = String(m?.id ?? '');
+      if (!id) return;
+      const idx = st.agents.findIndex((a) => String(a.id) === id);
+      if (idx < 0) return;
+      st.agents[idx] = {
+        ...st.agents[idx],
+        state: 'stop_failed',
+        reason: m.error || st.agents[idx].reason || 'Could not stop process',
+        survivors: Array.isArray(m.survivors) ? m.survivors.slice() : (st.agents[idx].survivors ?? []),
+      };
+      renderAgents();
+      if (st.open) refit();
     },
     // Unified agent monitor & notifications state (internal Jarvis + external AgentOps runs):
     // attaches a steady attention/agents affordance directly to the active-screen thought/status bar.

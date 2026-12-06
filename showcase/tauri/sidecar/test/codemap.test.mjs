@@ -401,7 +401,7 @@ test('CM-T25', async () => {
   for (const expected of ['show', 'ask', 'stop', 'thoughts', 'new', 'review_confirm_all', 'voicestudio_check']) {
     assert.ok(ids.has(expected), `real onMenu id "${expected}" must be extracted`);
   }
-  assert.equal(menu.length, 93, 'exact proven onMenu id count (93) must be extracted');
+  assert.equal(menu.length, 94, 'exact proven onMenu id count (94) must be extracted');
 });
 
 test('CM-T26', async () => {
@@ -523,7 +523,7 @@ test('CM-T29', async () => {
   const geminiProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.geminiModel = id.slice(12); saveConfig(); if (tts().id === 'gemini') speech.setModel(config.geminiModel); menu();", 'gemini property access');
   const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === elevenProp.line) || (x.id === 'gemini' && x.line === geminiProp.line));
   assert.deepEqual(falseProps, [], 'property access tts().id === must never count as a menu id');
-  assert.equal(menu.length, 93, 'exact proven onMenu id count without property-access false positives');
+  assert.equal(menu.length, 94, 'exact proven onMenu id count without property-access false positives');
   assert.deepEqual(menu.filter((x) => x.handler !== 'onMenu'), [], 'all remaining menu ids are inside onMenu');
 
   const repo = tempRepo();

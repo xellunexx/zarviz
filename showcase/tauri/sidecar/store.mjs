@@ -2,6 +2,10 @@
 // Writes are atomic (temp file, fsync, rename) and serialised per file, files are private (0600),
 // and a file that fails to parse is kept aside as *.corrupt-<time> instead of being overwritten.
 import { dataPaths, jarvisDir } from './datadir.mjs';
+import {
+  clearFactsFromIndex, isAutoReloadEnabled, removeFactFromIndex,
+  stampChanged, statStamp, syncFactsBatchToIndex, syncFactToIndex,
+} from './memunify.mjs';
 import { canonicalTextKey, unicodeWords } from './textnorm.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
@@ -41,19 +45,26 @@ export function writeJson(file, data, { backup = false } = {}) {
 export const flushWrites = () => Promise.all([...chains.values()]);
 
 /** Reads JSON; missing → null. Unparseable → moved aside, then the .bak is tried. */
-export function readJson(file, { backup = false } = {}) {
+export function readJson(file, { backup = false, onRecover = null } = {}) {
   const tryRead = (f) => JSON.parse(readFileSync(f, 'utf8'));
   try {
     return tryRead(file);
   } catch (e) {
-    if (e.code === 'ENOENT') return backup && existsSync(`${file}.bak`) ? safeBak(file) : null;
+    if (e.code === 'ENOENT') return backup && existsSync(`${file}.bak`) ? safeBak(file, null) : null;
     const aside = `${file}.corrupt-${Date.now()}`;
     try { renameSync(file, aside); } catch {}
     console.error(`[store] ${path.basename(file)} was unreadable; kept it as ${path.basename(aside)}`);
-    return backup ? safeBak(file) : null;
+    return backup ? safeBak(file, aside) : null;
   }
-  function safeBak(f) {
-    try { return tryRead(`${f}.bak`); } catch { return null; }
+  function safeBak(f, aside) {
+    try {
+      const val = tryRead(`${f}.bak`);
+      onRecover?.({ file: f, aside, restoredFromBackup: true, at: Date.now() });
+      return val;
+    } catch {
+      if (aside) onRecover?.({ file: f, aside, restoredFromBackup: false, at: Date.now() });
+      return null;
+    }
   }
 }
 
@@ -241,10 +252,14 @@ function newId(prefix) {
 let memory = null;
 let memoryReadOnly = false; // written by a newer app: leave the file alone rather than downgrade it
 let memoryTrusted = true; // false when memory was there but couldn't be read: sync mustn't take that as everything deleted
-const loadMemory = () => {
-  if (memory) return memory;
+let memoryStamp = null;
+let memoryPendingWrites = 0;
+let memoryRecovery = null;
+
+function readMemoryFromDisk() {
+  let recovered = null;
   const had = existsSync(MEMORY) || existsSync(`${MEMORY}.bak`);
-  const m = readJson(MEMORY, { backup: true });
+  const m = readJson(MEMORY, { backup: true, onRecover: (info) => { recovered = info; } });
   if (typeof m?.version === 'number' && m.version > 1) {
     memoryReadOnly = true;
     console.error(`[store] memory.json is version ${m.version}, newer than this app; not saving memory this run`);
@@ -252,9 +267,50 @@ const loadMemory = () => {
   memory = m?.version === 1 && Array.isArray(m.commitments) ? m : { version: 1, commitments: [] };
   memoryTrusted = memory === m || !had;
   if (!Array.isArray(memory.facts)) memory.facts = []; // added later: older files have no facts yet
+  if (recovered) {
+    memoryRecovery = recovered;
+    // Heal missing memory.json on disk immediately after moving a corrupt file aside and restoring from .bak.
+    if (recovered.restoredFromBackup && recovered.aside && !memoryReadOnly) {
+      saveMemory().catch(() => {});
+    }
+  }
+  memoryStamp = statStamp(MEMORY);
   return memory;
+}
+
+/** Reloads memory.json if it changed on disk (or always when force=true). Returns true if reloaded. */
+export function reloadMemory({ force = false } = {}) {
+  if (!force && (memoryPendingWrites > 0 || !isAutoReloadEnabled())) return false;
+  const next = statStamp(MEMORY);
+  if (!force && memory && !stampChanged(memoryStamp, next)) return false;
+  if (force && memory && !stampChanged(memoryStamp, next) && existsSync(MEMORY)) {
+    // Still probe parseability in case an outside process replaced the file with identical size/mtime.
+    try { JSON.parse(readFileSync(MEMORY, 'utf8')); return false; } catch {}
+  }
+  readMemoryFromDisk();
+  return true;
+}
+
+export const getMemoryRecoveryInfo = () => memoryRecovery;
+
+const loadMemory = () => {
+  if (memory) {
+    if (memoryPendingWrites === 0 && isAutoReloadEnabled()) {
+      const next = statStamp(MEMORY);
+      if (stampChanged(memoryStamp, next)) return readMemoryFromDisk();
+    }
+    return memory;
+  }
+  return readMemoryFromDisk();
 };
-const saveMemory = () => (memoryReadOnly ? Promise.resolve() : writeJson(MEMORY, memory, { backup: true }));
+const saveMemory = () => {
+  if (memoryReadOnly) return Promise.resolve();
+  memoryPendingWrites++;
+  return writeJson(MEMORY, memory, { backup: true }).finally(() => {
+    memoryPendingWrites = Math.max(0, memoryPendingWrites - 1);
+    if (memoryPendingWrites === 0) memoryStamp = statStamp(MEMORY);
+  });
+};
 
 /**
  * Due time → ms, or null for none, or undefined if unreadable. Accepts local times
@@ -484,6 +540,7 @@ export async function applySynced({ commitments, facts }, basis) {
   if (memoryReadOnly || JSON.stringify({ commitments: m.commitments, facts: m.facts }) !== basis) return false;
   m.commitments = commitments; m.facts = facts;
   await saveMemory();
+  syncFactsBatchToIndex(m.facts);
   return true;
 }
 
@@ -491,18 +548,67 @@ export async function applySynced({ commitments, facts }, basis) {
 
 export const listFacts = () => loadMemory().facts.slice();
 
+const MEMORY_TYPES = new Set(['history', 'goal', 'idea', 'preference', 'rule']);
+const cleanMemoryType = (v) => { const t = String(v ?? '').trim().toLowerCase(); return MEMORY_TYPES.has(t) ? t : null; };
+const cleanKeywords = (v) => (Array.isArray(v) ? [...new Set(v.map((k) => String(k ?? '').trim().toLowerCase()).filter(Boolean).map((k) => k.slice(0, 60)))].slice(0, 8) : []);
+const cleanContext = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 400);
+
 /** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up.
  *  rule: pinned operator rule, sent on every turn rather than competing for relevance. */
-export async function addFact(text, { rule = false } = {}) {
+export async function addFact(text, { rule = false, memoryType, keywords, context } = {}) {
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
+  const type = cleanMemoryType(memoryType);
+  const kw = cleanKeywords(keywords);
+  const ctx = cleanContext(context);
+  const isRule = rule === true || type === 'rule';
   const key = canonicalTextKey(t);
   const facts = loadMemory().facts;
   const same = facts.find((f) => canonicalTextKey(f.text) === key);
-  if (same) { same.updatedAt = Date.now(); if (rule) same.rule = true; await saveMemory(); return same; }
-  const f = { id: newId('f'), text: t, createdAt: Date.now(), ...(rule ? { rule: true } : {}) };
+  if (same) {
+    same.updatedAt = Date.now();
+    if (isRule) same.rule = true;
+    if (type) same.memoryType = type;
+    if (kw.length) same.keywords = kw;
+    if (ctx) same.context = ctx;
+    await saveMemory();
+    syncFactToIndex(same);
+    return same;
+  }
+  const f = {
+    id: newId('f'),
+    text: t,
+    createdAt: Date.now(),
+    ...(isRule ? { rule: true } : {}),
+    ...(type ? { memoryType: type } : {}),
+    ...(kw.length ? { keywords: kw } : {}),
+    ...(ctx ? { context: ctx } : {}),
+  };
   facts.push(f);
   await saveMemory();
+  syncFactToIndex(f);
   return f;
+}
+
+/** Hydrates legacy facts lacking metadata from knowledge-index entries without mutating their text. */
+export function hydrateFactsFromKnowledge(facts = [], entries = {}) {
+  if (!entries || typeof entries !== 'object') return facts;
+  return facts.map((f) => {
+    if (!f?.id) return f;
+    const e = entries[`fact:${f.id}`] ?? entries[`memory:${f.id}`];
+    if (!e) return f;
+    const type = cleanMemoryType(f.memoryType) ?? cleanMemoryType(e.memoryType);
+    const kw = Array.isArray(f.keywords) && f.keywords.length ? f.keywords : cleanKeywords(e.keywords);
+    const ctx = cleanContext(f.context) || cleanContext(e.context);
+    const isRule = f.rule === true || type === 'rule';
+    if (type === f.memoryType && (!kw.length || kw === f.keywords) && (!ctx || ctx === f.context) && (!isRule || f.rule === true)) return f;
+    return {
+      ...f,
+      ...(type ? { memoryType: type } : {}),
+      ...(kw.length ? { keywords: kw } : {}),
+      ...(ctx ? { context: ctx } : {}),
+      ...(isRule ? { rule: true } : {}),
+    };
+  });
 }
 
 export const RULE_CAP = 30, RULE_TOKEN_CAP = 2500;
@@ -515,12 +621,12 @@ export function ruleStatus() {
 export async function pinRule(id) {
   const f = loadMemory().facts.find((x) => x.id === id);
   if (!f) return null;
-  f.rule = true; f.updatedAt = Date.now(); await saveMemory(); return f;
+  f.rule = true; f.updatedAt = Date.now(); await saveMemory(); syncFactToIndex(f); return f;
 }
 export async function unpinRule(id) {
   const f = loadMemory().facts.find((x) => x.id === id);
   if (!f) return null;
-  delete f.rule; f.updatedAt = Date.now(); await saveMemory(); return f;
+  delete f.rule; f.updatedAt = Date.now(); await saveMemory(); syncFactToIndex(f); return f;
 }
 
 // Picks which facts go into the prompt: pinned rules always, then the newest few ordinary facts, then the ones
@@ -556,6 +662,7 @@ export async function clearFacts() {
   const n = loadMemory().facts.length;
   memory.facts = [];
   await saveMemory();
+  clearFactsFromIndex();
   return n;
 }
 
@@ -564,6 +671,7 @@ export async function forgetFact(id) {
   if (i < 0) return null;
   const [f] = facts.splice(i, 1);
   await saveMemory();
+  removeFactFromIndex(f.id);
   return f;
 }
 

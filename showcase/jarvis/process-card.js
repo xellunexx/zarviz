@@ -27,20 +27,31 @@
     waiting: 'Needs OK',
     blocked: 'Blocked',
     quota: 'Quota / Limit',
+    stop_failed: 'Stop failed',
     finished: 'Finished',
     failed: 'Failed',
     stopped: 'Stopped',
   };
 
+  const stopFailures = new Map(); // id -> { error, survivors }
+
+  function formatStopFailed(reason, survivors) {
+    const pids = Array.isArray(survivors) && survivors.length ? survivors.filter((p) => p != null) : [];
+    const base = String(reason || 'Could not stop process');
+    const needPid = pids.length > 0 && !pids.some((p) => base.includes(String(p)));
+    return `Stop failed: ${base}${needPid ? ` (PID ${pids.join(', ')})` : ''}`;
+  }
+
   function stateLabel(agent) {
     if (!agent) return 'Unknown';
     if (agent.attentionKind === 'timeout') return 'Timed out';
     if (agent.state === 'stale') return 'Unknown';
+    if (agent.state !== 'stopped' && agent.state !== 'finished' && stopFailures.has(String(agent.id))) return 'Stop failed';
     return STATE_LABELS[agent.state] || String(agent.state || 'Unknown');
   }
 
-  /** Painted red: it failed, or it timed out. */
-  const isRed = (a) => !!a && (a.state === 'failed' || a.attentionKind === 'timeout');
+  /** Painted red: it failed, stop failed, or it timed out. */
+  const isRed = (a) => !!a && (a.state === 'failed' || a.state === 'stop_failed' || a.attentionKind === 'timeout' || (a.state !== 'stopped' && a.state !== 'finished' && stopFailures.has(String(a.id))));
   /** Failed: painted red and over. One that is still running is never failed, whatever its output says. */
   const isFailed = (a) => isRed(a) && !a.active;
 
@@ -71,7 +82,13 @@
     if (a.exitCode != null) chips.push({ text: `exit: ${a.exitCode}` });
     if (a.projectDir) chips.push({ text: String(a.projectDir), title: String(a.projectDir) });
 
+    if (a.state === 'stopped' || a.state === 'finished') stopFailures.delete(String(a.id));
+    const sf = (a.state !== 'stopped' && a.state !== 'finished') ? stopFailures.get(String(a.id)) : null;
+    const isStopFailed = a.state === 'stop_failed' || !!sf;
     const lines = [];
+    if (isStopFailed) {
+      lines.push(formatStopFailed(sf?.error || a.reason || a.evidence || a.latestActivity, sf?.survivors ?? a.survivors));
+    }
     if (a.askQuestion) lines.push(`Question: ${a.askQuestion}`);
     else if (a.evidence && a.evidence !== a.latestActivity) lines.push(`Evidence: ${a.evidence}`);
     if (a.latestActivity) lines.push(`Latest: ${a.latestActivity}`);
@@ -83,7 +100,7 @@
     const all = [];
     if ((a.unreadEventIds?.length ?? 0) > 0) all.push('ack');
     if (a.canAnswer) all.push('allow', 'deny');
-    if (a.canStop) all.push('stop');
+    if (a.canStop || isStopFailed) all.push('stop');
     if (a.canOpenFolder) all.push('folder');
     if (a.source === 'external' && dashboard) all.push('dashboard');
     all.push('copy');
@@ -200,11 +217,31 @@
   // What each container shows now. A card is rebuilt only when what it says changes: a new picture that says the
   // same leaves the page alone, so a click lands on the button it aimed at and selected text stays selected.
   const cards = new WeakMap();
+  const activeContainers = new Set();
 
   function clear(container) {
     const st = cards.get(container);
     if (st) { clearTimeout(st.armTimer); cards.delete(container); }
+    activeContainers.delete(container);
     container.replaceChildren();
+  }
+
+  function onStopFailed(m) {
+    const id = String(m?.id ?? '');
+    if (!id) return;
+    stopFailures.set(id, {
+      error: String(m?.error || 'Could not stop process'),
+      survivors: Array.isArray(m?.survivors) ? m.survivors.slice() : [],
+    });
+    for (const container of [...activeContainers]) {
+      const st = cards.get(container);
+      if (!st) { activeContainers.delete(container); continue; }
+      if (st.id === id) {
+        st.armed = false;
+        st.pressed = true;
+        render(container, st.agent, st.ctx);
+      }
+    }
   }
 
   /**
@@ -219,6 +256,7 @@
       cards.set(container, st);
       container.classList.add('pcard', 'pcard-vars');
     }
+    activeContainers.add(container);
     // Another process: Stop is not armed for it, and its lines box starts folded.
     if (st.id !== String(agent.id)) { st.armed = false; st.wide = false; clearTimeout(st.armTimer); }
     st.id = String(agent.id);
@@ -333,5 +371,5 @@
     showWide();
   }
 
-  Object.assign(R.processCard, { button, render, clear });
+  Object.assign(R.processCard, { button, render, clear, onStopFailed });
 })();

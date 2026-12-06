@@ -4,18 +4,49 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { AGENT_TYPES, RETURNS } from './agents.mjs';
+import { isAutoReloadEnabled, removeJobFromIndex, stampChanged, statStamp, syncJobToIndex } from './memunify.mjs';
 import { DIR, nextOccurrence, parseDue, parseRepeat, readJson, repeatLabel, writeJson } from './store.mjs';
 
 const FILE = path.join(DIR, 'jobs.json');
 
 let jobs = null;
-const load = () => {
-  if (jobs) return jobs;
+let jobsStamp = null;
+let jobsPendingWrites = 0;
+
+function readJobsFromDisk() {
   const j = readJson(FILE, { backup: true });
   jobs = j?.version === 1 && Array.isArray(j.jobs) ? j : { version: 1, jobs: [] };
+  jobsStamp = statStamp(FILE);
   return jobs;
+}
+
+/** Reloads jobs.json if changed on disk (or always when force=true). Returns true if reloaded. */
+export function reloadJobs({ force = false } = {}) {
+  if (!force && (jobsPendingWrites > 0 || !isAutoReloadEnabled())) return false;
+  const next = statStamp(FILE);
+  if (!force && jobs && !stampChanged(jobsStamp, next)) return false;
+  if (force && jobs && !stampChanged(jobsStamp, next)) return false;
+  readJobsFromDisk();
+  return true;
+}
+
+const load = () => {
+  if (jobs) {
+    if (jobsPendingWrites === 0 && isAutoReloadEnabled()) {
+      const next = statStamp(FILE);
+      if (stampChanged(jobsStamp, next)) return readJobsFromDisk();
+    }
+    return jobs;
+  }
+  return readJobsFromDisk();
 };
-const save = () => writeJson(FILE, load(), { backup: true });
+const save = () => {
+  jobsPendingWrites++;
+  return writeJson(FILE, load(), { backup: true }).finally(() => {
+    jobsPendingWrites = Math.max(0, jobsPendingWrites - 1);
+    if (jobsPendingWrites === 0) jobsStamp = statStamp(FILE);
+  });
+};
 const newId = () => { const taken = new Set(load().jobs.map((j) => j.id)); for (;;) { const id = `j${randomBytes(3).toString('hex')}`; if (!taken.has(id)) return id; } };
 const copy = (j) => (j ? { ...j } : null);
 const find = (id) => load().jobs.find((j) => j.id === String(id));
@@ -50,6 +81,7 @@ export async function addJob({ title, brief, type = 'researcher', returns, subag
   const j = { id: newId(), title, brief, type, returns: returns ?? null, subagent: subagent ? String(subagent).slice(0, 40) : null, due: at, repeat: r?.spec ?? null, repeatFrom: r ? at : null, paused: false, createdAt: now, lastRunAt: null, lastAgentId: null, lastError: null, runs: 0 };
   load().jobs.push(j);
   await save();
+  syncJobToIndex(j);
   return copy(j);
 }
 
@@ -76,6 +108,7 @@ export async function updateJob(id, { paused, due, repeat, title, brief, type } 
     if (!j.paused && j.repeat && j.due != null && j.due <= now) j.due = nextOccurrence(parseRepeat(j.repeat).rule, j.repeatFrom ?? j.due, now);
   }
   await save();
+  syncJobToIndex(j);
   return copy(j);
 }
 
@@ -84,6 +117,7 @@ export async function removeJob(id) {
   if (i < 0) return null;
   const [j] = all.splice(i, 1);
   await save();
+  removeJobFromIndex(j.id);
   return j;
 }
 

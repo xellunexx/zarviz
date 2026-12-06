@@ -300,3 +300,41 @@ export function createEmbeddedAgentOps({
     ownsRunDir,
   };
 }
+
+/** Returns null when an agentOps.stop() result succeeded (or was a benign noop), else the error reason to surface. */
+export function stopResultFailed(res) {
+  if (!res || res.ok === false) return String(res?.error || 'The run could not be stopped.');
+  if (res.stopped === false && res.noop !== true) return String(res.reason || res.error || 'The run could not be stopped.');
+  return null;
+}
+
+/** Handles an overlay agent_stop request for internal agents or Jarvis-owned external AgentOps runs, surfacing every failure. */
+export async function handleAgentStop(rawId, { agents, agentMonitor, agentOps, ui, logLine = () => {}, onError = () => {} } = {}) {
+  const id = String(rawId ?? '');
+  if (agents?.stop?.(id)) return { ok: true, internal: true };
+  const row = agentMonitor?.inspectAgent?.(id);
+  if (row && row.source === 'external' && row.runDir && agentOps?.ownsRunDir?.(row.runDir)) {
+    try {
+      const res = await agentOps.stop(row.id);
+      const err = stopResultFailed(res);
+      const survivors = res?.survivorsAlive ?? res?.survivors ?? [];
+      if (err) {
+        logLine('agentops_stop_failed', { id: row.id, error: err, survivors });
+        ui?.({ kind: 'agent_stop_failed', id: row.id, error: err, survivors });
+      }
+      await agentMonitor?.poll?.({ forceEmit: true });
+      return { ok: !err, error: err ?? null, survivors };
+    } catch (e) {
+      const err = String(e?.message ?? e);
+      onError(e);
+      logLine('agentops_stop_failed', { id: row.id, error: err, survivors: [] });
+      ui?.({ kind: 'agent_stop_failed', id: row.id, error: err, survivors: [] });
+      await agentMonitor?.poll?.({ forceEmit: true });
+      return { ok: false, error: err, survivors: [] };
+    }
+  }
+  const err = 'Cannot stop an external session not owned by Jarvis.';
+  logLine('agent_stop_failed', { id, error: err, survivors: [] });
+  ui?.({ kind: 'agent_stop_failed', id, error: err, survivors: [] });
+  return { ok: false, error: err, survivors: [] };
+}

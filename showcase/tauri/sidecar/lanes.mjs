@@ -102,6 +102,7 @@ export function agentView(a, outcome) {
     const quota = classifyQuotaEvidence([String(a.reason ?? '')]);
     return { ...base, end: quota ? { state: 'quota-limited', evidence: `quota=${label(quota.subtype, 40)}`, cls: 'measured' } : { state: 'failed', evidence: 'agent=failed', cls: 'measured' }, endedAt };
   }
+  if (state === 'stop_failed') return { ...base, state: 'blocked', detail: { alive: true, why: 'stop-failed' } };
   // Stopped: by whom is on its record as a code (cut off by Jarvis closing, first). "stopped" alone: not on record.
   return { ...base, end: { state: 'stopped', evidence: a.interrupted ? 'jarvis-closed' : STOPPED_BY[a.stoppedBy] ?? 'stopped', cls: 'measured' }, endedAt };
 }
@@ -113,6 +114,10 @@ export function agentView(a, outcome) {
  *  adopted and never announced. null when the file is not an agent's. */
 export function savedAgentView(a, dir, writtenAt) {
   if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !a.id.trim()) return null;
+  if (a.state === 'stop_failed') {
+    const v = agentView({ ...a, dir, ended: Number.isFinite(a.ended) ? a.ended : Number.isFinite(writtenAt) ? writtenAt : null, ask: null }, 'failed');
+    return { ...v, end: { state: 'failed', evidence: 'agent=stop_failed', cls: 'measured' }, history: true };
+  }
   // A file that still says "working": cut off, and nobody wrote that down. That it stopped is an inference.
   const cut = a.state === 'working' || a.state === 'waiting';
   const v = agentView({ ...a, dir, ended: Number.isFinite(a.ended) ? a.ended : Number.isFinite(writtenAt) ? writtenAt : null, ask: null, ...(cut ? { interrupted: true } : {}) }, cut ? 'stopped' : undefined);

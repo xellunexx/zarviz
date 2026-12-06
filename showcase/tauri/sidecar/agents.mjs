@@ -12,6 +12,7 @@ import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mj
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 import { ACTIONS_WHERE } from './toggles.mjs';
+import { killTreeVerified } from './prockill.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
 export const agentsRoot = jarvisRoot;
@@ -406,7 +407,7 @@ const exists = (p) => fs.promises.stat(p).then(() => true, () => false);
  * config: { model() → what to run on, creds(model) → { apiKey, accountId }, allowActions(), image() → this request's
  * snap or null, open(path), reveal(path) }, safety: { checkRead, checkWrite, checkOpen } from safety.mjs, home.
  */
-export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null, checkEvery = 5000 }) {
+export function createAgents({ fork, ui, config, root, userName = 'The user', runner, safety, home = os.homedir(), log = () => {}, now = () => Date.now(), hooks = null, checkEvery = 5000, killTree = killTreeVerified }) {
   const dirOf = path.join(root, 'Agents'), launchAt = now();
   // The lane registry (lanes.mjs) is told when an agent starts (or is prepared and waits for its Start) and when it
   // ends, at the places where that happens. A hook that fails is logged and never reaches the request: the agent
@@ -419,6 +420,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     workMs: a.workMs + (a.state === 'working' && a.workFrom ? now() - a.workFrom : 0), live: a.state === 'working',
     model: a.model ? { provider: a.model.provider ?? null, model: a.model.model ?? null, route: a.model.route ?? null } : null,
     ask: a.ask ? { question: a.ask.question } : null, reason: a.reason ?? null,
+    survivors: Array.isArray(a.survivors) ? a.survivors.slice() : [],
     result: a.result ? { outcome: a.result.outcome, needs_you: a.result.needs_you, files: a.result.files.map((f) => ({ name: f.name, rel: f.rel, what: f.what, dir: !!f.dir })),
       place: a.result.place ? { kind: a.result.place.kind, name: a.result.place.name } : null } : null,
   });
@@ -670,7 +672,14 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function onMessage(a, p, m) {
     if (!m || typeof m !== 'object') return;
+    if (procs.get(a.id) !== p) return;
     p.beat = now();
+    // Once Stop has failed on this agent, later worker traffic must never overwrite stop_failed back to working/waiting.
+    if (a.state === 'stop_failed') {
+      if (m.t === 'ask' && p.child.connected) { try { p.child.send({ t: 'reply', id: m.id, value: false }); } catch {} }
+      else if (m.t === 'end') p.end = m;
+      return;
+    }
     if (m.t === 'tick') { p.event = now(); a.lastEventAt = p.event; }
     else if (m.t === 'tool') { p.event = now(); a.lastEventAt = p.event; a.tool = GLYPH[m.name] ?? null; update(a); }
     else if (m.t === 'ui' && m.m?.kind === 'hands') {
@@ -711,8 +720,38 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     tell('update', a); saveState(a);
   }
 
+  // Single stop-failure path: emits exactly one agent_stop_failed UI event and one log line per failed Stop attempt.
+  async function recordStopFailed(a, p, v, fallbackPid) {
+    if (p.stopFailedEmitted) return;
+    p.stopFailedEmitted = true;
+    p.stopping = null;
+    p.stopVerify = null;
+    clearTimeout(p.kill);
+    if (p.acting) { p.acting = false; ui({ kind: 'hands', on: false }); }
+    if (a.state === 'working' && a.workFrom) a.workMs += now() - a.workFrom;
+    a.workFrom = null; a.ask = null; a.tool = null;
+    a.state = 'stop_failed';
+    const survivors = Array.isArray(v?.survivors) && v.survivors.length ? v.survivors.slice() : (fallbackPid ? [fallbackPid] : []);
+    a.reason = v?.error || `Could not stop process(es): ${survivors.join(', ')}`;
+    a.survivors = survivors;
+    await saveState(a);
+    ui({ kind: 'agent_stop_failed', id: a.id, error: a.reason, survivors: a.survivors });
+    tell('update', a);
+    log('agent_stop_failed', { id: a.id, error: a.reason, survivors: a.survivors });
+  }
+
   async function finish(a, p, code, signal) {
     if (procs.get(a.id) !== p) return;
+    const activeVerify = p.stopVerify;
+    if (activeVerify) {
+      const v = await activeVerify;
+      if (procs.get(a.id) !== p) return;
+      if (v && !v.ok) {
+        procs.delete(a.id);
+        await recordStopFailed(a, p, v, p.child?.pid);
+        return;
+      }
+    }
     procs.delete(a.id);
     clearTimeout(p.kill);
     // Killed while acting in another app (Stop, a timeout, a crash): its own "done acting" never comes, and until it
@@ -720,7 +759,13 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (p.acting) { p.acting = false; ui({ kind: 'hands', on: false }); }
     if (a.state === 'working' && a.workFrom) a.workMs += now() - a.workFrom;
     a.workFrom = null; a.ask = null; a.ended = now(); a.tool = null;
-    if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state === 'stopped') a.stoppedBy = p.stopping.by; if (a.state !== 'done') a.result = null; if (p.stopping.reason === 'Jarvis closed') a.interrupted = true; }
+    // Late exit after a previous failed Stop (root survived stop, then died on its own): never record as stopped.
+    if (a.state === 'stop_failed' && !p.stopping) {
+      a.state = 'failed';
+      a.result = null;
+      a.survivors = [];
+      a.reason = `${a.reason || 'Stop failed'} (exited later: ${code ?? signal})`;
+    } else if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state === 'stopped') a.stoppedBy = p.stopping.by; if (a.state !== 'done') a.result = null; if (p.stopping.reason === 'Jarvis closed') a.interrupted = true; }
     else if (p.end?.ok && a.result) a.state = 'done';
     else { a.state = 'failed'; a.result = null; a.reason = p.end?.error ? one(p.end.error, 120) : `It crashed (${code ?? signal})`; }
     // A Claude Code run's cost (from its own end report) goes in its report, so the chat can say it.
@@ -769,6 +814,20 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (!a || !p) return false;
     if (p.stopping) return true;
     p.stopping = { state, reason, by };
+    p.stopFailedEmitted = false;
+    const useTree = config.verifiedTreeStop?.() !== false && Number.isInteger(p.child?.pid) && p.child.pid > 0;
+    if (useTree) {
+      const pid = p.child.pid;
+      const verify = Promise.resolve()
+        .then(() => killTree(pid, { timeoutMs: 5000 }))
+        .catch((e) => ({ ok: false, survivors: [pid], error: String(e?.message ?? e) }));
+      p.stopVerify = verify;
+      verify.then((v) => {
+        if (procs.get(a.id) !== p || p.stopVerify !== verify || v?.ok) return;
+        recordStopFailed(a, p, v, pid);
+      });
+      return true;
+    }
     try { p.child.kill('SIGTERM'); } catch {}
     p.kill = setTimeout(() => { try { p.child.kill('SIGKILL'); } catch {} }, LIMITS.killMs);
     return true;

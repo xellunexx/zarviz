@@ -184,11 +184,16 @@ export function createReviewQueue({
     const { item, file } = found;
     try { validateEntry(item.kind, item); } catch (e) { return { ok: false, error: String(e?.message ?? e), item }; }
     let saved;
-    const asRule = item.kind === 'fact' && (rule === true || item.rule === true);
+    const asRule = item.kind === 'fact' && (rule === true || item.rule === true || String(item.memoryType ?? '').toLowerCase() === 'rule');
     if (item.kind === 'skill') saved = await confirmSkill({ name: item.name, description: item.description, steps: item.steps });
     else {
       if (item.replaces) { await removeFact(item.replaces); await removeKnowledgeEntry('fact', item.replaces).catch(() => {}); }
-      saved = await confirmFact(item.text, { rule: asRule });
+      saved = await confirmFact(item.text, {
+        rule: asRule,
+        ...(item.memoryType ? { memoryType: item.memoryType } : {}),
+        ...(Array.isArray(item.keywords) && item.keywords.length ? { keywords: item.keywords } : {}),
+        ...(item.context ? { context: item.context } : {}),
+      });
     }
     const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : saved?.id;
     if (knowledgeId) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));

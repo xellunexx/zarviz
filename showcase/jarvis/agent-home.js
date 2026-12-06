@@ -306,7 +306,13 @@
   const refit = () => { for (const s of shelves) fitNames(s.el); };
   document.fonts?.load('400 11px "Martian Mono"').then(refit, () => {});
   document.fonts?.addEventListener?.('loadingdone', refit);
-  const statusOf = (a) => (a.state === 'waiting' ? 'Waiting for your yes' : a.state === 'failed' ? `Couldn't finish: ${a.reason ?? 'something went wrong'}` : a.step || 'Starting');
+  const formatStopFailed = (reason, survivors) => {
+    const pids = Array.isArray(survivors) && survivors.length ? survivors.filter((p) => p != null) : [];
+    const base = String(reason || 'could not terminate process');
+    const needPid = pids.length > 0 && !pids.some((p) => base.includes(String(p)));
+    return `Stop failed: ${base}${needPid ? ` (PID ${pids.join(', ')})` : ''}`;
+  };
+  const statusOf = (a) => (a.state === 'waiting' ? 'Waiting for your yes' : a.state === 'stop_failed' ? formatStopFailed(a.reason, a.survivors) : a.state === 'failed' ? `Couldn't finish: ${a.reason ?? 'something went wrong'}` : a.step || 'Starting');
   function makeRow(a) {
     const el = mk('li', 'ah-row shut'), inner = mk('div', 'ah-row-in'), line = mk('div', 'ah-line');
     const mini = mk('canvas', 'ah-mini'); mini.setAttribute('aria-hidden', 'true');
@@ -356,16 +362,17 @@
     row.el.dataset.state = a.state;
     row.title.textContent = a.title;
     row.title.title = a.title;
-    if (!row.x.disabled || a.state === 'failed') row.status.textContent = statusOf(a);
+    if (!row.x.disabled || a.state === 'failed' || a.state === 'stop_failed') row.status.textContent = statusOf(a);
     row.status.title = row.status.textContent;
     const failed = a.state === 'failed';
-    if (failed && armed === row) disarm();
+    const stopFailed = a.state === 'stop_failed';
+    if ((failed || stopFailed) && armed === row) disarm();
     row.x.setAttribute('aria-label', armed === row ? `Confirm: stop ${a.title}` : `${failed ? 'Dismiss' : 'Stop'} ${a.title}`);
-    if (failed) row.x.disabled = false;
+    if (failed || stopFailed) row.x.disabled = false;
     const waiting = a.state === 'waiting' && !!a.ask;
     if (waiting) { row.q.textContent = a.ask.question; row.yes.disabled = row.no.disabled = false; }
     row.ask.classList.toggle('open', waiting);
-    const pose = failed ? 'fail' : waiting ? 'wait' : 'work';
+    const pose = (failed || stopFailed) ? 'fail' : waiting ? 'wait' : 'work';
     if (pose !== row.pose && row.pose !== 'done' && row.pose !== 'stop') { row.pose = pose; row.poseAt = now(); }
     countLine();
     if (openId === row.id) paintCard(row);
@@ -389,7 +396,7 @@
   document.addEventListener('pointerdown', (e) => { if (armed && !e.target.closest?.('.ah-x[aria-pressed="true"]')) disarm(); }, true);
   function countLine() {
     const all = [...rows.values()].filter((r) => !r.leaving).map((r) => r.agent.state);
-    const w = all.filter((s) => s === 'working').length, q = all.filter((s) => s === 'waiting').length, f = all.filter((s) => s === 'failed').length;
+    const w = all.filter((s) => s === 'working').length, q = all.filter((s) => s === 'waiting').length, f = all.filter((s) => s === 'failed' || s === 'stop_failed').length;
     const left = [...rows.values()].filter((r) => r.leaving), d = left.filter((r) => r.pose === 'done').length, x = left.length - d;
     count.textContent = [w && `${w} working`, q && `${q} waiting`, f && `${f} failed`].filter(Boolean).join(' · ')
       || [d && `${d} done`, x && `${x} stopped`].filter(Boolean).join(' · ');
@@ -636,6 +643,23 @@
     },
     hatch(at) { mount(); startHatch(at); },
     hatchOff: endHatch,
+    onStopFailed(m) {
+      if (!m?.id) return;
+      mount();
+      const row = rows.get(String(m.id));
+      if (!row || row.leaving) return;
+      if (armed === row) disarm();
+      row.agent = {
+        ...row.agent,
+        state: 'stop_failed',
+        reason: m.error || row.agent.reason || 'Could not stop process',
+        survivors: Array.isArray(m.survivors) ? m.survivors.slice() : (row.agent.survivors ?? []),
+      };
+      row.x.disabled = false;
+      paint(row);
+      showHome();
+      wake();
+    },
     event(e, { from = null } = {}) {
       mount();
       const a = e.agent;

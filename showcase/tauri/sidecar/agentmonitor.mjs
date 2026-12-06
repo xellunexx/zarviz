@@ -732,6 +732,18 @@ export function normalizeInternalAgent(a, { now = Date.now() } = {}) {
     }
     latestActivity = reason;
     evidence = reason;
+  } else if (rawState === 'stop_failed') {
+    active = true;
+    state = 'stop_failed';
+    needsAttention = true;
+    attentionKind = 'failed';
+    attentionSeverity = SEVERITY_FOR.failed;
+    const pids = Array.isArray(a.survivors) && a.survivors.length ? ` (PID ${a.survivors.join(', ')})` : '';
+    const baseMsg = String(a.reason || 'Stop failed');
+    const msg = oneLine(pids && !baseMsg.includes(String(a.survivors[0])) ? `${baseMsg}${pids}` : baseMsg, 180);
+    latestActivity = msg;
+    evidence = msg;
+    dedupeDetail = `stop_failed:${evidenceFingerprint(msg)}`;
   } else {
     active = false;
     state = 'stopped';
@@ -764,7 +776,8 @@ export function normalizeInternalAgent(a, { now = Date.now() } = {}) {
     latestActivity,
     evidence,
     stdoutTail: a.result?.report ? meaningfulLines(a.result.report, 8) : [],
-    stderrTail: rawState === 'failed' && a.reason ? [String(a.reason)] : [],
+    stderrTail: (rawState === 'failed' || rawState === 'stop_failed') && a.reason ? [String(a.reason)] : [],
+    survivors: Array.isArray(a.survivors) ? a.survivors.slice() : [],
     stdoutBytes: 0,
     stderrBytes: 0,
     hasDoneMarker: rawState === 'done',
@@ -848,7 +861,7 @@ function eventSummaryFor(agent) {
   }
 }
 
-const STATE_PRIORITY = { blocked: 0, waiting: 0, quota: 1, failed: 3, running: 4, finished: 5, stopped: 6 };
+const STATE_PRIORITY = { blocked: 0, waiting: 0, stop_failed: 0, quota: 1, failed: 3, running: 4, finished: 5, stopped: 6 };
 
 function sortAgents(list) {
   return [...list].sort((a, b) => {

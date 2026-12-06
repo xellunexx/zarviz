@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { redactKeys } from './diagnostics.mjs';
+import { removeSkillFromIndex, syncSkillToIndex } from './memunify.mjs';
 import { BLOCK, checkFetch, checkRead, checkSkill } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
 
@@ -128,7 +129,9 @@ export async function saveSkill({ name, description, steps }) {
   const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
   await fs.writeFile(tmp, skillText({ name: oneLine(name, 60), description: desc, steps: body }), { mode: 0o600 });
   await fs.rename(tmp, file);
-  return { slug, name: oneLine(name, 60), description: desc, path: file, created: !had };
+  const saved = { slug, name: oneLine(name, 60), description: desc, path: file, created: !had };
+  syncSkillToIndex(saved);
+  return saved;
 }
 
 /** Deletes a skill's folder; the skill it was, or null. */
@@ -137,6 +140,7 @@ export async function deleteSkill(name) {
   if (!s) return null;
   if (s.readonly) throw new Error(`${s.slug} is a skill from your second brain folder, so it can't be removed here; change it in ${path.dirname(s.path)}.`);
   await fs.rm(path.dirname(s.path), { recursive: true, force: true });
+  removeSkillFromIndex(s.slug);
   return s;
 }
 
@@ -293,7 +297,10 @@ export async function installSkill(sk) {
     if (had) await fs.rm(dest, { recursive: true, force: true });
     await fs.rename(tmp, dest);
   } catch (e) { await fs.rm(tmp, { recursive: true, force: true }); throw e; }
-  return { slug, path: fileOf(slug), created: !had };
+  const installed = { slug, path: fileOf(slug), created: !had };
+  const parsed = readSkill(slug);
+  syncSkillToIndex(parsed ?? { slug, name: sk.name || slug, description: sk.description || sk.name || slug, path: installed.path });
+  return installed;
 }
 
 // A skill's folder: the user's own, or the second brain's one (by folder name or slug), as readSkill finds it.
