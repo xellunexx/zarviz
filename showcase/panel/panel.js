@@ -503,7 +503,13 @@
               armed('Deny', 'Confirm', `reviewdeny:${x.id}`, `review_deny:${x.id}`, `Deny: ${x.name}`),
             ]));
     }, { label: 'Review queue', empty: 'Nothing waiting. Automatic learning puts candidates here, never straight into memory or skills.' });
-    return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-review' }, box),
+    const batches = Array.isArray(state.migrationBatches) ? state.migrationBatches.filter((b) => b.count > 0) : [];
+    const batchBar = batches.length
+      ? el('div', { className: 'group', id: 'migration-batches' },
+        el('p', { className: 'usage', textContent: 'Staged migration batches (queue one batch at a time for review; nothing writes until confirmed):' }),
+        el('span', { className: 'row-btns' }, ...batches.map((b) => btn(`Queue ${b.title} (${b.count})`, () => send({ type: 'migrate_batch', batch: b.batch }), { k: `migrate_batch:${b.batch}` }))))
+      : null;
+    return [batchBar, el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-review' }, box),
       foot(list.length ? el('span', { className: 'row-btns' }, btn('Confirm all', () => act('review_confirm_all'), { k: 'review_confirm_all' }), btn('Deny all', () => act('review_deny_all'), { k: 'review_deny_all', kind: 'danger' })) : null, nav)];
   }
   // ---------------------------------------------------------------- Abilities

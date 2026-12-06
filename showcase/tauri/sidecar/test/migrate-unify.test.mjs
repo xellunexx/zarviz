@@ -4,15 +4,18 @@
 // + optional Pass B (explicitly tagged "PROPOSAL (model, non-deterministic)"), emits all 4 D5 category batches
 // with per-item override slots, and verifies zero writes outside the staging output directory.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 
 const baseHome = process.env.HOME || process.env.USERPROFILE || os.tmpdir();
 const workRoot = fs.mkdtempSync(path.join(baseHome, 'jarvis-s10-fixture-'));
@@ -142,6 +145,81 @@ try {
   assert.equal(ambigStaged.sourceMethod, 'model-proposal', 'C03: Pass B sourceMethod is model-proposal');
   assert.equal(ambigStaged.tag, 'PROPOSAL (model, non-deterministic)', 'C03: Pass B explicitly tagged PROPOSAL (model, non-deterministic)');
   assert.ok(ambigStaged.rationale && ambigStaged.override !== undefined, 'C03/D5: carries rationale and per-item override slot');
+
+  // 4. S10-W1 (Devin F2): Production sidekick.mjs wires loadMigrationBatches(stagingDir) -> enqueues one batch
+  //    at a time into reviewQueue as confirm cards with ZERO writes to live memory.json until operator confirms.
+  {
+    const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s10-sk-')));
+    try {
+      const skDataRoot = path.join(skHome, 'data');
+      const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+      fs.mkdirSync(skDataDir, { recursive: true });
+      const liveMemPath = path.join(skDataDir, 'memory.json');
+      const liveMemRaw = JSON.stringify({ version: 1, commitments: [], facts: [] }, null, 2);
+      fs.writeFileSync(liveMemPath, liveMemRaw, 'utf8');
+      fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({
+        onboarded: true,
+        introDone: true,
+        migrationStagingDir: outDir,
+      }), 'utf8');
+
+      const env = { ...process.env, HOME: skHome, USERPROFILE: skHome, JARVIS_DATA_DIR: skDataRoot, JARVIS_NO_UPDATE_CHECK: '1', JARVIS_DEVIN: path.join(skHome, 'no-devin.cmd') };
+      for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+      const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const uiMsgs = [];
+      const panelStates = [];
+      let stderr = '';
+      child.stderr.on('data', (d) => { stderr += d; });
+      createInterface({ input: child.stdout }).on('line', (line) => {
+        try {
+          const msg = JSON.parse(line);
+          if (msg?.type === 'ui' && msg.msg) uiMsgs.push(msg.msg);
+          if (msg?.type === 'panel' && msg?.msg?.kind === 'state' && msg.msg.state) panelStates.push(msg.msg.state);
+        } catch {}
+      });
+      const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+      const waitFor = async (pred, label, ms = 6000) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          const hit = pred();
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.fail(`S10-W1: timed out waiting for ${label}\nuiMsgs=${JSON.stringify(uiMsgs.slice(-6))}\nstderr=${stderr.slice(-800)}`);
+      };
+
+      try {
+        send({ type: 'ui_ready' });
+        await new Promise((r) => setTimeout(r, 250));
+        // Enqueue Batch 1 (Rules/Identity) through the live sidekick production path!
+        send({ type: 'migrate_batch', stagingDir: outDir, batch: 1 });
+        const say = await waitFor(
+          () => uiMsgs.find((m) => m.kind === 'say' && typeof m.text === 'string' && /migration batch 1/i.test(m.text)),
+          'migration batch 1 queued say message',
+        );
+        assert.match(say.text, /confirm card/i, 'S10-W1: tells operator confirm cards are queued');
+
+        send({ type: 'panel_open' });
+        const st = await waitFor(
+          () => panelStates.find((s) => Array.isArray(s.reviewQueue) && s.reviewQueue.length >= 2),
+          'panel state with queued batch 1 confirm cards',
+        );
+        assert.ok(st.reviewQueue.some((c) => c.name.includes('Always verify every test')), 'S10-W1: Batch 1 rule item queued as confirm card');
+        assert.ok(st.reviewQueue.some((c) => c.name.includes('called Xel')), 'S10-W1: Batch 1 identity item queued as confirm card');
+        assert.ok(!st.reviewQueue.some((c) => c.name.includes('neon desk lamp')), 'S10-W1: Batch 3 items NOT queued when only Batch 1 requested');
+
+        // ZERO writes to live memory.json before operator confirms!
+        assert.equal(fs.readFileSync(liveMemPath, 'utf8'), liveMemRaw, 'S10-W1: live memory.json MUST remain byte-identical before confirm');
+      } finally {
+        child.stdin.end();
+        child.kill();
+        await new Promise((r) => child.once('exit', r));
+      }
+    } finally {
+      fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+    }
+    console.log('S10-W1 pass: live sidekick.mjs loads migration batch 1 via loadMigrationBatches -> confirm cards with 0 live memory writes');
+  }
 
   console.log('AC5/S10 pass: 4 D5 batches + byte-identical backups + Pass A/Pass B tags + zero live store writes verified');
 } finally {

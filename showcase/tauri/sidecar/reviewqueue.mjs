@@ -457,3 +457,74 @@ export function loadMigrationBatches(stagingDir) {
   const manifest = readJson(path.join(String(stagingDir ?? ''), 'manifest.json'));
   return { manifest, batches };
 }
+
+/**
+ * S10 (D5 / Devin F2): Enqueues ONE staged migration category batch (1..4) as confirm cards into `queue`
+ * with per-item override support. Never writes to live memory.json or Skills/ until Xel confirms each card.
+ */
+export async function enqueueMigrationBatch({ stagingDir, batch = 1, queue = reviewQueue, overrides = {} } = {}) {
+  const batchNum = Math.max(1, Math.min(4, Number(batch) || 1));
+  const { manifest, batches } = loadMigrationBatches(stagingDir);
+  const picked = batches.find((b) => Number(b?.batch) === batchNum) ?? batches[batchNum - 1] ?? null;
+  if (!picked || !Array.isArray(picked.items)) {
+    return { ok: false, error: `Migration batch ${batchNum} not found in ${stagingDir}`, batch: batchNum, queued: 0, skipped: 0, total: 0 };
+  }
+  let queued = 0;
+  let skipped = 0;
+  const queuedIds = [];
+  for (const item of picked.items) {
+    const ov = (overrides && typeof overrides === 'object' ? overrides[item.id] : null) ?? null;
+    const selected = ov?.selected ?? item?.override?.selected ?? true;
+    if (selected === false || ov?.action === 'skip') {
+      skipped++;
+      continue;
+    }
+    const prop = item?.proposed ?? {};
+    const qKind = item.kind === 'skill' ? 'skill' : 'fact';
+    const kw = Array.isArray(ov?.keywords) && ov.keywords.length
+      ? ov.keywords
+      : (Array.isArray(prop.keywords) && prop.keywords.length ? prop.keywords : [item.category || 'migration']);
+    const candidate = qKind === 'skill'
+      ? {
+        name: prop.name || item.id,
+        description: prop.description || item.originalText,
+        steps: prop.steps || item.originalText,
+        keywords: kw,
+        paths: [prop.slug || item.id],
+        project: prop.name || item.id,
+        howToSummary: prop.context || prop.description || item.originalText,
+        context: prop.context || item.originalText,
+      }
+      : {
+        text: item.originalText,
+        keywords: kw,
+        memoryType: ov?.memoryType || prop.memoryType || (prop.rule ? 'rule' : 'history'),
+        context: prop.context || item.rationale || item.originalText,
+        ...(ov?.rule === true || prop.rule === true ? { rule: true } : {}),
+        ...(prop.confidence ? { confidence: prop.confidence } : {}),
+        ...(prop.expiresAt != null ? { expiresAt: prop.expiresAt } : {}),
+        ...(typeof prop.duplicateOf === 'string' ? { replaces: prop.duplicateOf } : {}),
+      };
+    const res = await queue.queue(qKind, candidate, {
+      source: `migration:batch-${batchNum}`,
+      why: `${picked.title} (${item.sourceMethod || item.tag || 'staged'})`,
+      allowIncomplete: true,
+    });
+    if (res?.status === 'queued' && res.item?.id) {
+      queued++;
+      queuedIds.push(res.item.id);
+    } else {
+      skipped++;
+    }
+  }
+  return {
+    ok: true,
+    batch: batchNum,
+    title: picked.title || `Batch ${batchNum}`,
+    total: picked.items.length,
+    queued,
+    skipped,
+    queuedIds,
+    manifest: manifest ?? null,
+  };
+}

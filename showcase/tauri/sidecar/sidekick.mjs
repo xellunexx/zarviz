@@ -39,7 +39,7 @@ import {
   addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listAllFacts, listCommitments, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
   ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
-import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
+import { enqueueMigrationBatch, filterReviewableTurns, isShowQueueAsk, loadMigrationBatches, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
 import { createConfigReloader, isResyncAsk, prepareTurnParity, readCanonEntries, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, assembleDeepRecall, assembleWorking, composeMemorySections, markIdentityFacts } from './ctxlayers.mjs';
@@ -1673,8 +1673,26 @@ async function handleResyncAsk({ byVoice = false } = {}) {
   logLine('resync_phrase', { byVoice, phase1Ms: Math.round(res.phase1Ms), parity: res.parity, disputed: res.reconciliation?.visibleDisputed?.length ?? 0 });
   return res;
 }
+async function handleMigrationBatch({ stagingDir = null, batch = 1, overrides = {} } = {}) {
+  const dir = stagingDir || config.migrationStagingDir || path.join(DATA_DIR, 'migration-staging');
+  const res = await enqueueMigrationBatch({ stagingDir: dir, batch, queue: reviewQueue, overrides });
+  logLine('migration_batch_queued', { batch: res.batch, ok: res.ok, queued: res.queued, skipped: res.skipped, total: res.total });
+  if (!res.ok) {
+    ui({ kind: 'say', text: res.error || `No staged migration batch ${batch} found.` });
+    return res;
+  }
+  panel();
+  openPanel('memory', 'review');
+  ui({ kind: 'say', text: `Queued migration batch ${res.batch} (${res.title}): ${res.queued} confirm card(s) ready for review (${res.skipped} skipped). Nothing was written to live memory yet.` });
+  return res;
+}
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {
   if (!news && typeof text === 'string' && isShowQueueAsk(text)) { openPanel('memory', 'review'); logLine('review_open', { byVoice }); return running; }
+  const migMatch = !news && typeof text === 'string' ? text.trim().match(/^(?:import|queue|load)\s+migration\s+batch\s+([1-4])$/i) : null;
+  if (migMatch) {
+    handleMigrationBatch({ batch: Number(migMatch[1]) }).catch((e) => console.error('migration_batch', e));
+    return running;
+  }
   if (!news && typeof text === 'string' && isResyncAsk(text, { assistantNames: ['jarvis', lookName(), wakeName(config)] })) {
     handleResyncAsk({ byVoice }).catch((e) => console.error('resync', e));
     return running;
@@ -3187,6 +3205,11 @@ function panelState() {
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true, confidence: f.confidence ?? null })),
     rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text, confidence: f.confidence ?? null })), ruleStatus: ruleStatus(),
     reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why, confidence: x.confidence ?? null, conflicts: x.conflicts ?? null, conflictReason: x.conflictReason ?? null, possibleDuplicate: x.possibleDuplicate ?? null })),
+    migrationBatches: (() => {
+      const dir = config.migrationStagingDir || path.join(DATA_DIR, 'migration-staging');
+      const { batches } = loadMigrationBatches(dir);
+      return batches.map((b) => ({ batch: b.batch, title: b.title, count: Array.isArray(b.items) ? b.items.length : 0 }));
+    })(),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
@@ -4218,6 +4241,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Running-agents monitor & notification lane: ack alerts, refresh, and safely open HTML dashboard or run folder.
   else if (m.type === 'agent_monitor_ack') {
     agentMonitor.acknowledge({ id: m.id ? String(m.id) : null, agentId: m.agentId ? String(m.agentId) : null, all: m.all === true });
+  } else if (m.type === 'migrate_batch') {
+    handleMigrationBatch({ stagingDir: m.stagingDir ? String(m.stagingDir) : null, batch: Number(m.batch || 1), overrides: m.overrides && typeof m.overrides === 'object' ? m.overrides : {} }).catch((e) => console.error('migrate_batch', e));
   } else if (m.type === 'agent_monitor_refresh') {
     agentMonitor.poll({ forceEmit: true });
   } else if (m.type === 'agent_monitor_open') {
