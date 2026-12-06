@@ -6,10 +6,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DIR, readJson, writeJson } from './store.mjs';
 import { listSkills, readSkill, saveSkill, slugOf } from './skills.mjs';
-import { addFact, forgetFact, listFacts } from './store.mjs';
+import { addFact, forgetFact, listFacts, setFactConfidence, supersedeFact } from './store.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry, validateEntry } from './knowledge.mjs';
 import { routeCapture } from './memunify.mjs';
-import { normalizeWordsText, unicodeWords } from './textnorm.mjs';
+import { canonicalTextKey, normalizeWordsText, unicodeWords } from './textnorm.mjs';
 
 export const PENDING_DIR = path.join(DIR, 'pending');
 const KINDS = new Set(['skill', 'fact']);
@@ -27,6 +27,140 @@ const legacyTombstoneCompatible = (s) => {
   }
   return letters.length === 0 || accentedLatin / letters.length <= 0.1;
 };
+const STOP_GENERIC = new Set(
+  'the a an and or but to of in on at for with is are was were be it this that my me i you your his her its our their what how when where why can do does just like about from have has had will would should could not no yes so if then than'.split(' '),
+);
+
+function contentWordSet(text) {
+  const filtered = new Set([...unicodeWords(String(text ?? ''), { stop: STOP_GENERIC })].filter((w) => w.length >= 3));
+  if (filtered.size >= 3) return filtered;
+  return new Set([...unicodeWords(String(text ?? ''))]);
+}
+
+/** C01 Calibrated Dedupe scoring: exact block + Jaccard >= 0.80 block + calibrated warn band. */
+export function scoreDedupe(a, b, { kind = 'fact' } = {}) {
+  const keyA = canonicalTextKey(a);
+  const keyB = canonicalTextKey(b);
+  const A = contentWordSet(a);
+  const B = contentWordSet(b);
+  if (!A.size || !B.size) {
+    const exact = Boolean(keyA && keyA === keyB);
+    return { shared: 0, overlap: exact ? 1 : 0, jaccard: exact ? 1 : 0, decision: exact ? 'block' : 'allow' };
+  }
+  let shared = 0;
+  for (const w of A) if (B.has(w)) shared++;
+  const overlap = shared / Math.min(A.size, B.size);
+  const union = A.size + B.size - shared;
+  const jaccard = union ? shared / union : 0;
+
+  if (keyA && keyA === keyB) return { shared, overlap: 1, jaccard: 1, decision: 'block' };
+  if (kind === 'skill') {
+    if (jaccard >= 0.80) return { shared, overlap, jaccard, decision: 'block' };
+    if (shared >= 3 && overlap >= 0.65 && jaccard >= 0.50) return { shared, overlap, jaccard, decision: 'warn' };
+    return { shared, overlap, jaccard, decision: 'allow' };
+  }
+  if (kind === 'job') {
+    if (overlap >= 0.70) return { shared, overlap, jaccard, decision: 'warn' };
+    return { shared, overlap, jaccard, decision: 'allow' };
+  }
+  if (jaccard >= 0.80) return { shared, overlap, jaccard, decision: 'block' };
+  if (shared >= 3 && overlap >= 0.60 && jaccard >= 0.45) return { shared, overlap, jaccard, decision: 'warn' };
+  return { shared, overlap, jaccard, decision: 'allow' };
+}
+
+const DEFAULT_POS_POLARITY = ['always', 'must', 'enable', 'enabled', 'allow', 'allowed', 'keep', 'use', 'run'];
+const DEFAULT_NEG_POLARITY = ['never', "don't", 'do not', 'disable', 'disabled', 'forbid', 'forbidden', 'stop', 'remove', 'no longer', 'gone'];
+const ANCHOR_VALUE_RE = /\b(port|timeout|limit|cap|version|hours?|hrs?|minutes?|mins?|days?|seconds?|secs?|mb|gb|kb)\s*(?:is|at|=|:|to|of)?\s*(\d+(?:\.\d+)?)\b|\b(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|days?|seconds?|secs?|mb|gb|kb)\b/gi;
+
+function extractPolarity(text, extraPairs = []) {
+  const lower = String(text ?? '').normalize('NFKC').toLowerCase();
+  const posList = [...DEFAULT_POS_POLARITY, ...extraPairs.map((p) => String(p?.[0] ?? '').toLowerCase()).filter(Boolean)];
+  const negList = [...DEFAULT_NEG_POLARITY, ...extraPairs.map((p) => String(p?.[1] ?? '').toLowerCase()).filter(Boolean)];
+  const hasToken = (list) => list.some((tok) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\p{L}\\p{N}])`, 'u').test(lower));
+  const pos = hasToken(posList);
+  const neg = hasToken(negList);
+  let stripped = lower;
+  for (const tok of [...posList, ...negList]) {
+    stripped = stripped.replace(new RegExp(`(?:^|[^\\p{L}\\p{N}])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\p{L}\\p{N}])`, 'gu'), ' ');
+  }
+  return { pos, neg, stripped };
+}
+
+function extractAnchorValues(text) {
+  const map = new Map();
+  const s = String(text ?? '');
+  for (const m of s.matchAll(ANCHOR_VALUE_RE)) {
+    const unit = (m[1] || m[4] || '').toLowerCase().replace(/s$/, '');
+    const val = m[2] || m[3] || '';
+    if (unit && val) map.set(unit, val);
+  }
+  return map;
+}
+
+/** C02 Stage-1 Deterministic Contradiction Detector (polarity opposition + anchor value mismatch). */
+export function detectContradictions(candidate, existingFacts = [], { extraPolarityPairs = [] } = {}) {
+  const candText = String(candidate?.text ?? '').trim();
+  if (!candText) return null;
+  const candKw = new Set((Array.isArray(candidate?.keywords) ? candidate.keywords : []).map((k) => String(k).toLowerCase()));
+  const candPol = extractPolarity(candText, extraPolarityPairs);
+  const candAnchors = extractAnchorValues(candText);
+
+  const conflictIds = [];
+  const conflicts = [];
+  let reason = null;
+
+  for (const f of Array.isArray(existingFacts) ? existingFacts : []) {
+    if (!f?.id || f.confidence === 'replaced') continue;
+    const fKw = new Set((Array.isArray(f.keywords) ? f.keywords : []).map((k) => String(k).toLowerCase()));
+    let sharedKw = false;
+    for (const k of candKw) if (fKw.has(k)) { sharedKw = true; break; }
+    const baseScore = scoreDedupe(candText, f.text);
+    if (!sharedKw && !(baseScore.shared >= 2 && baseScore.overlap >= 0.45)) continue;
+
+    // (a) Polarity opposition
+    const fPol = extractPolarity(f.text, extraPolarityPairs);
+    const strippedScore = scoreDedupe(candPol.stripped, fPol.stripped);
+    const oppositePolarity = (candPol.pos && fPol.neg && !candPol.neg) || (candPol.neg && fPol.pos && !fPol.neg);
+    if (oppositePolarity && strippedScore.overlap >= 0.45 && strippedScore.shared >= 2) {
+      conflictIds.push(f.id);
+      conflicts.push({ id: f.id, text: f.text, reason: 'polarity' });
+      reason ??= 'polarity';
+      continue;
+    }
+
+    // (b) Value mismatch on shared anchor token (e.g. port 7200 vs 7300, 6 hours vs 24 hours)
+    const fAnchors = extractAnchorValues(f.text);
+    let valueMismatch = false;
+    for (const [unit, val] of candAnchors.entries()) {
+      if (fAnchors.has(unit) && fAnchors.get(unit) !== val) {
+        valueMismatch = true;
+        break;
+      }
+    }
+    if (valueMismatch && baseScore.overlap >= 0.45 && baseScore.shared >= 2) {
+      conflictIds.push(f.id);
+      conflicts.push({ id: f.id, text: f.text, reason: 'value_mismatch' });
+      reason ??= 'value_mismatch';
+    }
+  }
+
+  // Merge Stage-2 LLM contradicts[] hints if present and valid.
+  if (Array.isArray(candidate?.contradicts)) {
+    const byId = new Map((existingFacts ?? []).map((f) => [f.id, f]));
+    for (const cid of candidate.contradicts) {
+      const f = byId.get(cid);
+      if (f && f.confidence !== 'replaced' && !conflictIds.includes(f.id)) {
+        conflictIds.push(f.id);
+        conflicts.push({ id: f.id, text: f.text, reason: 'model_contradiction' });
+        reason ??= 'model_contradiction';
+      }
+    }
+  }
+
+  if (!conflictIds.length) return null;
+  return { conflictIds, conflicts, reason, confidence: 'disputed' };
+}
+
 const words = (s) => unicodeWords(s);
 const similarity = (a, b) => {
   const A = words(a), B = words(b);
@@ -92,6 +226,9 @@ export function createReviewQueue({
   confirmSkill = saveSkill,
   confirmFact = addFact,
   removeFact = forgetFact,
+  supersedeOldFact = supersedeFact,
+  markFactConfidence = setFactConfidence,
+  confidenceEnabled = () => true,
   log = reviewLog,
   now = () => Date.now(),
 } = {}) {
@@ -123,24 +260,34 @@ export function createReviewQueue({
   }
   const duplicateOf = (kind, candidate) => {
     const mine = kind === 'skill' ? skillText(candidate) : factText(candidate);
-    const near = (other) => norm(mine) === norm(other) || similarity(mine, other) >= 0.72;
+    const nearSkill = (other) => norm(mine) === norm(other) || similarity(mine, other) >= 0.72;
     if (kind === 'skill') {
       const slug = slugOf(candidate.name);
       const same = slug ? existingSkills().find((s) => s.slug === slug) : null;
       if (same) {
-        // Same name is how a skill is rewritten, not automatically a duplicate. It is a duplicate only when the
-        // rewrite carries substantially the same content as the skill already trusted.
         const current = readExistingSkill(same.slug ?? same.name);
         const currentText = current ? `${current.name}\n${current.description}\n${current.steps}` : `${same.name}\n${same.description}`;
-        if (norm(mine) === norm(currentText)) return { where: 'skill', name: candidate.name };
+        if (norm(mine) === norm(currentText)) return { block: true, where: 'skill', name: candidate.name };
       } else {
-        for (const s of existingSkills()) if (near(`${s.name}\n${s.description}`)) return { where: 'skill', name: s.name };
+        for (const s of existingSkills()) if (nearSkill(`${s.name}\n${s.description}`)) return { block: true, where: 'skill', name: s.name };
       }
-    } else {
-      for (const f of existingFacts()) if (near(f.text)) return { where: 'fact', name: f.text };
+      for (const q of list()) if (q.kind === kind && nearSkill(skillText(q))) return { block: true, where: 'queue', name: labelOf(q) };
+      return null;
     }
-    for (const q of list()) if (q.kind === kind && near(kind === 'skill' ? skillText(q) : factText(q))) return { where: 'queue', name: labelOf(q) };
-    return null;
+    // Facts use C01 calibrated dedupe: block exact or jaccard >= 0.80; warn possible duplicate in [0.45..0.80) with overlap >= 0.60 & >= 3 shared.
+    let warnMatch = null;
+    for (const f of existingFacts()) {
+      if (f.confidence === 'replaced') continue;
+      const sc = scoreDedupe(mine, f.text, { kind: 'fact' });
+      if (sc.decision === 'block') return { block: true, where: 'fact', id: f.id, name: f.text, score: sc };
+      if (sc.decision === 'warn' && !warnMatch) warnMatch = { block: false, where: 'fact', id: f.id, text: f.text, name: f.text, score: sc };
+    }
+    for (const q of list()) {
+      if (q.kind !== 'fact') continue;
+      const sc = scoreDedupe(mine, factText(q), { kind: 'fact' });
+      if (sc.decision === 'block') return { block: true, where: 'queue', id: q.id, name: labelOf(q), score: sc };
+    }
+    return warnMatch;
   };
   async function queue(kind, candidate, meta = {}) {
     if (!KINDS.has(kind)) throw new Error(`unknown review kind ${kind}`);
@@ -181,12 +328,30 @@ export function createReviewQueue({
       log('review_denied_repeat', { kind, name: labelOf(clean), via, at: new Date(now()).toISOString() });
       return { status: 'denied', denied: true };
     }
-    const dupe = duplicateOf(kind, clean);
-    if (dupe) {
+    // C02 Contradiction detection runs BEFORE C01 block so opposing facts ("always X" vs "never X", port 7200 vs 7300)
+    // are ALWAYS surfaced as a side-by-side disputed clash card, never silently dropped as duplicates.
+    const clash = (kind === 'fact' && confidenceEnabled())
+      ? detectContradictions({ ...clean, contradicts: candidate.contradicts }, existingFacts())
+      : null;
+
+    const dupe = clash ? null : duplicateOf(kind, clean);
+    if (dupe?.block) {
       log('review_duplicate', { kind, name: labelOf(clean), matched: dupe.name, where: dupe.where, at: new Date(now()).toISOString() });
       return { status: 'duplicate', duplicate: dupe };
     }
-    const item = { version: 1, id: idOf(), kind, ...clean, ...(validationError ? { incomplete: true, missingMetadata: validationError } : {}), turn: meta.turn ?? null, why: meta.why ?? null, source: meta.source ?? 'unknown', createdAt: now() };
+    const item = {
+      version: 1,
+      id: idOf(),
+      kind,
+      ...clean,
+      ...(dupe && !dupe.block ? { possibleDuplicate: { id: dupe.id, text: dupe.text, score: dupe.score } } : {}),
+      ...(clash ? { conflictIds: clash.conflictIds, conflicts: clash.conflicts, conflictReason: clash.reason, confidence: 'disputed' } : {}),
+      ...(validationError ? { incomplete: true, missingMetadata: validationError } : {}),
+      turn: meta.turn ?? null,
+      why: meta.why ?? null,
+      source: meta.source ?? 'unknown',
+      createdAt: now(),
+    };
     await writeJson(fileOf(kind, item.id), item);
     log('review_queued', { kind, id: item.id, name: labelOf(item), source: item.source });
     return { status: 'queued', item };
@@ -195,7 +360,7 @@ export function createReviewQueue({
     const item = list().find((x) => x.id === id);
     return item ? { item, file: fileOf(item.kind, item.id) } : null;
   }
-  async function confirm(id, { rule = false } = {}) {
+  async function confirm(id, { rule = false, mode = 'confirm', replaceId = null } = {}) {
     const found = find(id);
     if (!found) return { ok: false, error: 'not found' };
     const { item, file } = found;
@@ -204,14 +369,29 @@ export function createReviewQueue({
     const asRule = item.kind === 'fact' && (rule === true || item.rule === true || String(item.memoryType ?? '').toLowerCase() === 'rule');
     if (item.kind === 'skill') saved = await confirmSkill({ name: item.name, description: item.description, steps: item.steps });
     else {
-      if (item.replaces) { await removeFact(item.replaces); await removeKnowledgeEntry('fact', item.replaces).catch(() => {}); }
+      const targetReplaceId = replaceId || (mode === 'replace' ? (item.replaces || item.conflictIds?.[0] || item.possibleDuplicate?.id || null) : item.replaces || null);
+      const savedConfidence = mode === 'keep_both' ? 'disputed' : 'verified';
       saved = await confirmFact(item.text, {
         rule: asRule,
+        confidence: savedConfidence,
         ...(item.memoryType ? { memoryType: item.memoryType } : {}),
         ...(Array.isArray(item.keywords) && item.keywords.length ? { keywords: item.keywords } : {}),
         ...(item.context ? { context: item.context } : {}),
         ...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {}),
       });
+      if (targetReplaceId && saved?.id) {
+        if (confidenceEnabled()) {
+          await supersedeOldFact(targetReplaceId, saved.id);
+        } else {
+          await removeFact(targetReplaceId);
+          await removeKnowledgeEntry('fact', targetReplaceId).catch(() => {});
+        }
+      }
+      if (mode === 'keep_both' && Array.isArray(item.conflictIds)) {
+        for (const cid of item.conflictIds) {
+          await markFactConfidence(cid, 'disputed').catch(() => {});
+        }
+      }
     }
     const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : saved?.id;
     if (knowledgeId) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId, src: [`card:${id}`] }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));

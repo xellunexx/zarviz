@@ -474,14 +474,32 @@
   // Everything automatic learning wants to keep waits here for the operator's yes or no.
   function reviewList() {
     const list = state.reviewQueue ?? [];
-    const { box, nav } = paged('reviewq', list, (x) => el('li', { className: 'item mem' },
-      el('span', { className: 'text', dir: 'auto', title: x.preview }, x.name,
-        el('small', { textContent: `${x.kind} · ${x.source}${x.why ? ` · ${x.why}` : ''}` }),
-        x.description || x.preview !== x.name ? el('small', { className: 'wrap', textContent: x.description || x.preview }) : null),
-      el('span', { className: 'row-btns' },
-        x.kind === 'fact' ? link('Rule', () => act(`review_confirm_rule:${x.id}`), { k: `review_confirm_rule:${x.id}`, aria: `Confirm as a rule: ${x.name}` }) : null,
-        link('Confirm', () => act(`review_confirm:${x.id}`), { k: `review_confirm:${x.id}`, aria: `Confirm: ${x.name}` }),
-        armed('Deny', 'Confirm', `reviewdeny:${x.id}`, `review_deny:${x.id}`, `Deny: ${x.name}`))), { label: 'Review queue', empty: 'Nothing waiting. Automatic learning puts candidates here, never straight into memory or skills.' });
+    const { box, nav } = paged('reviewq', list, (x) => {
+      const hasClash = Array.isArray(x.conflicts) && x.conflicts.length > 0;
+      const hasDup = Boolean(x.possibleDuplicate);
+      const existingNote = hasClash
+        ? `Clash (${x.conflictReason || 'disputed'}) vs existing: ${x.conflicts.map((c) => `"${c.text}"`).join(' | ')}`
+        : hasDup
+          ? `Possible duplicate of existing: "${x.possibleDuplicate.text}"`
+          : null;
+      return el('li', { className: `item mem${hasClash ? ' disputed' : ''}` },
+        el('span', { className: 'text', dir: 'auto', title: x.preview }, x.name,
+          el('small', { textContent: `${x.kind}${x.confidence === 'disputed' ? ' · DISPUTED' : ''} · ${x.source}${x.why ? ` · ${x.why}` : ''}` }),
+          existingNote ? el('small', { className: 'wrap clash', textContent: existingNote }) : null,
+          x.description || x.preview !== x.name ? el('small', { className: 'wrap', textContent: x.description || x.preview }) : null),
+        el('span', { className: 'row-btns' },
+          hasClash || hasDup
+            ? [
+              link('Replace (keep old hidden)', () => act(`review_confirm:${x.id}:replace`), { k: `review_replace:${x.id}`, aria: `Replace existing with: ${x.name}` }),
+              link('Keep both', () => act(`review_confirm:${x.id}:both`), { k: `review_both:${x.id}`, aria: `Keep both: ${x.name}` }),
+              armed('Discard new', 'Confirm', `reviewdeny:${x.id}`, `review_deny:${x.id}`, `Discard new: ${x.name}`),
+            ]
+            : [
+              x.kind === 'fact' ? link('Rule', () => act(`review_confirm_rule:${x.id}`), { k: `review_confirm_rule:${x.id}`, aria: `Confirm as a rule: ${x.name}` }) : null,
+              link('Confirm', () => act(`review_confirm:${x.id}`), { k: `review_confirm:${x.id}`, aria: `Confirm: ${x.name}` }),
+              armed('Deny', 'Confirm', `reviewdeny:${x.id}`, `review_deny:${x.id}`, `Deny: ${x.name}`),
+            ]));
+    }, { label: 'Review queue', empty: 'Nothing waiting. Automatic learning puts candidates here, never straight into memory or skills.' });
     return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-review' }, box),
       foot(list.length ? el('span', { className: 'row-btns' }, btn('Confirm all', () => act('review_confirm_all'), { k: 'review_confirm_all' }), btn('Deny all', () => act('review_deny_all'), { k: 'review_deny_all', kind: 'danger' })) : null, nav)];
   }

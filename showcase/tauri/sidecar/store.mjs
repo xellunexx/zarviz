@@ -589,10 +589,37 @@ export async function applySynced({ commitments, facts }, basis, { mergeOnConfli
 
 // ---------- facts (long-term memory about the user) ----------
 
+export const CONFIDENCE_STATES = new Set(['verified', 'inferred', 'unverified', 'disputed', 'replaced']);
 export const isFactExpired = (f, now = Date.now()) => f?.expiresAt != null && Number.isFinite(Number(f.expiresAt)) && Number(f.expiresAt) <= now;
 export const listFacts = () => loadMemory().facts.slice();
 export const listActiveFacts = (now = Date.now()) => loadMemory().facts.filter((f) => !isFactExpired(f, now) && f.confidence !== 'replaced');
 export const listExpiredFacts = (now = Date.now()) => loadMemory().facts.filter((f) => isFactExpired(f, now));
+export const listReplacedFacts = () => loadMemory().facts.filter((f) => f.confidence === 'replaced');
+
+/** E1 Supersede-not-delete: marks old fact confidence:'replaced' with replacedBy:newId instead of deleting it. */
+export async function supersedeFact(oldId, newId) {
+  const f = loadMemory().facts.find((x) => x.id === String(oldId));
+  if (!f) return null;
+  f.confidence = 'replaced';
+  f.replacedBy = String(newId);
+  f.updatedAt = Date.now();
+  await saveMemory();
+  syncFactToIndex(f);
+  return f;
+}
+
+/** Updates a fact's confidence state ('verified' | 'inferred' | 'unverified' | 'disputed' | 'replaced') and syncs canon index. */
+export async function setFactConfidence(id, confidence) {
+  const state = String(confidence ?? '').trim().toLowerCase();
+  if (!CONFIDENCE_STATES.has(state)) throw new Error(`Invalid confidence state "${confidence}".`);
+  const f = loadMemory().facts.find((x) => x.id === String(id));
+  if (!f) return null;
+  f.confidence = state;
+  f.updatedAt = Date.now();
+  await saveMemory();
+  syncFactToIndex(f);
+  return f;
+}
 
 const MEMORY_TYPES = new Set(['history', 'goal', 'idea', 'preference', 'rule']);
 const cleanMemoryType = (v) => { const t = String(v ?? '').trim().toLowerCase(); return MEMORY_TYPES.has(t) ? t : null; };

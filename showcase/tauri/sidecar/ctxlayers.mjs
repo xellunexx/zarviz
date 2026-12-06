@@ -67,11 +67,11 @@ export function assembleCore({ facts = [], commitments = [], commitmentRows = nu
     const lines = [];
     if (identity.length) {
       lines.push('Core identity (always current; never trimmed):');
-      for (const f of identity) lines.push(`- ${f.id}: ${cleanRow(f.text)}`);
+      for (const f of identity) lines.push(`- ${f.id}: ${f.confidence === 'disputed' ? '[DISPUTED] ' : ''}${cleanRow(f.text)}`);
     }
     if (ruleRows.length) {
       lines.push('Standing rules (always current; verbatim):');
-      for (const f of ruleRows) lines.push(`- ${f.id}: ${cleanRow(f.text)}`);
+      for (const f of ruleRows) lines.push(`- ${f.id}: ${f.confidence === 'disputed' ? '[DISPUTED] ' : ''}${cleanRow(f.text)}`);
     }
     if (open.length) {
       lines.push('Open commitments (ids always present):');

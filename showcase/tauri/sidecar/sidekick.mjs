@@ -159,7 +159,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', learnSkills: false, learnFacts: true, memCaptureRouter: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', ctxConfidence: 'on', learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -3109,7 +3109,7 @@ function panelState() {
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true })),
     rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text })), ruleStatus: ruleStatus(),
-    reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why })),
+    reviewQueue: reviewQueue.list().map((x) => ({ id: x.id, kind: x.kind, name: x.kind === 'skill' ? x.name : x.text, description: x.description ?? '', preview: (x.kind === 'skill' ? x.steps : x.text).slice(0, 300), source: x.source, turn: x.turn, createdAt: x.createdAt, why: x.why, confidence: x.confidence ?? null, conflicts: x.conflicts ?? null, conflictReason: x.conflictReason ?? null, possibleDuplicate: x.possibleDuplicate ?? null })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
@@ -3380,7 +3380,7 @@ async function onMenu(id, via) {
   else if (id.startsWith('rulepin:')) { await pinRule(id.slice(8)); menu(); panel(); }
   else if (id.startsWith('ruleunpin:')) { await unpinRule(id.slice(10)); menu(); panel(); }
   else if (id.startsWith('review_confirm_rule:')) { const r = await reviewQueue.confirm(id.slice(20), { rule: true }); if (r.ok) sinks.soon(); menu(); panel(); }
-  else if (id.startsWith('review_confirm:')) { const r = await reviewQueue.confirm(id.slice(15)); if (r.ok) sinks.soon(); else panelNote(`Not confirmed yet: ${r.error ?? 'it is incomplete'}. Add the missing details first.`, true); menu(); panel(); }
+  else if (id.startsWith('review_confirm:')) { const [rid, mode] = id.slice(15).split(':'); const opts = mode === 'replace' ? { mode: 'replace' } : mode === 'both' ? { mode: 'keep_both' } : {}; const r = await reviewQueue.confirm(rid, opts); if (r.ok) sinks.soon(); else panelNote(`Not confirmed yet: ${r.error ?? 'it is incomplete'}. Add the missing details first.`, true); menu(); panel(); }
   else if (id.startsWith('review_deny:')) { await reviewQueue.deny(id.slice(12)); menu(); panel(); }
   else if (id === 'review_confirm_all') { const rs = await reviewQueue.confirmAll(); if (rs.some((r) => r.ok)) sinks.soon(); menu(); panel(); }
   else if (id === 'review_deny_all') { await reviewQueue.denyAll(); menu(); panel(); }

@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "basis": "Fixture calibration dataset (never reads live Jarvis Data per Q4); targets 100% recall on duplicates and <10% false positives on >=20 same-subject distinct pairs.",
+  "thresholds": {
+    "factBlockJaccard": 0.8,
+    "factWarnMinShared": 3,
+    "factWarnOverlap": 0.6,
+    "factWarnJaccard": 0.45
+  },
+  "duplicates": [
+    [
+      "Jarvis staging gateway runs nightly backup pipeline verification script",
+      "Jarvis staging gateway runs nightly backup pipeline audit tool alpha"
+    ],
+    [
+      "Ochak prefers short direct technical answers without filler",
+      "Ochak prefers short direct technical answers without fluff or filler"
+    ],
+    [
+      "Always run unit tests before committing changes to main branch",
+      "Always run unit tests before committing code changes to main"
+    ],
+    [
+      "Deploy Jarvis release bundle using Tauri build script on Windows",
+      "Deploy Jarvis release bundle using Tauri build script"
+    ],
+    [
+      "Keep confirmed review cards archived inside pending confirmed folder",
+      "Keep confirmed review cards archived inside pending confirmed directory"
+    ],
+    [
+      "Never touch the sacred oneidiottwoidiots folder during reconcile checks",
+      "Never touch the sacred oneidiottwoidiots folder during startup checks"
+    ]
+  ],
+  "distinct": [
+    ["Jarvis uses port 7200 for staging dashboard", "Jarvis uses Node 22.23.3 runtime on Windows"],
+    ["Jarvis stores skills inside Jarvis Skills folder", "Jarvis stores sessions inside Data sessions folder"],
+    ["Jarvis panel renders Memory review queue cards", "Jarvis overlay renders floating notch bubbles"],
+    ["Jarvis voice helper uses Parakeet ONNX model", "Jarvis hands helper uses Win32 UI Automation"],
+    ["Jarvis codemap tracks 56 sidecar tools", "Jarvis ledger records lane lifecycle events"],
+    ["Jarvis build script outputs NSIS Windows installer", "Jarvis sync merges encrypted memory across laptops"],
+    ["Jarvis working set expires open items after 24 hours", "Jarvis working set caps open items at 40 entries"],
+    ["Jarvis reconciler checks recent done commitments on startup", "Jarvis reconciler skips paths listed in noTouch config"],
+    ["Jarvis rolling state compacts old tool outputs", "Jarvis ctx_source tool fetches verbatim archived turns"],
+    ["Jarvis capture router splits learnSkills from learnFacts", "Jarvis capture router rejects recurring jobs saved as skills"],
+    ["Jarvis trigger uses generic Unicode NFKC normalization", "Jarvis trigger emits split hint above 2500 tokens"],
+    ["Staging server runs automated smoke suite at midnight", "Staging database snapshots upload to S3 archive bucket"],
+    ["Staging certificates renew automatically every 60 days", "Staging alerts route into the ops Slack channel"],
+    ["Release pipeline signs macOS binaries with notarization", "Release changelog groups commits by feature scope"],
+    ["Release notes highlight breaking configuration switches", "Release branch protects main with required CI checks"],
+    ["Apollo telemetry service streams metrics to Grafana", "Apollo authentication gateway validates OAuth JWT tokens"],
+    ["Apollo scheduler dispatches nightly index rebuild jobs", "Apollo search index supports prefix alias matching"],
+    ["Apollo client caches user profile preferences locally", "Apollo worker pool scales concurrency based on CPU"],
+    ["Devin coding lane runs inside isolated git worktree", "Devin CLI outputs structured progress log timestamps"],
+    ["Claude Code session uses 60k character reseed limit", "Claude Code bridge exposes sidecar tools over MCP"],
+    ["Gemini Live mode handles hands-free spoken calls", "Gemini model router falls back on quota exhaustion"],
+    ["Xel lives in Europe Sofia timezone", "Xel communicates in both English and Bulgarian"]
+  ]
+}

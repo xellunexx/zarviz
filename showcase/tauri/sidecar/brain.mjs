@@ -151,7 +151,8 @@ export function parseBrain(text, { knownIds = [], wantSummary = false } = {}) {
     const t = cleanFact(typeof f === 'string' ? f : f?.text ?? '');
     if (!t) return [];
     const replaces = typeof f?.replaces === 'string' && known.has(f.replaces) ? f.replaces : undefined;
-    const out = { text: t, ...(replaces ? { replaces } : {}) };
+    const contradicts = Array.isArray(f?.contradicts) ? f.contradicts.filter((cid) => typeof cid === 'string' && known.has(cid)) : [];
+    const out = { text: t, ...(replaces ? { replaces } : {}), ...(contradicts.length ? { contradicts } : {}) };
     const keywords = Array.isArray(f?.keywords) ? f.keywords.map((x) => String(x).slice(0, 60)).filter(Boolean).slice(0, 8) : [];
     if (keywords.length) out.keywords = keywords;
     if (/^(history|goal|idea|preference|rule)$/.test(String(f?.memoryType ?? ''))) out.memoryType = f.memoryType;
