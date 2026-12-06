@@ -1195,11 +1195,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     ] : []),
     {
       name: 'draw',
-      description: `Draw on screen while talking: beats [{say, marks, wait?}] (<=12 beats, <=40 marks each; 1-4 marks/beat; short say <20 words, don't repeat in reply).
-Places (at/to/tie): {text, every?, within?} (exact on-screen words; target 'screen' searches all apps), {id} from read_window, or {x,y,w,h} screenshot pixels (center + size).
+      description: `Draw on screen while talking: beats [{say, marks, wait?}] (<=12 beats, <=40 marks each; 1-4 marks/beat; short say <20 words; your reply after draw never repeats or rephrases it (no restating the steps)).
+Places (at/to/tie): {text, every?, within?} (exact on-screen words; target 'screen' searches all apps), {id} from read_window, or {x,y,w,h} screenshot pixels.
 Marks: target (wait:'click' in walkthroughs), ring (r), point, frame, underline, strike, check, cross, num, label, connect (at->to, flow), trace (points), scroll (dir), spotlight, hover (wait:'hover'), write (text, size).
-Cards (tie, title, card_size: small|normal|large|full; At most ${LIMITS.cardsShown} cards show at once (one more closes the oldest)): card, note, list (checklist), mindmap (2-8 branches), clip, sources, legend, photo (query|url, labels after see_photo), bars, graph, timeline, table (<=${LIMITS.columns}x${LIMITS.rows}), flow (<=${LIMITS.nodes} nodes), map (region, shade, pins, routes), math (steps [{tex, note}], single-line LaTeX like \\frac{a}{b}, \\sqrt{x}; no \\begin, & or \\\\ line breaks), geometry, molecule (smiles), model (parts + motion: spin|orbit|slide|pulse), quiz (<=${LIMITS.questions}; stop after calling).
-deep:true opens multi-stage full cards (4-10 beats). Actions: type (needs actions allowed), copy, open, handoff, button, emote, sfx. tone: accent|teal|amber|coral|lilac|sky|lime|red|white. keep:true preserves existing cards; edit [{do: recolor|move|erase|clear, part, tone, dx, dy}] modifies drawn ids (p1, p2...).${POINTER_OK ? '' : ' Wayland: never use wait.'}`,
+Cards (tie, title, card_size: small|normal|large|full; At most ${LIMITS.cardsShown} cards show at once (one more closes the oldest)): card, note, list, mindmap (2-8 branches), clip, sources, legend, photo (query|url; labels [{text, x, y}] only after see_photo has shown you that same picture), bars (bars [{label, value, tone}], unit), graph, timeline, table (columns [headings], rows [[one cell per column]], up to ${LIMITS.columns} by ${LIMITS.rows}), flow (nodes [{id, text, shape: box|round|diamond, tone}], links [{from, to, label, flow}], <=${LIMITS.nodes} nodes), map (region: world|continent|countries, shade, pins, routes), math (steps [{tex, note}]) (single-line LaTeX \\frac{a}{b}, \\sqrt{x}; no \\begin, & or \\\\ line breaks), geometry (vertices [{id, x, y}], lines, angles, circles), molecule (smiles), model (parts + motion {do: spin|orbit|slide|pulse, axis, around, to, secs}), quiz (questions [{text, options: 2 to 4, answer: the right option word for word, explain}], <=${LIMITS.questions}): their score comes to you with their next message, so say a line and stop: never ask the questions in words too, or ask them for their answers or score.
+deep:true opens multi-stage full cards (4-10 beats). Actions: type (needs actions allowed), copy, open, handoff, button, emote, sfx. tone: accent|teal|amber|coral|lilac|sky|lime|red|white. keep:true keeps cards; edit [{do: recolor|move|erase|clear, part, tone, dx, dy}].${POINTER_OK ? '' : ' Wayland: never use wait.'}`,
       parameters: DrawArgs, executionMode: 'sequential', timeoutMs: 30 * 60_000,
       execute: draw,
     },
@@ -1726,7 +1726,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     },
     {
       name: 'remember_commitment',
-      description: `Save ${userName}'s commitment or reminder. kind: 'reminder' (clears after nudge) or 'commitment' (default; stays open until done). due: relative ("in 5m", "in 2 days") or local YYYY-MM-DDTHH:mm[:ss] / YYYY-MM-DD (omit if timeless). repeat: daily|weekdays|weekends|weekly|monthly|yearly|"every N minutes|hours|days|weeks|months" (>=5m)|"mon,wed,fri" (requires due; one item covers the series).`,
+      description: `Save ${userName}'s commitment or reminder. kind: 'reminder' (clears after nudge) or 'commitment' (default; stays open until done). due: relative ("in 5m", "in 2 days") or local YYYY-MM-DDTHH:mm[:ss] / YYYY-MM-DD (omit if timeless). repeat: daily|weekdays|weekends|weekly|monthly|yearly|"every N minutes|hours|days|weeks|months" (>=5m)|"mon,wed,fri" (needs due). One saved item covers the whole series: never save one per day.`,
       parameters: z.object({ text: z.string().min(2).max(200), due: z.string().optional(), kind: z.enum(['reminder', 'commitment']).optional(), repeat: z.string().max(60).optional() }),
       execute: async ({ text, due, kind, repeat }) => {
         const ms = parseDue(due);
@@ -1831,7 +1831,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     },
     ...(jobs ? [{
       name: 'schedule_job',
-      description: `Schedule recurring or one-off background agent work (unlike remember_commitment). title (2-5 words), brief (standalone instructions), due ("in 10m" or YYYY-MM-DDTHH:mm), repeat (daily|weekdays|weekly|monthly|"every 2 hours"|"mon,wed,fri"), type (researcher|maker|organizer|operator), returns (answer|files), subagent, keywords[], context.`,
+      description: `Schedule recurring or one-off background agent work. Unlike remember_commitment (a nudge for ${userName} to do something themselves), the agent does the work at that time. title (2-5 words), brief (standalone), due ("in 10m" or YYYY-MM-DDTHH:mm), repeat (daily|weekdays|weekly|monthly|"every 2 hours"|"mon,wed,fri"), type (researcher|maker|organizer|operator), returns (answer|files), subagent, keywords[], context.`,
       parameters: z.object({
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), due: z.string().max(40), repeat: z.string().max(60).optional(),
         type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
@@ -1909,7 +1909,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
       },
     }, {
       name: 'save_skill',
-      description: `Queue a reusable how-to skill for ${userName}'s confirmation (never for recurring work: use schedule_job or a rule). Fields: name (2-5 words; same name rewrites), description, keywords[], paths[], project, howToSummary, context, steps (numbered, no secrets).`,
+      description: `Queue a reusable how-to skill for ${userName}'s confirmation when ${userName} says "remember how to do this" (never for recurring work: use schedule_job or a rule). Fields: name (2-5 words; same name rewrites), description, keywords[], paths[], project, howToSummary, context, steps (numbered, no secrets).`,
       parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), keywords: z.array(z.string().min(1).max(60)).min(1).max(8), paths: z.array(z.string().min(1).max(400)).min(1).max(12), project: z.string().min(1).max(120), howToSummary: z.string().min(3).max(300), context: z.string().min(3).max(400), steps: z.string().min(1).max(6000) }),
       execute: async (args) => {
         const routed = routeCapture({ kind: 'skill', candidate: args, jobs: listJobs(), skills: listSkills() });

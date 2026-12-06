@@ -307,8 +307,8 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
  * By default (includeToolIndex: false) omits the verbose toolIndexText dump so connected MCP servers
  * don't bloat every turn; the model calls connection_tools on demand instead.
  */
-export function formatLiveMcpBlock({ liveText = '', toolIndexText = '', includeToolIndex = false } = {}) {
+export function formatLiveMcpBlock({ liveText = '', toolIndexText = '', includeToolIndex = false, header = "- Connections (connection_tools shows a server's tools, use_connection calls one):" } = {}) {
   if (!liveText) return '';
   const extra = includeToolIndex && toolIndexText ? `\n${toolIndexText}` : '';
-  return `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${liveText}${extra}\n`;
+  return `${header}\n${liveText}${extra}\n`;
 }
