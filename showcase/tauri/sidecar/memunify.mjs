@@ -172,7 +172,10 @@ function ensureSubjects(index, keywords) {
 export function buildFactIndexEntry(fact, existing = null) {
   const id = String(fact.id);
   const isRule = fact.rule === true || fact.memoryType === 'rule';
-  const memoryType = isRule ? 'rule' : (fact.memoryType || existing?.memoryType || 'history');
+  // The fact decides rule-ness. An old entry's 'rule' type is never carried onto a fact that is not a rule (an unpin):
+  // hydrateFactsFromKnowledge reads the index type and would turn the unpinned fact back into a pinned rule.
+  const carried = existing?.memoryType === 'rule' ? null : existing?.memoryType;
+  const memoryType = isRule ? 'rule' : (fact.memoryType || carried || 'history');
   const keywords = deriveKeywords(fact.text, fact.keywords?.length ? fact.keywords : existing?.keywords, null);
   const context = String(fact.context || existing?.context || fact.text || '').trim().slice(0, 400);
   const source = String(fact.source || existing?.source || 'memory.json');

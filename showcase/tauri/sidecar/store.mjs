@@ -715,7 +715,9 @@ export async function pinRule(id) {
 export async function unpinRule(id) {
   const f = loadMemory().facts.find((x) => x.id === id);
   if (!f) return null;
-  delete f.rule; f.updatedAt = Date.now(); await saveMemory(); syncFactToIndex(f); return f;
+  // Unpin removes rule-ness at its source: a 'rule' memoryType (the migration's shape) would keep it a rule everywhere.
+  delete f.rule; if (f.memoryType === 'rule') delete f.memoryType;
+  f.updatedAt = Date.now(); await saveMemory(); syncFactToIndex(f); return f;
 }
 
 // Picks which facts go into the prompt: pinned rules always, then the newest few ordinary facts, then the ones

@@ -173,4 +173,83 @@ for (const mode of ['off', 'on']) {
   console.log(`F1 composer ${mode} pass: rules once in the sent prompt, ruleBlockTokens=${trace.ruleBlockTokens}`);
 }
 
+// 6. Unpin sticks (review F1-R1, QUESTIONS Q7=A). Rule-ness has one source: the fact. Unpinning a rule must take
+//    it out of the prompt in both modes, also when the fact carries memoryType 'rule' (the migration's shape), and
+//    the knowledge index must not keep a stale 'rule' type that hydration turns back into a rule. Runs the real
+//    store pin/unpin (memory.json + knowledge index on disk) in a child process with its own temp HOME.
+{
+  const MU = await import(modUrl('memunify.mjs'));
+  assert.equal(MU.buildFactIndexEntry({ id: 'u1', text: 'Plain fact after unpin' }, { memoryType: 'rule', rule: true }).memoryType !== 'rule', true, 'F1-R1: a non-rule fact never inherits a stale rule type from the old index entry');
+  assert.equal(MU.buildFactIndexEntry({ id: 'u2', text: 'Likes tea' }, { memoryType: 'preference' }).memoryType, 'preference', 'F1-R1: a non-rule type still carries over from the old index entry');
+  assert.equal(MU.buildFactIndexEntry({ id: 'u3', text: 'Pinned' , rule: true }, { memoryType: 'history' }).memoryType, 'rule', 'F1-R1: a pinned fact is indexed as a rule');
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-f1-unpin-')));
+  try {
+    const script = `
+      import fs from 'node:fs'; import path from 'node:path';
+      const st = await import(${JSON.stringify(modUrl('store.mjs'))});
+      const kn = await import(${JSON.stringify(modUrl('knowledge.mjs'))});
+      const cl = await import(${JSON.stringify(modUrl('ctxlayers.mjs'))});
+      fs.mkdirSync(st.DIR, { recursive: true });
+      const A = 'Never deploy the payments service on a Friday afternoon.';
+      const B = 'Always run the migration dry run before the real batch.';
+      fs.writeFileSync(path.join(st.DIR, 'memory.json'), JSON.stringify({ version: 1, commitments: [], facts: [
+        { id: 'pa1', text: A, createdAt: 1, updatedAt: 1 },
+        { id: 'pb1', text: B, rule: true, memoryType: 'rule', createdAt: 2, updatedAt: 2 },
+        { id: 'pc1', text: 'Ochak drinks green tea in the morning.', createdAt: 3, updatedAt: 3 },
+      ] }));
+      st.reloadMemory?.();
+      const idx = () => { const f = path.join(st.DIR, 'knowledge-index.json'); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')).entries ?? {} : {}; };
+      const look = () => {
+        const facts = st.listFacts(), entries = idx();
+        const off = kn.assembleKnowledge({ text: 'hello', registry: {}, entries, facts, skills: [], jobs: [], now: Date.now() });
+        const core = cl.assembleCore({ facts: cl.markIdentityFacts(st.hydrateFactsFromKnowledge(facts, entries)), commitments: [], now: Date.now() });
+        return { offA: off.text.includes(A), offB: off.text.includes(B), onA: core.text.includes(A), onB: core.text.includes(B), rules: st.listRules().map((f) => f.id).sort(), typeA: entries['fact:pa1']?.memoryType ?? null, typeB: entries['fact:pb1']?.memoryType ?? null };
+      };
+      const out = {};
+      await st.pinRule('pa1'); out.pinned = look();
+      await st.unpinRule('pa1'); await st.unpinRule('pb1'); out.unpinned = look();
+      await st.pinRule('pa1'); out.repinned = look();
+      console.log('UNPIN ' + JSON.stringify(out));
+    `;
+    const env = { ...process.env, HOME: home, USERPROFILE: home, JARVIS_DATA_DIR: path.join(home, 'data') };
+    const r = await new Promise((resolve) => {
+      const c = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let so = '', se = '';
+      c.stdout.on('data', (d) => { so += d; }); c.stderr.on('data', (d) => { se += d; });
+      c.on('close', (code) => resolve({ code, so, se }));
+    });
+    const line = r.so.split(/\r?\n/).find((l) => l.startsWith('UNPIN '));
+    assert.ok(line, `F1-R1: unpin child ran (code=${r.code}) stderr=${r.se.slice(-600)}`);
+    const { pinned, unpinned, repinned } = JSON.parse(line.slice(6));
+    assert.deepEqual([pinned.offA, pinned.onA, pinned.offB, pinned.onB], [true, true, true, true], 'F1-R1 fixture: both pinned rules are sent in both modes');
+    assert.deepEqual(unpinned.rules, [], 'F1-R1: listRules is empty after both unpins');
+    assert.equal(unpinned.offA, false, 'F1-R1: an unpinned rule is not sent with ctxLayers off');
+    assert.equal(unpinned.onA, false, 'F1-R1: an unpinned rule is not in core with ctxLayers on');
+    assert.equal(unpinned.offB, false, 'F1-R1: an unpinned memoryType-rule fact is not sent with ctxLayers off');
+    assert.equal(unpinned.onB, false, 'F1-R1: an unpinned memoryType-rule fact is not in core with ctxLayers on');
+    assert.ok(unpinned.typeA !== 'rule' && unpinned.typeB !== 'rule', `F1-R1: the index keeps no stale rule type after unpin (got ${unpinned.typeA}, ${unpinned.typeB})`);
+    assert.deepEqual([repinned.offA, repinned.onA, repinned.rules.includes('pa1')], [true, true, true], 'F1-R1: pinning again brings the rule back in both modes');
+    console.log('F1-R1 unpin pass: unpinned rules leave the prompt in both modes; index keeps no stale rule type; re-pin works');
+  } finally {
+    try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+  }
+}
+
+// 7. F1c counts every rendered rule row whatever its id looks like (review F1c-R1): synced or merged data can carry
+//    ids with a colon or a space, and those rows are sent like any other.
+{
+  const facts = [
+    { id: 'sync:ab12', text: 'Rule with a colon in its id stays counted.', rule: true },
+    { id: 'old rule 7', text: 'Rule with spaces in its id stays counted.', rule: true },
+    { id: 'plain1', text: 'Plain rule id.', rule: true },
+  ];
+  const out = K.assembleKnowledge({ text: 'hello', registry: {}, entries: {}, facts, skills: [], jobs: [] });
+  const ids = facts.map((f) => f.id);
+  const rows = ruleRows(out.text, ids);
+  assert.equal(rows.length, 3, 'fixture: all three rule rows rendered');
+  assert.equal(out.ruleBlockTokens, CL.estTokens(rows.join('\n')), `F1c-R1: ruleBlockTokens counts rows whose id has a colon or space (got ${out.ruleBlockTokens})`);
+  assert.equal(K.ruleRowTokens('- a: x\n- b: y', ['a']), CL.estTokens('- a: x'), 'F1c-R1: only listed ids count');
+  console.log('F1c ids pass: rows with colon/space ids are counted');
+}
+
 console.log('recall-rules-always tests: passed');

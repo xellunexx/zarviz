@@ -229,11 +229,9 @@ const clip = (x, n = 110) => {
 
 /** Token estimate of the pinned-rule rows really present in `text` (rows `- <id>: ...` whose id is a rule id). */
 export function ruleRowTokens(text = '', ruleIds = []) {
-  const ids = new Set(ruleIds);
-  const rows = String(text ?? '').split('\n').filter((l) => {
-    const m = /^- ([^:\s]+): /.exec(l);
-    return m && ids.has(m[1]);
-  });
+  // Match each listed id's own row prefix, so ids with a colon or a space (synced or merged data) still count.
+  const prefixes = [...new Set(ruleIds)].map((id) => `- ${id}: `);
+  const rows = String(text ?? '').split('\n').filter((l) => prefixes.some((p) => l.startsWith(p)));
   return rows.length ? estTokens(rows.join('\n')) : 0;
 }
 
