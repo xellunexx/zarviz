@@ -87,6 +87,7 @@ export function createReviewQueue({
   existingFacts = listFacts,
   existingJobs = () => [],
   routeCaptureEnabled = () => true,
+  keepConfirmed = true,
   readExistingSkill = readSkill,
   confirmSkill = saveSkill,
   confirmFact = addFact,
@@ -213,7 +214,18 @@ export function createReviewQueue({
       });
     }
     const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : saved?.id;
-    if (knowledgeId) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));
+    if (knowledgeId) await upsertKnowledgeEntry(item.kind, { ...item, id: knowledgeId, src: [`card:${id}`] }).catch((e) => log('knowledge_index_failed', { kind: item.kind, id: knowledgeId, error: String(e?.message ?? e) }));
+    if (keepConfirmed) {
+      const confirmedDir = path.join(dir, 'confirmed');
+      try {
+        await fs.mkdir(confirmedDir, { recursive: true, mode: 0o700 });
+        await writeJson(path.join(confirmedDir, `${id}.json`), { ...item, confirmedAt: now(), knowledgeId: knowledgeId ?? null, rule: asRule });
+        const kept = readdirSync(confirmedDir).filter((n) => n.endsWith('.json')).sort();
+        if (kept.length > 2000) {
+          for (const old of kept.slice(0, kept.length - 2000)) await fs.unlink(path.join(confirmedDir, old)).catch(() => {});
+        }
+      } catch {}
+    }
     await fs.unlink(file).catch(() => {});
     log('review_confirmed', { kind: item.kind, id, name: labelOf(item), rule: asRule, at: new Date(now()).toISOString() });
     return { ok: true, item, saved, rule: asRule };

@@ -42,6 +42,7 @@ import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } fr
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
 import { createConfigReloader, isResyncAsk, prepareTurnParity, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
+import { createCtxSourceTool } from './rolling.mjs';
 import { ingestOpenItems, listWorkingItems, reloadWorkingSet } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
@@ -158,7 +159,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', learnSkills: false, learnFacts: true, memCaptureRouter: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1732,11 +1733,14 @@ function maybeCompact() {
   compacting = (async () => {
     try {
       const facts = listFacts();
+      // B7 fix: include all turns (including spoken asks) in the conversation fold summary,
+      // while keeping reviewableTurns(s, plan.folded) exclusively for fact queueing.
       const folded = reviewableTurns(s, plan.folded);
-      const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(folded, userName, stripNote), name: userName }) });
+      const foldTurns = config.ctxReseed === 'off' ? folded : plan.folded;
+      const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(foldTurns, userName, stripNote), name: userName }) });
       const out = parseBrain(text, { knownIds: facts.map((f) => f.id), wantSummary: true });
       if (out.open?.length) await ingestOpenItems(out.open, { source: 'fold' }).catch(() => {});
-      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: resolveCaptureSwitches(config).learnFacts });
+      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });
       if (s !== session) { logLine('compact_dropped', { session: s.id, why: 'new conversation' }); return; }
       pendingFold = { session: s, plan, summary: out.summary, model, ms: Date.now() - t0, facts: learned.length };
       // A request that started meanwhile only appends turns: the fold lands when it's saved.
@@ -1779,8 +1783,9 @@ const sourceForMessages = (s, messages) => {
 async function learnFacts(facts, meta = {}) {
   const added = [];
   const src = meta.source ?? { byVoice: true, text: '' };
+  const factOn = config.learnFacts !== undefined ? resolveCaptureSwitches(config).learnFacts : (meta.on !== false);
   for (const f of facts) {
-    if (!mayQueueSource({ byVoice: !!src?.byVoice, text: src?.text ?? '', on: meta.on !== false })) {
+    if (!mayQueueSource({ byVoice: !!src?.byVoice, text: src?.text ?? '', on: factOn })) {
       logLine('review_skipped_source', { kind: 'fact', text: f.text.slice(0, 80) });
       continue;
     }
@@ -1817,7 +1822,7 @@ async function memoryPassNow(s, why) {
       sideRouted ??= await sideRoute();
       const out = messages.length ? await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) }) : null;
       if (out?.open?.length) await ingestOpenItems(out.open, { source: `memory:${why}` }).catch(() => {});
-      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: resolveCaptureSwitches(config).learnFacts }) : [];
+      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];
       learned.push(...got);
       if (out) logLine('memory', { why, session: s.id, model: out.model, ms: Date.now() - t0, read: messages.length, facts: got.length, replaced: out.facts.filter((f) => f.replaces).length });
     } catch (e) {
@@ -1877,7 +1882,7 @@ function offerReviewQueue() {
 let pendingLearn = null;
 function queueLearn(messages, used, meta = {}) {
   dropLearn();
-  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: resolveCaptureSwitches(config).learnSkills })) {
+  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {
     logLine('skill_learn', { skipped: 'source' });
     return;
   }
@@ -1893,7 +1898,7 @@ function nextMessageLearn(words) {
 }
 async function runLearn(why) {
   const p = pendingLearn; dropLearn();
-  if (!p || !config.model || !resolveCaptureSwitches(config).learnSkills) return;
+  if (!p || !config.model || config.learnSkills === false) return;
   const t0 = Date.now();
   try {
     const used = p.used.map((n) => readSkill(n)).filter(Boolean);
@@ -2307,7 +2312,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     autoTurn = listen ? turn : null;
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
-    learnAfter = !config.lite && shouldLearn({ on: resolveCaptureSwitches(config).learnSkills, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
+    learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
     if (!stalled && !controller.signal.aborted) { activityStream.done(turn, Date.now() - use.t, use.calls); activityClosed = true; }
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
     await noteClaudeSigninWorked();
@@ -3504,7 +3509,7 @@ async function onMenu(id, via) {
     if (what === 'on') sinks.soon(0);
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
-  else if (id === 'learnskills') { config.learnSkills = !resolveCaptureSwitches(config).learnSkills; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
+  else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
   else if (id === 'ctxlayers') { config.ctxLayers = config.ctxLayers === 'on' ? 'off' : 'on'; liveBlocks.clear(); saveConfig(); menu(); panel(); }
   else if (id === 'morningbrief') { config.morningBrief = !config.morningBrief; saveConfig(); menu(); }
   else if (id === 'brieftodoist' && HANDS_OK) { config.briefTodoist = !config.briefTodoist; saveConfig(); menu(); }

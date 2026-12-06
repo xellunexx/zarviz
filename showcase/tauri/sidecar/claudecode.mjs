@@ -13,7 +13,9 @@ const TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
 const DEFAULT_TOOL_TIMEOUT_MS = 300_000;
 // Our own per-tool timeout must fire first so its specific message reaches the model.
 const SERVER_TIMEOUT_MARGIN_MS = 60_000;
-const MAX_SEED_CHARS = 400_000;
+export const MAX_SEED_CHARS = 60_000;
+export const LEGACY_MAX_SEED_CHARS = 400_000;
+const COMPACT_TOOL_RESULT_CHARS = 800;
 const INTERRUPT_GRACE_MS = 5_000; // how long interrupt() gets before the process is killed
 const INTERRUPTED_NOTE = 'Interrupted by the user before this tool call finished.';
 const STDERR_TAIL_CHARS = 4_000;
@@ -76,7 +78,7 @@ const toSdkUserMessage = (content) => ({ type: 'user', message: { role: 'user', 
 const ECHOED = /^[ \t]*(?:\[called [\w.-]+(?: [^\n]*)?\]|Tool (?:use|result): [^\n]*)[ \t]*$/gm;
 // One message as transcript entries: what was said under its role; each tool call and result as its own entry, never
 // inside the assistant's words (models copied "[called …]" lines from there into their replies, and they were spoken).
-function messageEntries(m) {
+function messageEntries(m, { compactTools = false, src = null } = {}) {
   const label = ROLE_LABEL[m.role];
   if (typeof m.content === 'string') return [[label, m.content.replace(ECHOED, '')]];
   const out = [], said = [];
@@ -85,20 +87,37 @@ function messageEntries(m) {
     if (p.type === 'text') said.push(p.text);
     else if (p.type === 'image' || p.type === 'video') said.push(`(${p.type})`);
     else if (p.type === 'tool_call') { flush(); out.push(['Tool use', `${p.name} ${JSON.stringify(p.args)}`]); }
-    else if (p.type === 'tool_result') { flush(); out.push([p.isError ? 'Tool error' : 'Tool result', resultText(p.content)]); }
+    else if (p.type === 'tool_result') {
+      flush();
+      const raw = resultText(p.content);
+      if (compactTools && raw.length > COMPACT_TOOL_RESULT_CHARS) {
+        const preview = raw.slice(0, 220).replace(/\s+/g, ' ').trim();
+        const refTag = src ? ` [src=${src}; call ctx_source for full ${raw.length} chars]` : ` [compacted ${raw.length} chars]`;
+        out.push([p.isError ? 'Tool error' : 'Tool result', `${preview}…${refTag}`]);
+      } else {
+        out.push([p.isError ? 'Tool error' : 'Tool result', raw]);
+      }
+    }
   }
   flush();
   return out;
 }
 const ROLE_LABEL = { system: 'System', user: 'User', assistant: 'Assistant', tool: 'Tool' };
 // Our history as one text block, for a fresh Claude Code session that never saw it. Keeps the newest messages.
-export function renderTranscript(messages, maxChars) {
+export function renderTranscript(messages, maxChars = MAX_SEED_CHARS, { compactTools = true, sessionId = null } = {}) {
   const entries = [];
   let used = 0, dropped = 0;
+  const keepRawTail = 2;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === 'system') continue;
-    const mine = messageEntries(m).map(([who, text]) => [who, text.trim()]).filter(([, text]) => text).map(([who, text]) => `${who}: ${text}`).join('\n\n');
+    const isOld = i < messages.length - keepRawTail;
+    const src = sessionId ? `turn:${sessionId}:${Number.isInteger(m.turnSeq) ? m.turnSeq : i + 1}` : null;
+    const mine = messageEntries(m, { compactTools: compactTools && isOld, src })
+      .map(([who, text]) => [who, text.trim()])
+      .filter(([, text]) => text)
+      .map(([who, text]) => `${who}: ${text}`)
+      .join('\n\n');
     if (!mine) continue;
     if (used + mine.length > maxChars) { dropped = i + 1; break; }
     entries.unshift(mine); used += mine.length + 2;
