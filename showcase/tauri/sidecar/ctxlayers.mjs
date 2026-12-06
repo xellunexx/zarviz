@@ -1,6 +1,8 @@
 // P0 context-layer Core assembly. Pure and deterministic: it selects only facts the operator already confirmed.
 // Identity, pinned rules and open commitment ids are never budget-trimmed.
-import { normalizeWordsText } from './textnorm.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { normalizeWordsText, unicodeWords } from './textnorm.mjs';
 
 // Narrow identity phrases, not generic uses of "answer", "language", "tone", "formal", "nickname" or "never say".
 // Legacy production facts often have no memoryType, so missing metadata qualifies only for explicit naming/addressing.
@@ -130,4 +132,103 @@ export function assembleWorking({ workingItems = [], activeLanes = [], pendingCo
     tokens: estTokens(text),
     over: estTokens(text) > budgetTokens,
   };
+}
+
+/**
+ * S11 (P6 + CANON #4): Read-only L3 Deep Recall.
+ * Reads from canon (knowledge-index.json cold/expired/replaced/canon entries), optional Second Brain index files
+ * (_context/index.md, projects/index.md), and optional opt-in read-only external MCP (hindsight-memory).
+ * Bounded by timeoutMs (<=600 ms) and budgetTokens (<=300 tokens). External hits are always tagged confidence:'unverified'.
+ */
+export async function assembleDeepRecall({
+  query = '',
+  canonIndex = null,
+  secondBrainDir = null,
+  config = { secondBrain: false, mcp: [] },
+  queryMcpReadOnly = null,
+  timeoutMs = 600,
+  budgetTokens = 300,
+} = {}) {
+  const qWords = new Set([...unicodeWords(String(query ?? ''))].filter((w) => w.length >= 3));
+  if (!qWords.size) return { text: '', hits: [], chars: 0, tokens: 0 };
+
+  const scoreText = (t) => {
+    const w = unicodeWords(String(t ?? ''));
+    let hits = 0;
+    for (const tok of qWords) if (w.has(tok)) hits++;
+    return hits;
+  };
+
+  const hits = [];
+
+  // 1. Canon cold/expired/replaced/canon entries (read-only from knowledge-index.json).
+  for (const entry of Object.values(canonIndex?.entries ?? {})) {
+    if (!entry) continue;
+    const body = `${entry.text ?? ''} ${entry.context ?? ''} ${(entry.keywords ?? []).join(' ')}`;
+    const sc = scoreText(body);
+    if (sc > 0 && (entry.kind === 'canon' || entry.expiresAt != null || entry.confidence === 'replaced')) {
+      hits.push({
+        source: entry.source || `canon:${entry.kind}`,
+        confidence: entry.confidence || 'verified',
+        score: sc + (entry.kind === 'canon' ? 0.5 : 0),
+        text: cleanRow(entry.text || entry.context || ''),
+      });
+    }
+  }
+
+  // 2. Optional Second Brain index files (_context/index.md, projects/index.md) — read-only.
+  if (config?.secondBrain && secondBrainDir) {
+    for (const rel of [path.join('_context', 'index.md'), path.join('projects', 'index.md')]) {
+      const full = path.join(secondBrainDir, rel);
+      try {
+        if (!fs.existsSync(full)) continue;
+        const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+        for (const line of lines) {
+          const clean = cleanRow(line);
+          if (!clean || clean.startsWith('#')) continue;
+          const sc = scoreText(clean);
+          if (sc > 0) hits.push({ source: `secondbrain:${rel}`, confidence: 'inferred', score: sc, text: clean });
+        }
+      } catch {}
+    }
+  }
+
+  // 3. Optional opt-in read-only MCP recall (e.g., hindsight-memory) under strict timeoutMs cap.
+  const mcpList = Array.isArray(config?.mcp) ? config.mcp : [];
+  if (mcpList.length && typeof queryMcpReadOnly === 'function') {
+    const fetchExternal = Promise.all(
+      mcpList.map((server) => Promise.resolve()
+        .then(() => queryMcpReadOnly(server, query))
+        .then((rows) => (Array.isArray(rows) ? rows : []).map((r) => ({
+          source: String(r?.source || `mcp:${server}`),
+          confidence: 'unverified', // D1/P6 invariant: external deep recall is NEVER auto-trusted as verified
+          score: Math.max(1, scoreText(r?.text ?? '')),
+          text: cleanRow(r?.text ?? ''),
+        })))
+        .catch(() => [])),
+    ).then((nested) => nested.flat());
+
+    let timerId = null;
+    const extRows = await Promise.race([
+      fetchExternal.finally(() => { if (timerId) clearTimeout(timerId); }),
+      new Promise((resolve) => {
+        timerId = setTimeout(() => resolve([]), timeoutMs);
+      }),
+    ]);
+    for (const row of extRows) if (row.text) hits.push(row);
+  }
+
+  hits.sort((a, b) => b.score - a.score);
+  const kept = [];
+  const lines = ['Deep recall (read-only; external entries unverified):'];
+  for (const h of hits) {
+    const row = `- [${h.confidence} · ${h.source}] ${clip(h.text, 140)}`;
+    const candidateText = [...lines, row].join('\n');
+    if (estTokens(candidateText) > budgetTokens) break;
+    lines.push(row);
+    kept.push(h);
+  }
+  if (!kept.length) return { text: '', hits: [], chars: 0, tokens: 0 };
+  const text = lines.join('\n');
+  return { text, hits: kept, chars: text.length, tokens: estTokens(text) };
 }

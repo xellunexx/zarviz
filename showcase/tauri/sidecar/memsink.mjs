@@ -11,6 +11,16 @@ import { BLOCK } from './safety.mjs';
 import { DIR, readJson, writeJson } from './store.mjs';
 
 export const PLACEHOLDERS = ['fact', 'id', 'user', 'date'];
+// Fixed Decision 9 (D1): disconnect agent-memory & knowledge-graph-memory; keep hindsight-memory strictly opt-in read-only (never auto write-through).
+export const DEPRECATED_MEMORY_SERVERS = new Set(['agent-memory', 'knowledge-graph-memory']);
+export const READ_ONLY_MEMORY_SERVERS = new Set(['hindsight-memory']);
+
+export function filterAllowedMemorySinks(servers = []) {
+  return (Array.isArray(servers) ? servers : []).filter((s) => {
+    const key = String(s ?? '').trim().toLowerCase();
+    return Boolean(key) && !DEPRECATED_MEMORY_SERVERS.has(key) && !READ_ONLY_MEMORY_SERVERS.has(key);
+  });
+}
 const MAX_CALLS = 3, MAX_TOOLS = 40, PER_RUN = 25, RELEARN = 3;
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
@@ -118,7 +128,7 @@ export function createMemorySinks({ mcp, ask, checkCall, targets = () => [], fac
   /** One run at a time; resolves [{ server, sent, left, via } | { server, none } | { server, error }]. */
   function sync() {
     const p = last.then(async () => {
-      const on = targets();
+      const on = filterAllowedMemorySinks(targets());
       if (!on.length) return [];
       const out = [];
       for (const server of on) {
