@@ -146,10 +146,12 @@ async function testT04ContradictionDetectionAndSupersedeNotDelete() {
   // 5. Replace (supersede-not-delete, Fixed Decision E1): hides old fact as replaced with replacedBy: newId!
   const replacedRes = await queue.confirm(qVal.item.id, { mode: 'replace', replaceId: factPort.id });
   assert.equal(replacedRes.ok, true);
-  const oldPortFact = store.listFacts().find((x) => x.id === factPort.id);
-  assert.ok(oldPortFact, 'T04(E1): replaced fact is KEPT in memory.json, NOT deleted');
+  assert.ok(!store.listFacts().some((x) => x.id === factPort.id), 'T04(E1): replaced fact is hidden from default visible listFacts()');
+  const oldPortFact = store.listAllFacts().find((x) => x.id === factPort.id);
+  assert.ok(oldPortFact, 'T04(E1): replaced fact is KEPT in memory.json / listAllFacts(), NOT deleted');
   assert.equal(oldPortFact.confidence, 'replaced', 'T04(E1): old fact confidence set to replaced');
   assert.equal(oldPortFact.replacedBy, replacedRes.saved.id, 'T04(E1): old fact points to replacedBy: newFact.id');
+  assert.ok(store.listReplacedFacts().some((x) => x.id === factPort.id), 'T04(E1): replaced fact findable via listReplacedFacts()');
   assert.ok(!store.listActiveFacts().some((x) => x.id === factPort.id), 'T04(E1): replaced fact hidden from active prompt selection');
   assert.ok(store.listActiveFacts().some((x) => x.id === replacedRes.saved.id), 'T04(E1): replacement fact active');
 

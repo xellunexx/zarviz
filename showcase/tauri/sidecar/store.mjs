@@ -599,7 +599,9 @@ export async function applySynced({ commitments, facts }, basis, { mergeOnConfli
 
 export const CONFIDENCE_STATES = new Set(['verified', 'inferred', 'unverified', 'disputed', 'replaced']);
 export const isFactExpired = (f, now = Date.now()) => f?.expiresAt != null && Number.isFinite(Number(f.expiresAt)) && Number(f.expiresAt) <= now;
-export const listFacts = () => loadMemory().facts.slice();
+/** Visible facts (excludes superseded/replaced originals which stay hidden on disk per E1, still findable via listAllFacts/listReplacedFacts). */
+export const listFacts = () => loadMemory().facts.filter((f) => f.confidence !== 'replaced');
+export const listAllFacts = () => loadMemory().facts.slice();
 export const listActiveFacts = (now = Date.now()) => loadMemory().facts.filter((f) => !isFactExpired(f, now) && f.confidence !== 'replaced');
 export const listExpiredFacts = (now = Date.now()) => loadMemory().facts.filter((f) => isFactExpired(f, now));
 export const listReplacedFacts = () => loadMemory().facts.filter((f) => f.confidence === 'replaced');

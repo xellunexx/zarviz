@@ -36,7 +36,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listCommitments, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
+  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listAllFacts, listCommitments, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
   ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
@@ -1261,7 +1261,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
     reloadMemory,
     reloadJobs,
     reloadWorkingSet,
-    listFacts,
+    listFacts: listAllFacts,
     listSkills,
     listJobs,
     listCommitments,
@@ -1614,7 +1614,7 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     reloadJobs,
     reloadWorkingSet,
     getRecoveryInfo: getMemoryRecoveryInfo,
-    listFacts,
+    listFacts: listAllFacts,
     listSkills,
     listJobs,
     listCommitments,
@@ -3843,7 +3843,7 @@ async function offerResume(why) {
   if (!turns.length && !cut.length && !recon.visibleDisputed.length) return;
   resumeAsking = true;
   try {
-    logLine('resume_ask', { why, turns: turns.length, agents: cut.length, disputed: recon.visibleDisputed.length, missingFiles: recon.missingFiles.length });
+    logLine('resume_ask', { why, turns: turns.length, agents: cut.length, ...(recon.visibleDisputed.length ? { disputed: recon.visibleDisputed.length } : {}), ...(recon.missingFiles.length ? { missingFiles: recon.missingFiles.length } : {}) });
     if (!turns.length && !cut.length && recon.visibleDisputed.length) {
       const q = resumeQuestion([], [], Date.now(), { disputed: recon.visibleDisputed, missingFiles: recon.missingFiles });
       if (q) await ask({ placeholder: q, choices: ['Inspect later', 'Keep done'], choiceValues: ['later', 'keep'], trustedOnly: true });

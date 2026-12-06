@@ -20,7 +20,7 @@ import { linuxSession, seesPointer } from './platform.mjs';
 import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
-import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
+import { addJob, getJob, jobsText, listJobs, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
 import { reviewQueue } from './reviewqueue.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
@@ -1788,7 +1788,6 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
       // What the ledger would not wire (a fifth lane on a step, a lane that serves another open step, a lane it has no
       // record of) comes back in words.
       execute: async (args) => {
-        const kept = onPlan(args);
         if (Array.isArray(args?.steps) && args.steps.length) {
           planStepsMirror = args.steps.slice(0, 8).map((t) => ({ title: String(t).slice(0, 120), status: 'pending' }));
         }
@@ -1799,7 +1798,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
           if (planStepsMirror[(s?.step ?? 0) - 1]) planStepsMirror[s.step - 1].status = 'skipped';
         }
         if (planStepsMirror.length) await syncPlanSteps(planStepsMirror, { ref: 'plan_steps' }).catch(() => {});
-        return kept?.refused?.length ? `ok. Not wired: ${kept.refused.join(' ')}` : 'ok';
+        const kept = onPlan(args); return kept?.refused?.length ? `ok. Not wired: ${kept.refused.join(' ')}` : 'ok';
       },
     },
     {
@@ -1831,7 +1830,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     },
     ...(jobs ? [{
       name: 'schedule_job',
-      description: `Schedule recurring or one-off background agent work. Unlike remember_commitment (a nudge for ${userName} to do something themselves), the agent does the work at that time. title (2-5 words), brief (standalone), due ("in 10m" or YYYY-MM-DDTHH:mm), repeat (daily|weekdays|weekly|monthly|"every 2 hours"|"mon,wed,fri"), type (researcher|maker|organizer|operator), returns (answer|files), subagent, keywords[], context.`,
+      description: `Schedule recurring or one-off background agent work. Unlike remember_commitment (a nudge for ${userName} to do something themselves), the agent does the work at that time. title (2-5 words), brief (standalone), due ("in 10m" or YYYY-MM-DDTHH:mm), repeat (daily|weekdays|weekly|monthly|"every 2 hours"|"mon,wed,fri"), type (researcher|maker|organizer|operator; operator for a job that works another app on the screen), returns (answer|files), subagent, keywords[], context.`,
       parameters: z.object({
         title: z.string().min(1).max(60), brief: z.string().min(1).max(8000), due: z.string().max(40), repeat: z.string().max(60).optional(),
         type: z.enum(['maker', 'researcher', 'organizer', 'operator']).optional(), returns: z.enum(['files', 'answer']).optional(), subagent: z.string().max(40).optional(),
