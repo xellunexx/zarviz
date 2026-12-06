@@ -57,6 +57,19 @@ async function realBuild() {
   }
   return realMapRun;
 }
+// Deliberate tool inventory: 56 base tools plus these slice tools, by name. A new tool joins this list in the same
+// change that adds it. (The count cannot be derived independently: re-reading the source would mirror the scanner,
+// and the runtime registry from createTools() depends on options, e.g. 26 of the 60 mapped tools with actions off.)
+// working_set (S04), ctx_source (S06), ship_brief (AC4/F3, tools.mjs), list_keywords (O9 T5-2/Q1=A, tools.mjs).
+const SLICE_TOOLS = ['working_set', 'ctx_source', 'ship_brief', 'list_keywords'];
+const EXPECTED_TOOL_COUNT = 56 + SLICE_TOOLS.length;
+// Exact proven onMenu id count: 95 (incl. AC7/S1:326 learnfacts) + desktop_popups (UI-1). Shared by CM-T25 and the
+// property-access check so a deliberate new menu id is recorded once.
+const EXPECTED_MENU_IDS = 96;
+const assertToolInventory = (map) => {
+  for (const name of SLICE_TOOLS) assert.ok(map.tools.some((t) => t.name === name), `deliberate tool ${name} is mapped`);
+  assert.equal(map.tools.length, EXPECTED_TOOL_COUNT);
+};
 const base = (p) => slash(p).split('/').pop();
 const edgeHas = (map, kind, a, b) => map.edges.some((e) => e[0] === kind && e[1] === base(a) && e[2] === base(b));
 const sourceLines = (rel) => fs.readFileSync(path.join(repoRoot, ...rel.split('/')), 'utf8').split(/\r?\n/);
@@ -87,8 +100,7 @@ test('CM-T01', async () => {
     });
   }
   assert.deepEqual(missing, [], `unmapped export lines (${missing.length}/${exportLines})`);
-  // 56 base tools + 3 deliberate slice tools: working_set (S04, sidekick.mjs), ctx_source (S06, sidekick.mjs), ship_brief (AC4/F3, tools.mjs).
-  assert.equal(r.map.tools.length, 59);
+  assertToolInventory(r.map);
   assert.equal(r.map.boundary.tauriCommands.length, 23);
   const tests = execFileSync('git', ['ls-files', 'showcase/tauri/sidecar/test/*.test.mjs'], { cwd: repoRoot, encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   const missingLinks = [];
@@ -105,8 +117,7 @@ test('CM-T01', async () => {
 
 test('CM-T02', async () => {
   const r = await realBuild();
-  // 56 base tools + 3 deliberate slice tools: working_set (S04, sidekick.mjs), ctx_source (S06, sidekick.mjs), ship_brief (AC4/F3, tools.mjs).
-  assert.equal(r.map.tools.length, 59);
+  assertToolInventory(r.map);
   for (const t of r.map.tools) {
     assert.match(t.name, /^[a-z][a-z0-9_-]*$/);
     assert.ok(t.parameters > t.line, `${t.name} has parameters after its name line`);
@@ -401,10 +412,10 @@ test('CM-T25', async () => {
   const outside = menu.filter((x) => x.handler !== 'onMenu').map((x) => `${x.id}@${x.line}:${x.handler}`);
   assert.deepEqual(outside, [], 'menu ids are extracted only inside onMenu or its proven menu delegates');
   const ids = new Set(menu.map((x) => x.id));
-  for (const expected of ['show', 'ask', 'stop', 'thoughts', 'new', 'review_confirm_all', 'voicestudio_check']) {
+  for (const expected of ['show', 'ask', 'stop', 'thoughts', 'new', 'review_confirm_all', 'voicestudio_check', 'desktop_popups']) {
     assert.ok(ids.has(expected), `real onMenu id "${expected}" must be extracted`);
   }
-  assert.equal(menu.length, 95, 'exact proven onMenu id count (95, incl. AC7/S1:326 learnfacts) must be extracted');
+  assert.equal(menu.length, EXPECTED_MENU_IDS, `exact proven onMenu id count (${EXPECTED_MENU_IDS}, incl. AC7/S1:326 learnfacts and UI-1 desktop_popups) must be extracted`);
 });
 
 test('CM-T26', async () => {
@@ -526,7 +537,7 @@ test('CM-T29', async () => {
   const geminiProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.geminiModel = id.slice(12); saveConfig(); if (tts().id === 'gemini') speech.setModel(config.geminiModel); menu();", 'gemini property access');
   const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === elevenProp.line) || (x.id === 'gemini' && x.line === geminiProp.line));
   assert.deepEqual(falseProps, [], 'property access tts().id === must never count as a menu id');
-  assert.equal(menu.length, 95, 'exact proven onMenu id count without property-access false positives');
+  assert.equal(menu.length, EXPECTED_MENU_IDS, 'exact proven onMenu id count without property-access false positives');
   assert.deepEqual(menu.filter((x) => x.handler !== 'onMenu'), [], 'all remaining menu ids are inside onMenu');
 
   const repo = tempRepo();
