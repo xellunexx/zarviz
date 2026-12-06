@@ -186,3 +186,44 @@ export function buildCanon05Telemetry({ canonIndex = null, workingItems = [], ac
     activeLanes: (Array.isArray(activeLanes) ? activeLanes : []).filter((l) => ['working', 'running', 'waiting'].includes(String(l?.state || ''))).length,
   };
 }
+
+/**
+ * S12-B production makeAgent handoff bridge (sidekick.mjs makeAgent):
+ * builds the canonical model-independent handoff packet, injects it into the new model's system prompt
+ * on provider/model switch, and emits canon_05_handoff telemetry.
+ */
+export function prepareAgentHandoff({
+  enabled = true,
+  prevProvider = null,
+  prevModel = null,
+  nextProvider = null,
+  nextModel = null,
+  baseSystem = '',
+  canonIndex = null,
+  facts = null,
+  commitments = null,
+  workingItems = null,
+  activeLanes = [],
+  logLine = null,
+} = {}) {
+  const switched = Boolean((prevProvider && nextProvider && prevProvider !== nextProvider) || (prevModel && nextModel && prevModel !== nextModel));
+  if (!enabled) return { switched, packet: null, system: baseSystem };
+  const packet = buildPacket({
+    profile: profileFor({ provider: nextProvider, model: nextModel }),
+    canonIndex,
+    facts,
+    commitments,
+    workingItems,
+    activeLanes,
+  });
+  if (packet?.text) {
+    logLine?.('canon_05_handoff', {
+      model: nextModel,
+      switched,
+      tokens: packet.tokens,
+      ...buildCanon05Telemetry({ canonIndex, workingItems, activeLanes }),
+    });
+  }
+  const system = switched && packet?.text ? `${baseSystem}\n\n${packet.text}` : baseSystem;
+  return { switched, packet, system };
+}

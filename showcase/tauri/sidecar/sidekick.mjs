@@ -18,7 +18,7 @@ import { createEmbeddedAgentOps, embeddedAgentOpsRoot, handleAgentStop } from '.
 import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
-import { buildCanon05Telemetry, buildPacket, profileFor } from './handoff.mjs';
+import { buildCanon05Telemetry, buildPacket, prepareAgentHandoff, profileFor } from './handoff.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
 import { agentEvents, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
@@ -1270,6 +1270,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
     listCommitments,
     listWorkingItems,
     listCanonEntries,
+    getCodemapPointer: () => projectMap.codemapPointer(),
     logLine,
   });
   const allFacts = listFacts(), knowledgeIndex = loadKnowledgeIndex();
@@ -1542,29 +1543,28 @@ function thinkingFor(slot, provider, model) {
 function makeAgent(cc) {
   const m = getModel(config.model);
   controller = new AbortController();
+  const prevProvider = session?.provider ?? null;
+  const prevModel = session?.model ?? null;
   const prior = forProvider(session?.messages ?? [], session?.provider, config.provider);
   if (session) { session.provider = config.provider; session.model = config.model; }
   agentRoute = config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api';
   if (agentRoute !== 'devin') closeDevinChat(); // another model now: the chat's Devin isn't needed
-  const pkt = config.ctxHandoff !== 'off'
-    ? buildPacket({
-      profile: profileFor({ provider: config.provider, model: config.model }),
-      canonIndex: loadKnowledgeIndex(),
-      facts: listFacts(),
-      commitments: openCommitments(),
-      workingItems: listWorkingItems({ status: 'open' }),
-    })
-    : null;
-  if (pkt?.text) {
-    logLine('canon_05_handoff', {
-      model: config.model,
-      tokens: pkt.tokens,
-      ...buildCanon05Telemetry({ canonIndex: loadKnowledgeIndex(), workingItems: listWorkingItems({ status: 'open' }) }),
-    });
-  }
+  const handoffState = prepareAgentHandoff({
+    enabled: config.ctxHandoff !== 'off',
+    prevProvider,
+    prevModel,
+    nextProvider: config.provider,
+    nextModel: config.model,
+    baseSystem: system(),
+    canonIndex: loadKnowledgeIndex(),
+    facts: listFacts(),
+    commitments: openCommitments(),
+    workingItems: listWorkingItems({ status: 'open' }),
+    logLine,
+  });
   const common = {
     model: config.model,
-    system: system(),
+    system: handoffState.system,
     priorMessages: prior,
     tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools,
     maxTurns: config.lite ? LITE_TURNS : 24,
@@ -1653,6 +1653,7 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     listInflightPending: () => inflight.pending(),
     listWorkingItems,
     listCanonEntries,
+    getCodemapPointer: () => projectMap.codemapPointer(),
     clearLiveBlocks: () => liveBlocks.clear(),
     config,
     logLine,

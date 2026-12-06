@@ -6,7 +6,7 @@
 // T23: Record codemap tied to git commit A, make commit B on tracked repo, invoke projectMap.lookup() and
 //      lanes codemap guard -> visibly labels codemap "STALE (A vs HEAD B)" and syncs codemap pointer to canon index.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s12-'));
 process.env.HOME = tmpHome;
@@ -179,9 +180,131 @@ async function testT23CodemapStalenessGuardAndCanonPointer() {
   console.log(`T23 pass: codemap staleness detected as "${staleCheck.label}" in lookup, lane brief guard, and canon index`);
 }
 
+// S12-W1 (S12-A): Live sidekick.mjs parity wires getCodemapPointer (0 child processes via pure fs HEAD read)
+// and listCanonEntries into both prepareTurnParity and runResync, syncing codemap:jarvis to knowledge-index.json.
+async function testS12W1LiveParityWiresCodemapPointerZeroChildProcs() {
+  assert.equal(typeof projectmap.readCodemapPointerFast, 'function', 'S12-W1: projectmap exports readCodemapPointerFast');
+
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s12-cm-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    const cmDir = path.join(skHome, 'agentops', 'maps', 'jarvis', 'codemap');
+    fs.mkdirSync(skDataDir, { recursive: true });
+    fs.mkdirSync(cmDir, { recursive: true });
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({ onboarded: true, introDone: true, ctxLayers: 'on' }), 'utf8');
+    fs.writeFileSync(path.join(cmDir, 'latest.json'), JSON.stringify({ commit: '0000aaa', dir: '0000aaa', builtAt: Date.now() }), 'utf8');
+
+    const env = { ...process.env, HOME: skHome, USERPROFILE: skHome, JARVIS_DATA_DIR: skDataRoot, JARVIS_NO_UPDATE_CHECK: '1', JARVIS_DEVIN: path.join(skHome, 'no-devin.cmd') };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '', stderr = '';
+    const uiMsgs = [];
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let idx = buf.indexOf('\n'); idx >= 0; idx = buf.indexOf('\n')) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.type === 'ui' && msg.msg) uiMsgs.push(msg.msg);
+        } catch {}
+      }
+    });
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+    const waitFor = async (pred, label, ms = 10_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const hit = pred();
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.fail(`S12-W1: timed out waiting for ${label}\nuiMsgs=${JSON.stringify(uiMsgs.slice(-8))}\nstderr=${stderr.slice(-1000)}`);
+    };
+    try {
+      send({ type: 'ui_ready' });
+      await new Promise((r) => setTimeout(r, 300));
+      send({ type: 'write_tap' });
+      const askMsg = await waitFor(() => uiMsgs.find((m) => m.kind === 'ask' && m.bar === true), 'ask bar');
+      send({ type: 'answer', id: askMsg.id, text: 'Jarvis, resync', trusted: true });
+      await waitFor(() => uiMsgs.find((m) => m.kind === 'say' && typeof m.text === 'string' && m.text.includes('Resynced local state')), 'resync summary');
+
+      const idx = JSON.parse(fs.readFileSync(path.join(skDataDir, 'knowledge-index.json'), 'utf8'));
+      const cm = idx.entries['codemap:jarvis'];
+      assert.ok(cm, 'S12-W1: live sidekick resync parity synced codemap:jarvis into knowledge-index.json');
+      assert.equal(cm.commit, '0000aaa', 'S12-W1: synced codemap commit matches latest.json');
+      assert.equal(cm.stale, true, 'S12-W1: stale codemap detected without spawning git child process');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+
+    const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+    assert.match(skSrc, /prepareTurnParity\(\{[\s\S]{0,500}getCodemapPointer/, 'S12-W1: livePrompt prepareTurnParity passes getCodemapPointer');
+    assert.match(skSrc, /runResync\(\{[\s\S]{0,600}getCodemapPointer/, 'S12-W1: handleResyncAsk runResync passes getCodemapPointer');
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S12-W1 pass: live sidekick.mjs parity syncs codemap:jarvis via fast zero-child-proc getCodemapPointer');
+}
+
+// S12-W2 (S12-B): Production makeAgent handoff call site (prepareAgentHandoff -> buildPacket) produces a real
+// handoff packet on provider/model switch, attaches it to system prompt, logs telemetry, and obeys ctxHandoff:'off'.
+async function testS12W2ProductionMakeAgentHandoffPacket() {
+  assert.equal(typeof handoff.prepareAgentHandoff, 'function', 'S12-W2: handoff exports prepareAgentHandoff');
+
+  const logs = [];
+  const res = handoff.prepareAgentHandoff({
+    enabled: true,
+    prevProvider: 'anthropic',
+    prevModel: 'claude-opus-4-6',
+    nextProvider: 'devin',
+    nextModel: 'swe-2-1-max',
+    baseSystem: 'You are Jarvis.',
+    canonIndex: knowledge.loadKnowledgeIndex(INDEX_FILE),
+    facts: store.listFacts(),
+    commitments: store.openCommitments(),
+    workingItems: workingset.listWorkingItems({ status: 'open' }),
+    logLine: (kind, payload) => logs.push({ kind, payload }),
+  });
+
+  assert.equal(res.switched, true, 'S12-W2: detects cross-provider switch');
+  assert.ok(res.packet?.text && res.packet.text.includes('Always verify outputs before reporting done.'), 'S12-W2: handoff packet includes canonical rule');
+  assert.ok(res.system.startsWith('You are Jarvis.'), 'S12-W2: preserves base system prompt');
+  assert.ok(res.system.includes(res.packet.text), 'S12-W2: attaches handoff packet into switched model system prompt');
+  assert.ok(logs.some((l) => l.kind === 'canon_05_handoff' && l.payload.model === 'swe-2-1-max'), 'S12-W2: logs canon_05_handoff telemetry');
+
+  // Off-switch: ctxHandoff: 'off' returns baseSystem unchanged and logs nothing.
+  const logsOff = [];
+  const resOff = handoff.prepareAgentHandoff({
+    enabled: false,
+    prevProvider: 'anthropic',
+    prevModel: 'claude-opus-4-6',
+    nextProvider: 'devin',
+    nextModel: 'swe-2-1-max',
+    baseSystem: 'You are Jarvis.',
+    canonIndex: knowledge.loadKnowledgeIndex(INDEX_FILE),
+    facts: store.listFacts(),
+    commitments: store.openCommitments(),
+    workingItems: workingset.listWorkingItems({ status: 'open' }),
+    logLine: (kind, payload) => logsOff.push({ kind, payload }),
+  });
+  assert.equal(resOff.system, 'You are Jarvis.', 'S12-W2: ctxHandoff off leaves system prompt unchanged');
+  assert.equal(logsOff.length, 0, 'S12-W2: ctxHandoff off emits no handoff log');
+
+  const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+  assert.match(skSrc, /prepareAgentHandoff\(/, 'S12-W2: sidekick.mjs makeAgent invokes prepareAgentHandoff()');
+  console.log('S12-W2 pass: production makeAgent handoff builds and injects canonical packet on model switch');
+}
+
 try {
   await testT17CrossModelHandoffAndStaleBriefAlert();
   await testT23CodemapStalenessGuardAndCanonPointer();
+  await testS12W1LiveParityWiresCodemapPointerZeroChildProcs();
+  await testS12W2ProductionMakeAgentHandoffPacket();
   console.log('ctx-handoff tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

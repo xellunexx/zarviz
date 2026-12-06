@@ -16,6 +16,83 @@ import { scrubAuditText } from './selfedit.mjs';
 
 export const PROJECT_MAP_VERSION = 1;
 
+/** Pure-fs git HEAD short SHA reader (0 child processes; supports normal repos and worktrees). */
+export function readGitHeadShort(repoDir) {
+  if (!repoDir) return '';
+  try {
+    let gitDir = path.join(repoDir, '.git');
+    if (!fs.existsSync(gitDir)) return '';
+    if (fs.statSync(gitDir).isFile()) {
+      const m = fs.readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/im);
+      if (!m) return '';
+      gitDir = path.resolve(repoDir, m[1].trim());
+    }
+    const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    if (/^[0-9a-f]{7,40}$/i.test(headRaw)) return headRaw.slice(0, 7);
+    const refMatch = headRaw.match(/^ref:\s*(.+)$/i);
+    if (!refMatch) return '';
+    const refRel = refMatch[1].trim();
+    const refPath = path.join(gitDir, refRel);
+    if (fs.existsSync(refPath)) {
+      const sha = fs.readFileSync(refPath, 'utf8').trim();
+      if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha.slice(0, 7);
+    }
+    const commonDirFile = path.join(gitDir, 'commondir');
+    const commonDir = fs.existsSync(commonDirFile)
+      ? path.resolve(gitDir, fs.readFileSync(commonDirFile, 'utf8').trim())
+      : gitDir;
+    const commonRef = path.join(commonDir, refRel);
+    if (fs.existsSync(commonRef)) {
+      const sha = fs.readFileSync(commonRef, 'utf8').trim();
+      if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha.slice(0, 7);
+    }
+    const packed = path.join(commonDir, 'packed-refs');
+    if (fs.existsSync(packed)) {
+      for (const line of fs.readFileSync(packed, 'utf8').split(/\r?\n/)) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const [sha, name] = line.trim().split(/\s+/);
+        if (name === refRel && /^[0-9a-f]{7,40}$/i.test(sha)) return sha.slice(0, 7);
+      }
+    }
+  } catch {}
+  return '';
+}
+
+/**
+ * Fast, zero-child-process codemap pointer reader for per-turn & Phase-1 resync parity (S12-A).
+ * Returns null if no codemap latest.json exists so parity never fabricates empty pointers.
+ */
+export function readCodemapPointerFast({
+  codemapDir = path.join(os.homedir(), 'agentops', 'maps', 'jarvis', 'codemap'),
+  repoDir = '',
+  id = 'jarvis',
+} = {}) {
+  const latestFile = path.join(String(codemapDir || ''), 'latest.json');
+  if (!fs.existsSync(latestFile)) return null;
+  let recordedCommit = '';
+  let dirName = '';
+  try {
+    const latest = JSON.parse(fs.readFileSync(latestFile, 'utf8'));
+    recordedCommit = String(latest?.commit || latest?.dir || '').trim().slice(0, 7);
+    dirName = String(latest?.dir || '').trim();
+  } catch {
+    return null;
+  }
+  if (!recordedCommit) return null;
+  const head = readGitHeadShort(repoDir);
+  const stale = Boolean(recordedCommit && head && !head.startsWith(recordedCommit) && !recordedCommit.startsWith(head));
+  const label = stale ? `STALE (${recordedCommit} vs HEAD ${head})` : `FRESH (${recordedCommit})`;
+  return {
+    id,
+    commit: recordedCommit,
+    head,
+    stale,
+    label,
+    dir: dirName ? path.join(codemapDir, dirName) : codemapDir,
+    source: latestFile,
+  };
+}
+
 /**
  * S12 / T23: Checks codemap/latest.json git commit against tracked repo HEAD, returns exact
  * "STALE (<A> vs HEAD <B>)" label when out of date, and syncs the canonical codemap pointer to knowledge-index.json.
@@ -499,12 +576,18 @@ export function createProjectMap({
     return lines.join('\n');
   }
 
+  function codemapPointer() {
+    if (!resolvedCodemapDir || !repoRoot) return null;
+    return readCodemapPointerFast({ codemapDir: resolvedCodemapDir, repoDir: repoRoot, id: 'jarvis' });
+  }
+
   return {
     ensureReady,
     get: syncIncremental,
     refresh,
     lookup,
     promptSummary,
+    codemapPointer,
     getStats: () => ({ ...stats }),
     cacheFile,
   };
