@@ -1,6 +1,7 @@
 // UI-1: Xel's on/off toggle for pop-ups outside the Jarvis window.
 // - Default ON (today's behaviour, no regression).
-// - OFF stops agent cards, thoughts, outputs, text briefs and event pop-ups from reaching the desktop overlay (`type:'ui'`).
+// - OFF stops agent cards, thoughts, outputs, text briefs and event pop-ups from showing outside the Jarvis window; Jarvis's
+//   own reply, lines and ask field still show (F5: decided per event, test/ui-popups-f5.test.mjs).
 // - The same items still reach the Jarvis panel (`type:'panel'`) and disk logs (`Data/logs/YYYY-MM-DD.log`).
 // - The setting persists in settings.json and survives restart.
 // - Manual-free render check verifies the toggle renders on panel.js General page.
@@ -25,19 +26,19 @@ const uiwire = await import(modUrl('uiwire.mjs'));
 async function testUiWireDesktopPopupsContract() {
   assert.equal(typeof uiwire.shouldSuppressDesktopPopup, 'function', 'UI-1: uiwire.mjs must export shouldSuppressDesktopPopup');
 
+  // F5 (Xel Q5): this list used to expect Jarvis's own reply ('agent', with event types the overlay never handles),
+  // 'say', 'greet' and 'summon' to be suppressed, which the spec forbids (the speech bubble is NOT suppressed). Agent
+  // cards, the monitor and activity are now sent and kept hidden in the overlay (test/ui-popups-f5.test.mjs T1, T5).
+  // What the sidecar itself holds back is the real pop-up events, with the event types it really sends:
   const popupMsgs = [
-    { kind: 'agent', e: { type: 'text_delta', text: 'output brief' } },
-    { kind: 'agent', e: { type: 'thinking_delta', text: 'thought' } },
-    { kind: 'agents', e: { type: 'start', agent: { id: 'a1' } } },
-    { kind: 'agent_monitor', runs: [] },
-    { kind: 'say', text: 'brief summary' },
+    { kind: 'agent', e: { type: 'thinking', text: 'thought' } },
+    { kind: 'agent', e: { type: 'trail', steps: [] } },
+    { kind: 'agent', e: { type: 'draw', beats: [] } },
+    { kind: 'agent', e: { type: 'list_items', items: [] } },
     { kind: 'aside', heard: 'hi', text: 'side reply' },
-    { kind: 'activity', e: { phase: 'tool', text: 'running' } },
-    { kind: 'activity_tick', phase: 'tool' },
     { kind: 'list', items: [] },
-    { kind: 'greet' },
-    { kind: 'summon', show: true },
     { kind: 'holo', op: 'spawn' },
+    { kind: 'holo', op: 'update' },
   ];
   // Default ON (undefined or true): nothing suppressed
   for (const m of popupMsgs) {
@@ -56,6 +57,13 @@ async function testUiWireDesktopPopupsContract() {
     { kind: 'ask', id: 'k1', prompt: 'Allow?' },
     { kind: 'cancel_ask', id: 'k1' },
     { kind: 'esc' },
+    // F5 (Xel Q5): Jarvis's own speech, presence and turn handshakes always pass.
+    { kind: 'agent', e: { type: 'text', text: 'reply' } },
+    { kind: 'agent', e: { type: 'done' } },
+    { kind: 'say', text: 'brief summary' },
+    { kind: 'greet' },
+    { kind: 'summon', show: true },
+    { kind: 'live', state: 'listening' },
   ]) {
     assert.equal(uiwire.shouldSuppressDesktopPopup(keep, { desktopPopups: false }), false, `UI-1: OFF must still pass ${keep.kind}`);
   }
@@ -179,10 +187,14 @@ async function testLiveSidekickDesktopPopupsSuppressAndSurviveRestart() {
       await s1.until(() => todayLog().includes('request_done'), 'request_done written to disk log while popups OFF');
       await new Promise((r) => setTimeout(r, 120));
 
-      const afterOffUi = s1.out.slice(mark).filter((o) => o.type === 'ui').map((o) => o.msg?.kind);
-      const forbidden = ['agent', 'agents', 'agent_monitor', 'say', 'aside', 'activity', 'activity_tick', 'list', 'greet'];
-      const leaked = afterOffUi.filter((k) => forbidden.includes(k));
+      // F5 (Xel Q5): this used to forbid 'agent', 'say' and 'greet' (Jarvis's own reply and lines) and the agent and
+      // activity kinds (now sent and kept hidden in the overlay). It now forbids the real pop-ups and requires the reply.
+      await s1.until(() => s1.out.slice(mark).some((o) => o.type === 'ui' && o.msg?.kind === 'agent' && o.msg.e?.type === 'done'), 'the reply\'s done handshake on the overlay');
+      const afterOffMsgs = s1.out.slice(mark).filter((o) => o.type === 'ui').map((o) => o.msg);
+      const POPUP_EVENTS = ['thinking', 'trail', 'draw', 'list_items'];
+      const leaked = afterOffMsgs.filter((m) => ['aside', 'list', 'holo'].includes(m?.kind) || (m?.kind === 'agent' && POPUP_EVENTS.includes(m.e?.type))).map((m) => `${m.kind}:${m.e?.type ?? m.op ?? ''}`);
       assert.deepEqual(leaked, [], `UI-1: OFF must suppress all desktop pop-up ui events (leaked=${JSON.stringify(leaked)})`);
+      assert.ok(afterOffMsgs.some((m) => m?.kind === 'agent' && m.e?.type === 'text'), 'UI-1 (F5): Jarvis\'s reply still reaches the speech bubble while OFF');
       assert.ok(todayLog().includes('activity') && todayLog().includes('request_done'), 'UI-1: disk logs STILL record activity and request_done while popups OFF');
       assert.ok(s1.out.slice(mark).some((o) => o.type === 'panel'), 'UI-1: Jarvis panel STILL receives state updates while popups OFF');
     } finally {
@@ -200,7 +212,9 @@ async function testLiveSidekickDesktopPopupsSuppressAndSurviveRestart() {
       const restartedState = s2.out.filter((o) => o.type === 'panel' && o.msg?.kind === 'state').at(-1).msg.state;
       assert.equal(restartedState.desktopPopups, false, 'UI-1: desktopPopups=false MUST survive restart');
       const uiKindsOnBoot = s2.out.filter((o) => o.type === 'ui').map((o) => o.msg?.kind);
-      assert.ok(!uiKindsOnBoot.includes('agent_monitor') && !uiKindsOnBoot.includes('greet'),
+      // F5 (Xel Q5): this used to forbid 'greet' (Jarvis's own wave) and 'agent_monitor' (now sent and kept hidden in
+      // the overlay, so the agents' boxes are current when the switch goes back on). It now forbids the boot pop-ups.
+      assert.ok(!uiKindsOnBoot.some((k) => ['list', 'aside', 'holo'].includes(k)),
         `UI-1: restarted sidekick with OFF must not push boot popups (got ${JSON.stringify(uiKindsOnBoot)})`);
       assert.ok(s2.out.some((o) => o.type === 'ui' && o.msg?.kind === 'desktop_popups' && o.msg?.on === false),
         'UI-1: restarted sidekick informs overlay desktop_popups=false on ui_ready');

@@ -71,19 +71,22 @@
     setInterval(() => {
       if (!window.Jarvis?.hitTest) return;
       const rects = [];
-      const grown = (r) => rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16);
-      for (const r of Jarvis.inkRects?.() ?? []) grown(r);
-      const card = Jarvis.panelRect?.();
+      // A box with no size (hidden: display:none reports 0x0 at the corner) takes no clicks.
+      const grown = (r) => { if (r[2] > 0 && r[3] > 0) rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16); };
+      // Desktop pop-ups off: the outside boxes are hidden, so they take no clicks either.
+      const outside = desktopPopups;
+      if (outside) for (const r of Jarvis.inkRects?.() ?? []) grown(r);
+      const card = outside ? Jarvis.panelRect?.() : null;
       if (card) grown(card);
       const bar = Jarvis.askBarRect?.();
       if (bar) grown(bar);
-      for (const r of Jarvis.homeRects?.() ?? []) grown(r);
-      for (const r of Jarvis.holoRects?.() ?? []) grown(r);
-      const pins = Jarvis.pinsRect?.();
+      if (outside) for (const r of Jarvis.homeRects?.() ?? []) grown(r);
+      if (outside) for (const r of Jarvis.holoRects?.() ?? []) grown(r);
+      const pins = outside ? Jarvis.pinsRect?.() : null;
       if (pins) grown(pins);
       const capsule = Jarvis.notchTakes?.() ? Jarvis.notchRect?.() : null;
       if (capsule) grown(capsule);
-      const agentBox = Jarvis.agentBoxRect?.();
+      const agentBox = outside ? Jarvis.agentBoxRect?.() : null;
       if (agentBox) grown(agentBox);
       // Sampled a little past the canvas: hit areas can reach beyond what's drawn.
       const box = Jarvis.hitBox();
@@ -234,10 +237,44 @@
   // One place per setting: in notch mode everything (state and replies) is in the capsule.
   const capR = notchOn;
   const N = () => Jarvis.notch;
-  let showThoughts = false;
-  let desktopPopups = true;
-  const POPUP_KINDS = new Set(['agent', 'agents', 'agent_monitor', 'agent_stop_failed', 'say', 'aside', 'greet', 'intro', 'activity', 'activity_tick', 'list', 'summon', 'holo', 'live']);
-  const thoughtsOn = () => (Jarvis.notch ? !!Jarvis.notch.thoughtsShown : showThoughts);
+  let showThoughts = false, showActivity = true;
+  // Desktop pop-ups (the sidecar's uiwire.mjs owns the table and sends it as popup_policy): OFF hides agent cards,
+  // thoughts, outputs, text briefs and event pop-ups outside the Jarvis window, never Jarvis's own creature, speech
+  // bubble, capsule or ask field. A message is dropped only when the table says 'suppress'; 'keep' ones update their
+  // hidden boxes; everything else plays as usual. With no table yet nothing is dropped (ON is today's behaviour).
+  let desktopPopups = true, popupPolicy = null, lastMonitor = null;
+  const verdictOf = (m) => {
+    if (desktopPopups) return 'show';
+    const rules = popupPolicy?.rules ?? {}, sub = m.e?.type ?? m.op;
+    return (sub != null && rules[`${m.kind}:${sub}`]) || rules[m.kind] || 'show';
+  };
+  // Hidden, not cleared (saved pins and agent rows come back on ON). A box made later (the answer card registers on
+  // first use) is tagged on the next message.
+  const popupStyle = document.createElement('style');
+  popupStyle.textContent = '.jv-popup-off{display:none!important}';
+  document.head?.appendChild?.(popupStyle);
+  // Hidden boxes take no clicks either. Some hit tests read stored geometry, not the page (a pinned drawn card, the
+  // hologram's rect, the agent box), so display:none alone would leave an invisible box catching clicks: while OFF
+  // each outside surface's hit test answers no. One entry per outside surface that has its own hit test.
+  const POPUP_HITS = { card: 'panelHit', ink: 'inkHit', pins: 'pinsHit', agents: 'homeHit', 'agent-box': 'agentBoxHit', holo: 'holoHit' };
+  const gatePopupHits = (outside) => {
+    for (const [id, fn] of Object.entries(POPUP_HITS)) {
+      const f = Jarvis[fn];
+      if (!outside.has(id) || typeof f !== 'function' || f.popupGated) continue;
+      const g = (...a) => (desktopPopups ? f(...a) : false);
+      g.popupGated = true;
+      Jarvis[fn] = g;
+    }
+  };
+  const syncPopupSurfaces = () => {
+    const outside = new Set(popupPolicy?.outside ?? []);
+    gatePopupHits(outside);
+    for (const s of Jarvis.surface?.list?.() ?? []) {
+      if (!outside.has(s.id)) continue;
+      for (const e of s.els ?? (s.el ? [s.el] : [])) e.classList?.toggle('jv-popup-off', !desktopPopups);
+    }
+  };
+  const thoughtsOn = () => desktopPopups && (Jarvis.notch ? !!Jarvis.notch.thoughtsShown : showThoughts);
   if (Jarvis.notch) {
     Jarvis.notch._busy = () => responding;
     Jarvis.notch.onThoughtsOff = () => { if (thought) { thought.end(); thought = null; } };
@@ -343,7 +380,8 @@
         heard = null;
         research = false; fromWeb = false; spoken = '';
         agentish = !!e.agentish;
-        if (agentish) {
+        // The agents' corner hatch is a pop-up: with Desktop pop-ups off the turn starts as any other.
+        if (agentish && desktopPopups) {
           const p = a.visible ? [a.pos.x, a.pos.y - a.pos.r - 28] : cursor ? [cursor[0] + 30, cursor[1] + 26] : [innerWidth / 2, innerHeight / 3];
           Jarvis.agentHome?.hatch(p);
         } else if (notchOn()) N().begin();
@@ -368,8 +406,9 @@
           break;
         }
         if (capR()) {
-          // An answer that turns into points moves to the card, as it does from the bubble.
-          if (LISTY.test(spoken + e.text)) {
+          // An answer that turns into points moves to the card, as it does from the bubble (not with Desktop pop-ups
+          // off: the card is outside the Jarvis window, and the reply is Jarvis's own speech).
+          if (desktopPopups && LISTY.test(spoken + e.text)) {
             const so = (spoken + e.text).replace(/^\s+/, '');
             spoken = ''; research = 'writing';
             N().reset(); N().tool('Writing it up');
@@ -381,7 +420,7 @@
           N().text(e.text);
           break;
         }
-        if (speech && LISTY.test(spoken + e.text)) {
+        if (desktopPopups && speech && LISTY.test(spoken + e.text)) {
           // Move what's been said so far onto the card and carry on there.
           const so = (spoken + e.text).replace(/^\s+/, '');
           speech.end(); a.hush(); speech = null; spoken = '';
@@ -604,21 +643,34 @@
       }
       return;
     }
+    if (m.kind === 'popup_policy') { if (m.policy?.rules) { popupPolicy = m.policy; syncPopupSurfaces(); } return; }
     if (m.kind === 'desktop_popups') {
+      const was = desktopPopups;
       desktopPopups = m.on !== false;
+      syncPopupSurfaces();
+      Jarvis.notch?.setActivity?.(showActivity && desktopPopups);
       if (!desktopPopups) {
+        // Transient pop-ups end; boxes that hold something (pins, the answer card, agent rows) are only hidden.
         if (thought) { thought.end(); thought = null; }
-        Jarvis.notch?.close?.();
+        if (research) { panel()?.end(fromWeb ? 'From the web' : 'Answer'); research = false; } // the rest of the reply goes to the bubble
         Jarvis.agentBox?.collapse?.();
-        Jarvis.pins?.clear?.();
+        Jarvis.agentHome?.hatchOff?.(); // the launch hatch lives on the page itself, outside the hidden corner
+        // The capsule's agent rows and alert pill are pop-ups (Q3): emptied, so they neither freeze nor hold the
+        // capsule open; ON replays the live list and the last snapshot.
+        Jarvis.notch?.setAgents?.([]);
+        Jarvis.notch?.setAgentMonitor?.({ summary: {} });
         Jarvis.ink?.clear?.({ all: true });
+        send({ type: 'ink_cleared' }); // the sidecar forgets the drawn parts too, as on Esc
         Jarvis.holoStage?.close?.('popups_off');
-        const a = getAgent();
-        if (a?.visible) a.hide({ instant: true });
+      } else if (!was) {
+        // Back on: the capsule gets the agents and monitor it was not shown meanwhile (the hidden boxes kept up).
+        Jarvis.notch?.setAgents?.([...liveAgents.values()]);
+        if (lastMonitor) Jarvis.notch?.setAgentMonitor?.(lastMonitor);
       }
       return;
     }
-    if (!desktopPopups && POPUP_KINDS.has(m.kind)) return;
+    if (!desktopPopups) syncPopupSurfaces();
+    if (verdictOf(m) === 'suppress') return;
     if (m.kind === 'ui_prefs') {
       if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
       if (m.showThoughts != null) {
@@ -626,7 +678,7 @@
         Jarvis.notch?.setThoughts?.(showThoughts);
         if (!showThoughts && thought) { thought.end(); thought = null; }
       }
-      if (m.showActivity != null) Jarvis.notch?.setActivity?.(m.showActivity);
+      if (m.showActivity != null) { showActivity = m.showActivity !== false; Jarvis.notch?.setActivity?.(showActivity && desktopPopups); }
       return;
     }
     if (m.kind === 'sound') { if (Jarvis.sfx) Jarvis.sfx.enabled = m.on; return; }
@@ -644,8 +696,10 @@
     // the job, so the job's own box and state are not touched.
     if (m.kind === 'aside') { Jarvis.pins?.aside?.(m.heard, m.text); return; }
     // Unified running-agents monitor & notifications lane (internal + external AgentOps runs).
+    // With Desktop pop-ups off these keep their (hidden) boxes current and stay out of the capsule; ON replays them.
     if (m.kind === 'agent_monitor') {
-      Jarvis.notch?.setAgentMonitor?.(m);
+      lastMonitor = m;
+      if (desktopPopups) Jarvis.notch?.setAgentMonitor?.(m);
       Jarvis.agentBox?.setSnapshot?.(m);
       // The agents' corner reads the same picture: what a row's open process card says.
       Jarvis.agentHome?.setMonitor?.(m);
@@ -653,20 +707,21 @@
     }
     // Background agents, whether or not a sidekick creature is on screen (their corner and the capsule need none).
     if (m.kind === 'agents') {
-      // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins.
+      // A launch flies out of the visible Jarvis (or from the cursor); the hatch, when there is one, wins. Pop-ups
+      // off: no flight (and no sound), the row just opens in the hidden corner.
       const a = getAgent();
-      Jarvis.agentHome?.event(m.e, { from: a?.visible ? [a.pos.x, a.pos.y] : cursor });
+      Jarvis.agentHome?.event(m.e, { from: !desktopPopups ? null : a?.visible ? [a.pos.x, a.pos.y] : cursor });
       // The same agents in the main capsule (notch.js): what each one is doing now, with its own Cancel.
       const ag = m.e?.agent;
       if (ag?.id) {
         if (ag.state === 'working' || ag.state === 'waiting' || ag.state === 'stop_failed') liveAgents.set(ag.id, ag); else liveAgents.delete(ag.id);
-        Jarvis.notch?.setAgents?.([...liveAgents.values()]);
+        if (desktopPopups) Jarvis.notch?.setAgents?.([...liveAgents.values()]);
       }
       return;
     }
     if (m.kind === 'agent_stop_failed') {
       Jarvis.agentHome?.onStopFailed?.(m);
-      Jarvis.notch?.onStopFailed?.(m);
+      if (desktopPopups) Jarvis.notch?.onStopFailed?.(m);
       Jarvis.processCard?.onStopFailed?.(m);
       return;
     }
@@ -727,21 +782,23 @@
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   // So does a Live call, open or being made: Esc hangs it up, the same hang-up as a tap of the talk chord.
-  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || Jarvis.notch?.listenLocked || Jarvis.agentBox?.isExpanded || ask || Jarvis.panel?.isOpen || Jarvis.ink?.playing || Jarvis.ink?.loose || Jarvis.ink?.reminding || Jarvis.holoStage?.busy || hearing || waveTurn || Jarvis.voiceOut?.playing());
+  // With Desktop pop-ups off the outside boxes are hidden: they neither hold Esc nor take a press before Stop.
+  const shownBox = (on) => desktopPopups && !!on;
+  const up = () => !!(liveOn || getAgent()?.visible || Jarvis.notch?.active || Jarvis.notch?.listenLocked || shownBox(Jarvis.agentBox?.isExpanded) || ask || shownBox(Jarvis.panel?.isOpen) || shownBox(Jarvis.ink?.playing) || shownBox(Jarvis.ink?.loose) || shownBox(Jarvis.ink?.reminding) || shownBox(Jarvis.holoStage?.busy) || hearing || waveTurn || Jarvis.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
-    if (Jarvis.agentBox?.isExpanded) { Jarvis.agentBox.collapse(); return; }
+    if (shownBox(Jarvis.agentBox?.isExpanded)) { Jarvis.agentBox.collapse(); return; }
     if (liveOn) { send({ type: 'live_hangup', via: 'esc' }); return; }
     if (hearing || Jarvis.notch?.listenLocked) { hearing = false; Jarvis.notch?.setListenLock?.(false); send({ type: 'listen_cancel' }); return; }
     if (responding || Jarvis.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Jarvis.voiceOut?.stop(); return; }
     // A holographic stage on screen: Esc closes it cleanly.
-    if (Jarvis.holoStage?.busy) { Jarvis.holoStage.close('esc'); return; }
+    if (shownBox(Jarvis.holoStage?.busy)) { Jarvis.holoStage.close('esc'); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
-    if (Jarvis.ink?.busy) { Jarvis.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
-    if (Jarvis.panel?.isOpen) Jarvis.panel.close();
+    if (shownBox(Jarvis.ink?.busy)) { Jarvis.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
+    if (shownBox(Jarvis.panel?.isOpen)) Jarvis.panel.close();
     endTalk(); listen?.close(); listen = null;
     Jarvis.notch?.close();
     if (a.visible) a.hide();

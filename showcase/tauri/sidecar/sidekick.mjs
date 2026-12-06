@@ -85,7 +85,7 @@ import { createLedger } from './ledger.mjs';
 import { createGitProbe } from './gitprobe.mjs';
 import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
 import { createLanes } from './lanes.mjs';
-import { cleanOpacity, createUiWire, shouldSuppressDesktopPopup } from './uiwire.mjs';
+import { cleanOpacity, createPopupGate, createPopupMirror, createUiWire, gatePopupInk, gatePopupTools, popupPolicyMsg, POPUP_OFF_RESULT } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
@@ -116,14 +116,19 @@ let intro = null; // the get-to-know-you chat, while it's on
 // The get-to-know-you chat runs in the guide window: its replies and voice go there, not to the desktop.
 // A reply's voice keeps going where it started, even after the chat ends mid-sentence; "stop" goes to both.
 const guideVoices = new Set();
+// Desktop pop-ups (uiwire.mjs): every overlay message passes one gate that decides per event, and what it holds back
+// goes to the panel's feed and the day log. Built on first use and bound late: logLine and the panel's state come
+// further down this file.
+let popupMirror = null, popupGate = null;
+const popups = () => (popupMirror ??= createPopupMirror({ log: (k, d) => logLine(k, d), refresh: () => { try { panel(); } catch {} } }));
 const ui = (msg) => {
   if (msg.kind === 'speech') {
     if (msg.stop) { send({ type: 'onboard', msg }); return send({ type: 'ui', msg }); }
     if (guideVoices.has(msg.id)) { if (msg.end) guideVoices.delete(msg.id); return send({ type: 'onboard', msg }); }
   }
   if (intro && msg.kind === 'agent') return send({ type: 'onboard', msg: { kind: 'chat', e: msg.e } });
-  if (shouldSuppressDesktopPopup(msg, config)) return;
-  send({ type: 'ui', msg });
+  popupGate ??= createPopupGate({ config: () => config, send: (m) => send({ type: 'ui', msg: m }), mirror: popups() });
+  return popupGate(msg);
 };
 const ob = (msg) => send({ type: 'onboard', msg });
 const say = (text, mood) => (onboarding ? ob({ kind: 'say', text, mood }) : ui({ kind: 'say', text, mood }));
@@ -1107,6 +1112,11 @@ const sinks = createMemorySinks({
   ask: async (o) => oneShot({ ...(await sideRoute()), ...o }), log: (kind, data) => logLine(kind, data), onChange: () => { if (panelOpen) panel(); },
 });
 let requestNo = 0; // the request being answered (nextTurn), for holdAfterLaunch
+// Desktop pop-ups off: a drawing, hologram or list nobody will see answers at once instead of running (uiwire.mjs).
+// Innermost, so the hold after send_agent and the loop guard still see the call first, as they do while ON. The
+// app's own drawings (showcase, welcome tour) call ink.show and pass the same gate.
+gatePopupTools(tools, { config: () => config, mirror: popups() });
+gatePopupInk(ink, { config: () => config, mirror: popups() });
 holdAfterLaunch(tools, () => requestNo);
 // Every call's outcome in the log and a stop for loops (loopguard.mjs), for Classic and Live alike.
 markExternalContentTools(tools, noteExternalContent, undefined, toolInFlight, () => currentDirectApproval);
@@ -1865,8 +1875,11 @@ async function playShowcase() {
   const me = showcase = { id: `showcase-${++showcases}`, watch: null, drawn: false };
   const voice = VOICE_ON() ? speech.start() : null;
   turnVoice = voice;
-  try { await ink.show(showcaseBeats(userName, lookName()), me.id, { fade: 2.5 }); }
-  catch (e) { console.error('showcase', e); if (showcase === me) endShowcase('failed'); }
+  try {
+    // Desktop pop-ups off: nothing can be drawn, so the guide hears at once that it couldn't ('failed' is the answer
+    // it takes at any moment; 'gone' is ignored until it has stepped aside, which would leave it out of the way).
+    if (await ink.show(showcaseBeats(userName, lookName()), me.id, { fade: 2.5 }) === POPUP_OFF_RESULT && showcase === me) endShowcase('failed');
+  } catch (e) { console.error('showcase', e); if (showcase === me) endShowcase('failed'); }
   finally { if (turnVoice === voice) turnVoice = null; voice?.end(); }
 }
 // Ended before it was all drawn (Esc, leaving the step): its voice stops with it.
@@ -3195,10 +3208,14 @@ const shortWhen = (ms, now = Date.now()) => {
   if (ms - now < 6 * 864e5 && ms > now) return `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${t}`;
   return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 };
-function showList({ seconds = 0, flash = null, toggle = false } = {}) {
+// user: the user asked for it (menu, panel button, hotkey, `jarvis --list`). With Desktop pop-ups off it opens the
+// panel on Commitments instead of a card on the desktop; an automatic flash is just held back (uiwire.mjs).
+function showList({ seconds = 0, flash = null, toggle = false, user = false } = {}) {
   const now = Date.now(), L = listItems(now);
   const fmt = (i) => ({ id: i.id, text: i.text, done: i.done, overdue: i.overdue, when: i.due ? `${shortWhen(i.due, now)}${i.repeat ? ' ↻' : ''}` : '' });
-  ui({ kind: 'list', today: L.today.map(fmt), later: L.later.map(fmt), seconds, flash, toggle });
+  const msg = { kind: 'list', today: L.today.map(fmt), later: L.later.map(fmt), seconds, flash, toggle };
+  if (user && config.desktopPopups === false) { popups().add(msg, 'suppress'); openPanel('memory', 'commits'); return; }
+  ui(msg);
 }
 async function toggleItem(id) {
   const c = listItems().today.concat(listItems().later).find((i) => i.id === id);
@@ -3386,6 +3403,7 @@ function panelState() {
     }),
     loggingIn,
     recent: activity.recent,
+    popupFeed: popupMirror ? popupMirror.list() : [], // what Desktop pop-ups off held back (uiwire.mjs)
     usage: usageToday.requests ? { requests: usageToday.requests, tokens: usageToday.tokens } : null,
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text, rule: f.rule === true, confidence: f.confidence ?? null })),
     rules: listRules().slice().reverse().map((f) => ({ id: f.id, text: f.text, confidence: f.confidence ?? null })), ruleStatus: ruleStatus(),
@@ -3586,7 +3604,7 @@ const overlays = () => send({ type: 'overlays', ids: ['sidekick'] });
 // What a second launch asked for (jarvis --list | --talk | --ask).
 async function onCli(action) {
   logLine('cli', { action });
-  if (action === 'list') return showList({ seconds: 20, toggle: true });
+  if (action === 'list') return showList({ seconds: 20, toggle: true, user: true });
   if (action === 'ask') return onMenu('ask');
   if (action !== 'talk' || !VOICE_OK) return;
   if (!config.voice) return say(`Voice is off. Switch it on on the Listening page in ${PANEL}.`, 'happy');
@@ -3650,6 +3668,13 @@ function switchVoiceMode(mode) {
 const uiWire = createUiWire({
   config, save: () => saveConfig(), ui, refresh: () => panel(), copy: (text) => copyText(text, shellCall),
   stop: (via) => { onMenu('stop', via).catch((e) => console.error('stop', e)); }, log: (ev, d) => logLine(ev, d),
+  // Desktop pop-ups: a turn's held thoughts are written when the switch moves (and a new OFF period logs its status
+  // entries afresh); back ON, the agents' boxes and the capsule get the current picture (the same refresh the overlay
+  // gets when it loads).
+  onPopupsChange: (on, was) => {
+    popups().reset();
+    if (on && !was) { agents.sync(); agentMonitor.poll({ forceEmit: true }); }
+  },
 });
 
 async function onMenu(id, via) {
@@ -3878,7 +3903,7 @@ async function onMenu(id, via) {
   else if (id === 'setup') send({ type: 'onboarding' });
   else if (id === 'intro') send({ type: 'onboarding', mode: 'chat' });
   else if (id === 'snap') areaSnap();
-  else if (id === 'list') showList({ seconds: 20 });
+  else if (id === 'list') showList({ seconds: 20, user: true });
   else if (id.startsWith('mic:') && VOICE_OK) { config.mic = id.slice(4, 304); saveConfig(); micPick(); menu(); }
   else if (id === 'mutetalk') { config.muteWhileTalking = config.muteWhileTalking === false; saveConfig(); voiceConfig(); menu(); }
   else if (id === 'autolisten') { config.autoListen = !config.autoListen; saveConfig(); menu(); }
@@ -4344,6 +4369,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (pendingMigrationNotice) { const msg = pendingMigrationNotice; pendingMigrationNotice = null; say(msg, 'happy'); panelNote(msg); }
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
+    ui(popupPolicyMsg()); // the table first, then the saved switch, so the overlay applies OFF with the right one
     ui({ kind: 'desktop_popups', on: config.desktopPopups !== false });
     ui({ kind: 'voice_fx', fx: voiceFxMode() });
     notchUi();
@@ -4395,7 +4421,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // A link clicked on the research card: web and mail links only.
   else if (m.type === 'open_link') { const v = checkLink(m.url); if (v.level === SAFE) openUrl(String(m.url)); else console.error('open_link blocked:', v.reason); }
   else if (m.type === 'list_toggle') toggleItem(String(m.id)).catch((e) => console.error('list', e));
-  else if (m.type === 'show_list') showList({ seconds: 20, toggle: true });
+  else if (m.type === 'show_list') showList({ seconds: 20, toggle: true, user: true });
   // The overlay's drawing: a segment started, a wait for a click or hover ended, a card was closed, a button clicked.
   else if (m.type === 'draw_started') { ink.started(String(m.id), m.seg | 0); if (String(m.id) === showcase?.id) ob({ kind: 'showcase', phase: 'beat', beat: m.seg | 0 }); }
   else if (m.type === 'draw_done') { if (String(m.id) === showcase?.id) showcaseDrawn(); }

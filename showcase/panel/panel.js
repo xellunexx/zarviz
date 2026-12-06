@@ -386,7 +386,24 @@
           state.busy ? btn('Stop', () => act('stop'), { k: 'stop' }) : btn('New chat', () => act('new'), { k: 'new', disabled: !state.canNew, aria: 'Start a new conversation' }),
           mac ? null : btn(`Show ${state.name}`, () => act('show', true), { k: 'show' }))),
       recentList(),
+      heldList(),
     ].flat();
+  }
+  // Desktop pop-ups off: what Jarvis held back from the desktop (thoughts, drawings, lists, agent news), newest first,
+  // so nothing it would have shown is lost. Shown while the switch is off or anything is still listed.
+  const HELD = { thoughts: 'Thought', trail: 'Steps', ink: 'Drawn', pins: 'Aside', holo: 'Hologram', agents: 'Agent', 'agent-box': 'Agents', capsule: 'Activity' };
+  function heldList() {
+    const feed = state.popupFeed ?? [];
+    if (state.desktopPopups !== false && !feed.length) return [];
+    const rows = feed.slice().reverse();
+    const { box, nav } = paged('held', rows, (r) => el('li', { className: 'item held' },
+      el('span', { className: 'mark', 'aria-hidden': 'true' }),
+      el('span', { className: 'text', dir: 'auto', textContent: `${HELD[r.surface] ?? 'Pop-up'}: ${r.text || r.sub || r.kind}${r.n > 1 ? ` ×${r.n}` : ''}`, title: r.text || '' }),
+      el('span', { className: 'meta', textContent: ago(r.at) })), { label: 'Held back from the desktop' });
+    return [
+      el('div', { className: 'group paged' }, el('div', { className: 'ghead' }, el('h2', { textContent: 'Held back from the desktop' })), box),
+      foot(rows.length ? null : el('p', { className: 'usage', textContent: 'Nothing held back yet.' }), nav),
+    ];
   }
   function recentList() {
     const { box, nav } = paged('recent', state.recent, (r) => el('li', { className: `item ${r.kind}` },

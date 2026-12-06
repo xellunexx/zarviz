@@ -9,6 +9,62 @@
 - **F1-R1 Unpinning a rule sticks (review finding, Xel Q7=A):** unpinning left the knowledge index entry at `memoryType: 'rule'` (`buildFactIndexEntry` carried the old entry's type), and a fact typed `memoryType: 'rule'` (the migration's shape) could not be unpinned at all, so hydration turned it back into a rule. That was already true with `ctxLayers` on; F1's standing block made it true with `ctxLayers` off too. `unpinRule` now drops a `rule` memoryType along with the flag, and `buildFactIndexEntry` never carries a stale `rule` type onto a fact that is not a rule (other types still carry over). Measured with a real pin/unpin on disk: after unpin the rule was still sent (off and on), now it is sent in neither, and pinning again brings it back.
 - **F1c-R1:** `ruleRowTokens` matches each rule id's own row prefix, so rule ids with a colon or a space (synced or merged data) are counted too.
 - **F2 Suite green again (`codemap.test.mjs`):** the test hard-coded a 59-tool and a 95-menu-id inventory, which went stale when O9 added the `list_keywords` tool and UI-1 added the `desktop_popups` menu id. The tool count is now spelled out by name (56 base tools plus `working_set`, `ctx_source`, `ship_brief`, `list_keywords`, each asserted present), and CM-T25 and the property-access check share one `EXPECTED_MENU_IDS` (96, `desktop_popups` named). The count is not derived from the source, because that would mirror the scanner under test.
+- **F5 Desktop pop-ups decided per event (UI-1 repair):** UI-1 sorted messages into one suppressed list by top-level `kind`. That one list hid Jarvis's own speech: `agent` replies, `say`, `greet`, `intro` and `summon`. Turning OFF also hid the creature, closed the capsule and deleted saved pins. Suppressed items went nowhere, not even to the panel or the logs. The fix replaces the kind list with one table, `POPUP_POLICY` in `uiwire.mjs`, keyed by `kind:sub` (sub is the agent event type or the holo op) and then by `kind`. Every row gives a verdict (`show` / `suppress` / `keep`), a mirror mode and a reason, and the sidecar seam, the overlay and the panel all read this table. Defects fixed:
+  - **D1–D3:** reply text, `say`, `greet`, `intro` and `summon` always show. OFF no longer hides the creature or closes the capsule.
+  - **D4:** agent `done` and `error` always reach the overlay, so the after-reply listen and the spoken-reply hand-off still run.
+  - **D5:** Esc uses `shownBox()`, which ignores hidden surfaces, so it can still stop a turn or hang up Live.
+  - **D6:** turning OFF→ON resyncs the agent corner, the agent box and the monitor (`agents.sync()`, `agentMonitor.poll({forceEmit:true})`), and the overlay replays its cached rows.
+  - **D7:** each suppressed item is mirrored into an in-memory ring of 50 (`createPopupMirror`), shown on the panel's Home as "Held back from the desktop". Each also writes a `popup_held` log line that carries only lengths, never text (Xel Q1). Activity is not logged twice.
+  - **D8:** pins are hidden, never cleared.
+  - **D9:** `draw`, `holo_*` and `show_list` return at once with a plain "pop-ups are off" result (`gatePopupTools`, wrapped before `guardTools`), instead of a 15 s error or a false success.
+  - **D10:** the OFF ink clear sends `ink_cleared`.
+  - **D11:** see Tests.
+- **F5 review fixes:** an adversarial read-only review (4 reviewers, then a skeptic on each finding) confirmed 18 findings and refuted 3. All confirmed ones are fixed:
+  - **Hidden boxes take no clicks.** Some outside hit tests read stored geometry, not the page: a pinned drawn card, the hologram rect, the agent box. `host.js` now wraps each outside surface's hit test (`POPUP_HITS`, keyed by surface id from the sent table) so it answers no while OFF. On Linux a box with no size adds no click area; before, a hidden thought box made a 16 px patch at the screen corner.
+  - **OFF empties the capsule's agent rows and alert pill (Q3).** Before, they froze and held the capsule open. ON replays them. OFF also ends a launch hatch already on the page; before, it stayed drawn and later flew with sound.
+  - **The activity strip off keeps the capsule's own status.** `notch.js` now records whether the strip set the current status (`setMode(..., fromActivity)`, `st.actMode`). Turning the strip off (`setActivity(false)`) clears only that status. The capsule's own Thinking, reply, Couldn't finish, listening and Allow prompt stay; the mode names overlap, so the check goes by who set the status, not by name. Before, switching OFF mid-turn wiped them, and the same was true of the user's own Show-activity switch.
+  - **Listening holds the capsule open.** Neither of the capsule's auto-close timers (linger, and the fold-away after a finished activity) closes it while it is listening (hold, listen lock, Live call). Before, OFF emptying the agent rows, or an agent simply ending, could close the capsule under an open mic.
+  - **Mirror: status rows no longer bury what was held back.**
+    - A keep row arriving mid-stream no longer splits a turn's thoughts into several rows and lines.
+    - An agent's progress (`agents:update`) is one row per agent, updated in place. A snapshot entry writes one log line per OFF period, even after its row has left the feed. `reset()` runs when the switch moves. Before, it was about 1200 lines an hour per agent.
+    - Status rows have their own budget: the newest 10 of the 50. They can neither push out held items nor be crowded out by them; before, a feed full of held items made each new status row evict itself.
+    - `agents:hatch_off` is a control with no row.
+    - The monitor row counts the running agents (`summary.activeCount`), not every agent in the snapshot.
+    - The refused `show_list` row says where the list is, instead of being empty.
+  - **The pop-up tool gate is innermost.** It is now inside `holdAfterLaunch`, so after a `send_agent` the hold still answers first while OFF.
+  - **`ink.show` is gated too (`gatePopupInk`).** The setup guide's showcase and the welcome tour call it directly. While OFF the showcase answers at once, with no line said over an empty screen. The guide hears `failed` straight away, not after a 15 s wait. A quick `gone` would be dropped, because the guide only takes it after stepping aside, and that would leave the guide out of the way for 90 s. A friendlier "pop-ups are off" message in the guide is left for Xel (QUESTIONS 11).
+  - **Second review round** (read-only, 3 reviewers plus a skeptic each): 4 findings confirmed and fixed (listening capsule closing, statuses cleared by name, self-evicting status rows in a full feed, the guide dropping a quick `gone`), 2 refuted.
+  - **Third review round** (read-only, 2 reviewers plus a skeptic each): 1 finding confirmed and fixed, 1 refuted. While OFF, the panel row that tells the user a Stop failed (and an agent's launch, done or fail row) was pushed out of the feed within about two turns. Every activity event was its own status row (5 or more per turn), filling the 10-row status budget, and a full feed dropped its oldest row of any kind. Fix: the activity strip is a snapshot (one row, its latest status, like an agent's progress), and a full feed drops its oldest held item first, since status rows already have their own budget. ON is unchanged (nothing is mirrored while ON).
+- **F5 decisions (Xel, "Confirm defaults"):**
+  - Q2: the user's own Show list, while OFF, opens the panel on Memory → Commitments.
+  - Q3: in capsule mode, the activity strip, the plan chain, the agent rows and the alert pill count as pop-ups. The reply, ask and listen body stays.
+  - Q4: the pinned copy of an aside is held back. The voice still plays and the panel shows the text.
+  - Agent launch sound is silent while OFF, and list-shaped replies stay in the bubble.
+  - Rust-side effects are out of scope.
+  - The policy reaches the overlay as its own `popup_policy` message before `desktop_popups`, so the existing message shape is unchanged.
+- **F5 tests:**
+  - New file `test/ui-popups-f5.test.mjs`:
+    - verdict lists (T1);
+    - a completeness scan, so every sent kind and agent event has a row (T2);
+    - the seam and the mirror, plus a busy OFF period: split, flood, eviction, per-agent snapshot, hatch_off, monitor count (T3, T3b), and a failed Stop and an agent launch outliving ten turns of activity and 120 held items (T3c);
+    - the wire (T4);
+    - a vm harness that runs the real `host.js` (T5): hit tests, the capsule's agent rows and pill, the hatch, `ui_prefs` while OFF, capsule-mode list replies;
+    - Linux click areas (T5b);
+    - the real `notch.js` activity switch (T9);
+    - the tool and `ink.show` gates, their order inside `holdAfterLaunch` and `guardTools`, and the hold winning while OFF (T7, T7b);
+    - the panel render (T8);
+    - a live sidekick started with OFF saved (T6): Q2 opens Memory → Commitments with the held list in the feed, and the showcase answers `failed` within 5 s.
+  - 46 mutants, all killed: 18 for the design and 28 for the three review rounds, each reverting one fix.
+  - In `test/ui-popups-toggle.test.mjs`, Xel Q5 approved replacing the lines that encoded D1–D3, each with a stricter assertion that matches the spec:
+    - the "pop-up" sample list used e.types the host never handles (`text_delta`, `thinking_delta`) and treated `agent`, `say` and `greet` as pop-ups. It now uses real pop-ups: thinking, trail, draw, list_items, aside, list, and holo spawn/update.
+    - the keep list now includes agent text/done, say, greet, summon and live.
+    - the OFF-reply assertion (~l.183) required agent messages to be absent. It now requires `done`/`text` and forbids aside, list, holo and the pop-up agent events.
+    - the boot assertion (~l.203) forbade `greet`. It now forbids list, aside and holo only.
+  - Also replaced, outside the lines design §6.1 listed. They follow from the confirmed table's `keep` verdict and are flagged for Xel's ratification:
+    - `agents`, `agent_monitor`, `activity` and `activity_tick` left the "suppressed at the seam" sample list (old l.31, 32, 35, 36) and the OFF forbidden list (old l.183).
+    - `agent_monitor` left the restart boot check (old l.203).
+    - Keep items are sent so the hidden boxes stay current. Their "never drawn while OFF" guarantee is now asserted on the overlay: T5 checks no capsule agent rows, alert pill or Stop row while OFF, the activity strip off even after `ui_prefs`, and agent rows with no launch flight.
+- **Not caused by F5:** `test/canon-gate.test.mjs` T-LAW2 and `test/canon-skills.test.mjs` fail with "Blocked by AgentOps LAW gate (check-brief-v4 CANON FAIL)" / "Missing timestamp: Requested by line…". Full run: 206 files, 204 pass, these 2 fail. Each fails the same way on a copy of the tree with the F5 files restored from HEAD. The external brief checker it calls (`agentops/briefs/check-brief-v4.ps1`) changed at 23:00 on 2026-12-06, after a passing full run at 22:54. AgentOps gate code is out of scope here.
 
 ### Memory recall selection (O9), turn-4 close-out tests, and Desktop pop-ups toggle (UI-1)
 - **O9 Ambient fact selection (T5-1):** Added `selectRelevantFacts` in `store.mjs` (Unicode tokens, distinctive df <= 5% over fact+skill corpus, morph-tolerant match, >=2 shared tokens, cap 8, no newest-8 or 40-fact fill) and wired `knowledge.mjs` to render `Memory (relevant):` instead of `Memory fallback`.

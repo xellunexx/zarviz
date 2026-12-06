@@ -579,8 +579,11 @@
   const labelShown = (m) => m !== 'talk' && !(drop() && m === 'listen' && !st.listenLock);
   const looks = (m, words) => `${m === 'listen' || m === 'talk' ? 'wave' : ''}|${labelShown(m) ? words : ''}`;
   const settle = (to) => { el.dataset.mode = to.mode; label.textContent = to.words; };
-  const setMode = (m, words) => {
+  // fromActivity: the activity strip set this status (not the capsule's own turn, listen or ask), so turning the strip
+  // off may take it away (setActivity).
+  const setMode = (m, words, fromActivity = false) => {
     st.mode = m;
+    st.actMode = !!fromActivity;
     const cur = { mode: el.dataset.mode ?? '', words: label.textContent };
     const to = { mode: m ?? '', words: words ?? cur.words };
     if (looks(to.mode, to.words) === looks(cur.mode, cur.words)) {
@@ -1005,14 +1008,16 @@
     renderActivity(now);
     const curActivity = activityCurrent();
     if (st.activityOn && curActivity && !playing && !st.listening && st.mode !== 'listen' && st.mode !== 'ask') {
-      if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) setMode('error', "Jarvis isn't responding");
-      else if (curActivity.state === 'running' || curActivity.state === 'waiting') setMode(activityMode(curActivity), activityWords(now));
+      if (st.activityOpen && st.activityTickAt && now - st.activityTickAt > 6000) setMode('error', "Jarvis isn't responding", true);
+      else if (curActivity.state === 'running' || curActivity.state === 'waiting') setMode(activityMode(curActivity), activityWords(now), true);
     }
-    if (st.activityDoneAt && !st.activityOpen && now - st.activityDoneAt > 5000 && !st.text && !st.pinnedText && !st.prompt && !st.agents.length && !monitorBusy()) { st.activityDoneAt = 0; close(); }
+    // Listening (a hold, the listen lock, a Live call) is the capsule's own: no timer closes it under an open mic.
+    const hearing = st.listening || st.listenLock;
+    if (!hearing && st.activityDoneAt && !st.activityOpen && now - st.activityDoneAt > 5000 && !st.text && !st.pinnedText && !st.prompt && !st.agents.length && !monitorBusy()) { st.activityDoneAt = 0; close(); }
     // Persistence rule: when output text is displayed, never auto-dismiss on a timer; wait for deliberate Minimize or Close.
     if (st.open && st.lingerAt && !st.prompt && !st.text && !st.pinnedText && !st.agents.some((a) => a.state === 'working' || a.state === 'waiting') && !monitorBusy()) {
       const speaking = st.speech ? !R.voiceOut?.finished?.(st.speech) : playing;
-      if (speaking || st.hover) st.lingerAt = now;
+      if (speaking || st.hover || hearing) st.lingerAt = now;
       else if (now - st.lingerAt > st.linger) close();
     }
     raf = requestAnimationFrame(frame);
@@ -1538,7 +1543,7 @@
       if (mode != null) { setMode(mode, words ?? ''); return; }
       if (st.prompt) { setMode('ask', 'Needs your OK'); return; }
       const cur = activityCurrent();
-      if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) { setMode(activityMode(cur), activityWords()); return; }
+      if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) { setMode(activityMode(cur), activityWords(), true); return; }
       if (R.notch._busy?.()) { setMode(st.text ? 'reply' : 'think', st.text ? '' : 'Thinking'); return; }
       if (st.mode === 'listen') setMode('done', '');
     },
@@ -1559,7 +1564,7 @@
       if (st.prompt) { setMode('ask', 'Needs your OK'); return; }
       if (R.notch._busy?.()) {
         const cur = activityCurrent();
-        if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) setMode(activityMode(cur), activityWords());
+        if (st.activityOn && cur && (cur.state === 'running' || cur.state === 'waiting')) setMode(activityMode(cur), activityWords(), true);
         else setMode(st.text ? 'reply' : 'think', st.text ? '' : 'Thinking');
       } else if (!st.text && !st.pinnedText && !st.agents.length && !monitorBusy()) {
         close();
@@ -1673,7 +1678,9 @@
       st.activityOn = on !== false;
       renderActivity();
       renderChain();
-      if (!st.activityOn) setMode(null, '');
+      // Off clears only a status the activity strip put there. The capsule's own (its turn's Thinking, a reply,
+      // Couldn't finish, listening, an Allow prompt) stays: the mode names overlap, so it goes by who set it.
+      if (!st.activityOn && st.actMode) setMode(null, '');
       if (st.open) apply(want());
     },
     activity(e) {
@@ -1691,7 +1698,7 @@
       renderActivity();
       renderChain();
       if (!st.activityOn || !notchEnabled) return;
-      if (!st.listening) setMode(activityMode(ev), activityWords());
+      if (!st.listening) setMode(activityMode(ev), activityWords(), true);
       show();
       refit();
     },
