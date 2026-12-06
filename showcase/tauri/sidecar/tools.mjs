@@ -357,7 +357,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false } = {}) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false, goalLock = null } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -459,6 +459,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   let pendingPolicyConfirm = false;
   let planStepsMirror = [];
   function ensureNoPendingApproval() {
+    if (goalLock?.hasPendingCard?.()) {
+      throw new Error('Blocked for safety: a Goal Lock card is waiting for Xel. Never click or type on it yourself.');
+    }
     if (agentPolicies?.hasPending?.() || pendingPolicyConfirm) {
       throw new Error('Blocked for safety: an operator approval prompt is waiting for human input. Never click or type to approve your own edit.');
     }
