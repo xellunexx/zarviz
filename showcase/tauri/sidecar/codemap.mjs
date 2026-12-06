@@ -12,7 +12,8 @@ export const CODEMAP_VERSION = 1;
 export const GENERATOR = 'codemap.mjs@1';
 export const INDEX_BUDGET = 4096;
 export const CARD_BUDGET = 8192;
-export const JSON_BUDGET = 400 * 1024;
+// Expanded from 400 KiB to 512 KiB after S04-S12 added canonical context-layer modules (workingset, reconcile, rolling, ctxtrigger, migrate-unify, handoff).
+export const JSON_BUDGET = 512 * 1024;
 export const defaultOutDir = () => process.env.JARVIS_CODEMAP_DIR || path.join(os.homedir(), 'agentops', 'maps', 'jarvis', 'codemap');
 
 const SCAN_EXTS = new Set(['.mjs', '.js', '.rs', '.swift']);

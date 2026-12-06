@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildCodemap, cardText, collectVerification, findMatchingBrace, verifyCodemap } from '../codemap.mjs';
+import { JSON_BUDGET, buildCodemap, cardText, collectVerification, findMatchingBrace, verifyCodemap } from '../codemap.mjs';
 
 const TESTS = new Map();
 const test = (id, fn) => TESTS.set(id, fn);
@@ -87,7 +87,8 @@ test('CM-T01', async () => {
     });
   }
   assert.deepEqual(missing, [], `unmapped export lines (${missing.length}/${exportLines})`);
-  assert.equal(r.map.tools.length, 56);
+  // 56 base tools + 2 deliberate slice tools: working_set (S04, sidekick.mjs) and ctx_source (S06, sidekick.mjs).
+  assert.equal(r.map.tools.length, 58);
   assert.equal(r.map.boundary.tauriCommands.length, 23);
   const tests = execFileSync('git', ['ls-files', 'showcase/tauri/sidecar/test/*.test.mjs'], { cwd: repoRoot, encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   const missingLinks = [];
@@ -104,7 +105,8 @@ test('CM-T01', async () => {
 
 test('CM-T02', async () => {
   const r = await realBuild();
-  assert.equal(r.map.tools.length, 56);
+  // 56 base tools + 2 deliberate slice tools: working_set (S04, sidekick.mjs) and ctx_source (S06, sidekick.mjs).
+  assert.equal(r.map.tools.length, 58);
   for (const t of r.map.tools) {
     assert.match(t.name, /^[a-z][a-z0-9_-]*$/);
     assert.ok(t.parameters > t.line, `${t.name} has parameters after its name line`);
@@ -128,7 +130,8 @@ test('CM-T04', async () => {
   const r = await realBuild();
   assert.equal(r.map.version, 1);
   assert.ok(Buffer.byteLength(r.outputs['index.md']) <= 4096);
-  assert.ok(Buffer.byteLength(r.outputs['codemap.json']) <= 400 * 1024);
+  // Budget raised to JSON_BUDGET (512 KiB) for S04-S12 canonical context-layer modules.
+  assert.ok(Buffer.byteLength(r.outputs['codemap.json']) <= JSON_BUDGET);
   for (const [name, text] of Object.entries(r.outputs)) if (name.startsWith('cards/')) assert.ok(Buffer.byteLength(text) <= 8192, `${name} over budget`);
   for (const key of ['files', 'symbols', 'tools', 'stores', 'boundary', 'config', 'edges', 'safetyCore', 'commands']) assert.ok(key in r.map, `${key} missing`);
   const json = JSON.parse(r.outputs['codemap.json']);
