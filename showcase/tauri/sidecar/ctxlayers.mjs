@@ -92,3 +92,41 @@ export function assembleCore({ facts = [], commitments = [], commitmentRows = nu
     over: estTokens(text) > budgetTokens,
   };
 }
+
+/** L1 Working layer (S04): operational open items, promises, and active lanes that survive fold & restart. */
+export function assembleWorking({ workingItems = [], activeLanes = [], pendingCount = 0, budgetTokens = 800 } = {}) {
+  const open = (workingItems ?? []).filter((w) => !w.status || w.status === 'open');
+  const lanes = (activeLanes ?? []).filter((l) => l && (!l.state || ['working', 'running', 'waiting', 'stop_failed'].includes(String(l.state))));
+  if (!open.length && !lanes.length && !pendingCount) {
+    return { text: '', workingIds: [], laneIds: [], chars: 0, tokens: 0, over: false };
+  }
+  let rowChars = Infinity;
+  const render = () => {
+    const lines = ['Working set (open work & promises; survives restart & fold):'];
+    for (const w of open) {
+      const refTag = w.ref ? ` [ref:${w.ref}]` : '';
+      lines.push(clip(`- ${w.id} (${w.kind || 'open'}): ${cleanRow(w.text)}${refTag}`, rowChars));
+    }
+    if (lanes.length) {
+      lines.push('Active lanes:');
+      for (const l of lanes) {
+        lines.push(clip(`- ${l.id}: ${cleanRow(l.name || l.title || l.id)} [${l.state || 'working'}]`, rowChars));
+      }
+    }
+    if (pendingCount > 0) {
+      lines.push(`Pending review queue items: ${pendingCount}`);
+    }
+    return lines.join('\n');
+  };
+  let text = render();
+  if (estTokens(text) > budgetTokens) { rowChars = 100; text = render(); }
+  if (estTokens(text) > budgetTokens) { rowChars = 64; text = render(); }
+  return {
+    text,
+    workingIds: open.map((w) => w.id),
+    laneIds: lanes.map((l) => l.id),
+    chars: text.length,
+    tokens: estTokens(text),
+    over: estTokens(text) > budgetTokens,
+  };
+}

@@ -73,7 +73,7 @@ function testAC4aSingleWritePathGrepOracle() {
   assert.deepEqual(violations, [], `AC4a single-write-path violations:\n${violations.join('\n')}`);
 
   // Verify every canonical store module imports memunify.mjs so parity is unavoidable.
-  for (const storeFile of ['store.mjs', 'jobs.mjs', 'skills.mjs', 'knowledge.mjs']) {
+  for (const storeFile of ['store.mjs', 'jobs.mjs', 'skills.mjs', 'knowledge.mjs', 'workingset.mjs']) {
     const src = fs.readFileSync(path.join(sidecarDir, storeFile), 'utf8');
     assert.match(src, /from\s+['"]\.\/memunify\.mjs['"]/, `AC4a: ${storeFile} must route canonical parity through memunify.mjs`);
   }
@@ -94,6 +94,7 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     const skills = await import(modUrl('skills.mjs'));
     const knowledge = await import(modUrl('knowledge.mjs'));
     const memunify = await import(modUrl('memunify.mjs'));
+    const workingset = await import(modUrl('workingset.mjs'));
 
     const DATA_DIR = store.DIR;
     const INDEX_FILE = path.join(DATA_DIR, 'knowledge-index.json');
@@ -150,6 +151,13 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     await jobs.markRun(job.id, { agentId: 'ag-canon' }, now);
     // 5. Commitment
     const commitment = await store.addCommitment('Ship unified canonical memory sweep', now + 7_200_000, 'commitment');
+    // 6. Working set item (S04) — synced unconditionally even with ctxWorkingSet: 'off'
+    const workingItem = await workingset.addWorkingItem({
+      kind: 'promise',
+      text: 'Verify canonical working-set parity after restart',
+      ref: 'lane-canon-ws',
+      keywords: ['workingset'],
+    });
     await store.flushWrites();
 
     const idx = knowledge.loadKnowledgeIndex(INDEX_FILE);
@@ -169,10 +177,12 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     assertCanonFields(idx.entries[`job:${job.id}`], 'job');
     assert.equal(idx.entries[`job:${job.id}`].runs, 1, 'AC4b(job): markRun synced into index');
     assertCanonFields(idx.entries[`commitment:${commitment.id}`], 'commitment');
+    assertCanonFields(idx.entries[`working:${workingItem.id}`], 'working');
 
-    // Delete commitment and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild both.
+    // Delete commitment, working item, and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild all.
     delete idx.entries[`fact:${fact.id}`];
     delete idx.entries[`commitment:${commitment.id}`];
+    delete idx.entries[`working:${workingItem.id}`];
     fs.writeFileSync(INDEX_FILE, JSON.stringify(idx, null, 2), 'utf8');
 
     const parity = memunify.prepareTurnParity({
@@ -181,13 +191,15 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
       listSkills: () => skills.listSkills(),
       listJobs: () => jobs.listJobs(),
       listCommitments: () => store.listCommitments(),
+      listWorkingItems: () => workingset.listWorkingItems(),
       indexFile: INDEX_FILE,
     });
-    assert.ok(parity.rebuilt >= 2, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
+    assert.ok(parity.rebuilt >= 3, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
 
     const repaired = knowledge.loadKnowledgeIndex(INDEX_FILE);
     assert.ok(repaired.entries[`fact:${fact.id}`], 'AC4b: deleted fact rebuilt unconditionally');
     assert.ok(repaired.entries[`commitment:${commitment.id}`], 'AC4b: deleted commitment rebuilt unconditionally');
+    assert.ok(repaired.entries[`working:${workingItem.id}`], 'AC4b: deleted working item rebuilt unconditionally');
 
     console.log('AC4b pass: all canonical kinds synced with keywords/context/source/confidence with every off-switch OFF');
   } finally {

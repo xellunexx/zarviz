@@ -392,6 +392,62 @@ export function syncCommitmentsBatchToIndex(commitments = [], indexFile = defaul
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
 }
 
+export function buildWorkingIndexEntry(item, existing = null) {
+  const id = String(item.id);
+  const text = String(item.text ?? '').trim();
+  const keywords = deriveKeywords(text, item.keywords?.length ? item.keywords : existing?.keywords, 'working');
+  return {
+    kind: 'working',
+    id,
+    workingKind: String(item.kind || 'open'),
+    text,
+    ref: item.ref ?? null,
+    status: String(item.status || 'open'),
+    keywords,
+    context: String(item.context || existing?.context || text).trim().slice(0, 400),
+    source: String(item.source || existing?.source || 'working-set.json'),
+    confidence: String(item.confidence || existing?.confidence || 'verified'),
+  };
+}
+
+export function syncWorkingItemToIndex(item, indexFile = defaultIndexFile()) {
+  if (!item?.id) return null;
+  const { index } = readIndexSync(indexFile);
+  const key = `working:${item.id}`;
+  const entry = buildWorkingIndexEntry(item, index.entries[key]);
+  index.entries[key] = entry;
+  ensureSubjects(index, entry.keywords);
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return entry;
+}
+
+export function removeWorkingItemFromIndex(id, indexFile = defaultIndexFile()) {
+  if (!id) return false;
+  const { index } = readIndexSync(indexFile);
+  const key = `working:${id}`;
+  if (!(key in index.entries)) return false;
+  delete index.entries[key];
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return true;
+}
+
+export function syncWorkingBatchToIndex(items = [], indexFile = defaultIndexFile()) {
+  const { index } = readIndexSync(indexFile);
+  const liveIds = new Set();
+  for (const w of items) {
+    if (!w?.id) continue;
+    liveIds.add(String(w.id));
+    const key = `working:${w.id}`;
+    const entry = buildWorkingIndexEntry(w, index.entries[key]);
+    index.entries[key] = entry;
+    ensureSubjects(index, entry.keywords);
+  }
+  for (const k of Object.keys(index.entries)) {
+    if (k.startsWith('working:') && !liveIds.has(k.slice(8))) delete index.entries[k];
+  }
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+}
+
 /** Sole canonical index writer helpers delegated to by knowledge.mjs. */
 export function writeIndexOverlay(index, indexFile = defaultIndexFile()) {
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });

@@ -41,7 +41,8 @@ import {
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
 import { createConfigReloader, isResyncAsk, prepareTurnParity, runResync, setAutoReloadEnabled } from './memunify.mjs';
-import { assembleCore, markIdentityFacts } from './ctxlayers.mjs';
+import { assembleCore, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
+import { ingestOpenItems, listWorkingItems, reloadWorkingSet } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
@@ -156,7 +157,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off',
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on',
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1223,10 +1224,12 @@ const livePrompt = (context = '', { live = false } = {}) => {
     reloadConfig: reloadConfigIfChanged,
     reloadMemory,
     reloadJobs,
+    reloadWorkingSet,
     listFacts,
     listSkills,
     listJobs,
     listCommitments,
+    listWorkingItems,
     logLine,
   });
   const allFacts = listFacts(), knowledgeIndex = loadKnowledgeIndex();
@@ -1251,8 +1254,11 @@ ${selfEditLine}${policyLine}
 ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? `; ${circleHow()}` : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Jarvis app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const openBlock = ctxOn ? '' : open ? `Open commitments:\n${open}` : 'No open commitments.';
+  const workingSetBlock = (ctxOn && config.ctxWorkingSet !== 'off')
+    ? assembleWorking({ workingItems: listWorkingItems({ status: 'open' }), pendingCount: reviewQueue.list().length })
+    : null;
   const doneBlock = done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : '';
-  const memory = `${core?.text ? `Core memory (always current):\n${core.text}\n` : ''}${openBlock}${doneBlock}
+  const memory = `${core?.text ? `Core memory (always current):\n${core.text}\n` : ''}${workingSetBlock?.text ? `${workingSetBlock.text}\n` : ''}${openBlock}${doneBlock}
 ${knowledge.text || `You don't know anything lasting about ${userName} yet.`}${working ? `
 ${working}` : ''}${monitored ? `
 ${monitored}` : ''}`;
@@ -1548,11 +1554,13 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     reloadConfig: reloadConfigIfChanged,
     reloadMemory,
     reloadJobs,
+    reloadWorkingSet,
     getRecoveryInfo: getMemoryRecoveryInfo,
     listFacts,
     listSkills,
     listJobs,
     listCommitments,
+    listWorkingItems,
     clearLiveBlocks: () => liveBlocks.clear(),
     config,
     logLine,
@@ -1726,6 +1734,7 @@ function maybeCompact() {
       const folded = reviewableTurns(s, plan.folded);
       const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(folded, userName, stripNote), name: userName }) });
       const out = parseBrain(text, { knownIds: facts.map((f) => f.id), wantSummary: true });
+      if (out.open?.length) await ingestOpenItems(out.open, { source: 'fold' }).catch(() => {});
       const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });
       if (s !== session) { logLine('compact_dropped', { session: s.id, why: 'new conversation' }); return; }
       pendingFold = { session: s, plan, summary: out.summary, model, ms: Date.now() - t0, facts: learned.length };
@@ -1806,6 +1815,7 @@ async function memoryPassNow(s, why) {
     try {
       sideRouted ??= await sideRoute();
       const out = messages.length ? await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) }) : null;
+      if (out?.open?.length) await ingestOpenItems(out.open, { source: `memory:${why}` }).catch(() => {});
       const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];
       learned.push(...got);
       if (out) logLine('memory', { why, session: s.id, model: out.model, ms: Date.now() - t0, read: messages.length, facts: got.length, replaced: out.facts.filter((f) => f.replaces).length });
