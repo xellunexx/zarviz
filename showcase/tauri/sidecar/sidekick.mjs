@@ -18,6 +18,7 @@ import { createEmbeddedAgentOps, embeddedAgentOpsRoot, handleAgentStop } from '.
 import { createAgentMonitor } from './agentmonitor.mjs';
 import { createCapabilityRegistry } from './capabilities.mjs';
 import { createProjectMap } from './projectmap.mjs';
+import { buildCanon05Telemetry, buildPacket, profileFor } from './handoff.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
 import { agentEvents, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
@@ -159,7 +160,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', ctxConfidence: 'on', mcpLiveToolIndex: false, memorySinks: [], ctxDeep: { secondBrain: false, mcp: [] }, learnSkills: false, learnFacts: true, memCaptureRouter: true,
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', ctxConfidence: 'on', ctxHandoff: 'on', mcpLiveToolIndex: false, memorySinks: [], ctxDeep: { secondBrain: false, mcp: [] }, learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1513,6 +1514,22 @@ function makeAgent(cc) {
   if (session) { session.provider = config.provider; session.model = config.model; }
   agentRoute = config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api';
   if (agentRoute !== 'devin') closeDevinChat(); // another model now: the chat's Devin isn't needed
+  const pkt = config.ctxHandoff !== 'off'
+    ? buildPacket({
+      profile: profileFor({ provider: config.provider, model: config.model }),
+      canonIndex: loadKnowledgeIndex(),
+      facts: listFacts(),
+      commitments: openCommitments(),
+      workingItems: listWorkingItems({ status: 'open' }),
+    })
+    : null;
+  if (pkt?.text) {
+    logLine('canon_05_handoff', {
+      model: config.model,
+      tokens: pkt.tokens,
+      ...buildCanon05Telemetry({ canonIndex: loadKnowledgeIndex(), workingItems: listWorkingItems({ status: 'open' }) }),
+    });
+  }
   const common = {
     model: config.model,
     system: system(),

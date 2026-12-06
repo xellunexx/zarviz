@@ -161,6 +161,9 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     // 7. Canon entry (S07) — synced unconditionally even with memCaptureRouter: false
     const canonEntries = [{ id: 'canon-ac4', text: 'All memory stores sync canonically.', keywords: ['canon'], context: 'Unconditional canon entry' }];
     memunify.syncCanonEntriesToIndex(canonEntries, INDEX_FILE);
+    // 8. Codemap pointer (S12) — synced unconditionally even with ctxHandoff: 'off'
+    const codemapPtr = { id: 'jarvis', commit: 'aaa1111', head: 'bbb2222', stale: true, dir: tmpHome };
+    memunify.syncCodemapPointerToIndex(codemapPtr, INDEX_FILE);
     await store.flushWrites();
 
     const idx = knowledge.loadKnowledgeIndex(INDEX_FILE);
@@ -182,12 +185,14 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     assertCanonFields(idx.entries[`commitment:${commitment.id}`], 'commitment');
     assertCanonFields(idx.entries[`working:${workingItem.id}`], 'working');
     assertCanonFields(idx.entries['canon:canon-ac4'], 'canon');
+    assertCanonFields(idx.entries['codemap:jarvis'], 'codemap');
 
-    // Delete commitment, working item, canon entry, and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild all.
+    // Delete commitment, working item, canon entry, codemap pointer, and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild all.
     delete idx.entries[`fact:${fact.id}`];
     delete idx.entries[`commitment:${commitment.id}`];
     delete idx.entries[`working:${workingItem.id}`];
     delete idx.entries['canon:canon-ac4'];
+    delete idx.entries['codemap:jarvis'];
     fs.writeFileSync(INDEX_FILE, JSON.stringify(idx, null, 2), 'utf8');
 
     const parity = memunify.prepareTurnParity({
@@ -198,15 +203,17 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
       listCommitments: () => store.listCommitments(),
       listWorkingItems: () => workingset.listWorkingItems(),
       listCanonEntries: () => canonEntries,
+      getCodemapPointer: () => codemapPtr,
       indexFile: INDEX_FILE,
     });
-    assert.ok(parity.rebuilt >= 4, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
+    assert.ok(parity.rebuilt >= 5, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
 
     const repaired = knowledge.loadKnowledgeIndex(INDEX_FILE);
     assert.ok(repaired.entries[`fact:${fact.id}`], 'AC4b: deleted fact rebuilt unconditionally');
     assert.ok(repaired.entries[`commitment:${commitment.id}`], 'AC4b: deleted commitment rebuilt unconditionally');
     assert.ok(repaired.entries[`working:${workingItem.id}`], 'AC4b: deleted working item rebuilt unconditionally');
     assert.ok(repaired.entries['canon:canon-ac4'], 'AC4b: deleted canon entry rebuilt unconditionally');
+    assert.ok(repaired.entries['codemap:jarvis'], 'AC4b: deleted codemap pointer rebuilt unconditionally');
 
     console.log('AC4b pass: all canonical kinds synced with keywords/context/source/confidence with every off-switch OFF');
   } finally {

@@ -5,14 +5,63 @@
 // Incremental invalidation:
 // - Each section stores lightweight stat sentinels (existence, mtimeMs, size).
 // - On lookup(), only stale sections are rebuilt (zero full-repo scans per prompt).
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { syncCodemapPointerToIndex } from './memunify.mjs';
 import { tempDiagDir } from './safety.mjs';
 import { scrubAuditText } from './selfedit.mjs';
 
 export const PROJECT_MAP_VERSION = 1;
+
+/**
+ * S12 / T23: Checks codemap/latest.json git commit against tracked repo HEAD, returns exact
+ * "STALE (<A> vs HEAD <B>)" label when out of date, and syncs the canonical codemap pointer to knowledge-index.json.
+ */
+export function checkCodemapStaleness({
+  codemapDir = path.join(os.homedir(), 'agentops', 'maps', 'jarvis', 'codemap'),
+  repoDir = '',
+  id = 'jarvis',
+  indexFile = undefined,
+} = {}) {
+  const latestFile = path.join(String(codemapDir || ''), 'latest.json');
+  let recordedCommit = '';
+  let dirName = '';
+  if (fs.existsSync(latestFile)) {
+    try {
+      const latest = JSON.parse(fs.readFileSync(latestFile, 'utf8'));
+      recordedCommit = String(latest?.commit || latest?.dir || '').trim().slice(0, 7);
+      dirName = String(latest?.dir || '').trim();
+    } catch {}
+  }
+  let head = '';
+  if (repoDir && fs.existsSync(repoDir)) {
+    try {
+      head = execFileSync('git', ['-C', repoDir, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8', timeout: 3000 }).trim();
+    } catch {}
+  }
+  const stale = Boolean(recordedCommit && head && !head.startsWith(recordedCommit) && !recordedCommit.startsWith(head));
+  const label = !recordedCommit
+    ? 'MISSING'
+    : stale
+      ? `STALE (${recordedCommit} vs HEAD ${head})`
+      : `FRESH (${recordedCommit})`;
+  const pointer = {
+    id,
+    commit: recordedCommit,
+    head,
+    stale,
+    label,
+    dir: dirName ? path.join(codemapDir, dirName) : codemapDir,
+    source: latestFile,
+  };
+  try {
+    syncCodemapPointerToIndex(pointer, indexFile);
+  } catch {}
+  return pointer;
+}
 
 function statMeta(p) {
   try {
@@ -55,7 +104,9 @@ function defaultCrashDumpDirs({ home, platform, env }) {
 export function createProjectMap({
   cacheFile = '',
   repoRoot = '',
+  repoDir = '',
   dataDir = '',
+  codemapDir = '',
   workdir = '',
   home = os.homedir(),
   execDir = '',
@@ -64,6 +115,8 @@ export function createProjectMap({
   crashDumpDirs = null,
   now = () => Date.now(),
 } = {}) {
+  repoRoot = repoRoot || repoDir || '';
+  const resolvedCodemapDir = codemapDir || path.join(home, 'agentops', 'maps', 'jarvis', 'codemap');
   let state = null;
   const stats = { hits: 0, sectionRebuilds: 0, fullRebuilds: 0 };
 
@@ -405,8 +458,15 @@ export function createProjectMap({
     if (section === 'dumps') return { crashDumps: s.crashDumps, helperBinaries: s.helperBinaries };
     if (section === 'commands') return { commands: s.commands };
     if (section === 'boundaries') return { boundaries: s.boundaries };
+    const codemap = resolvedCodemapDir && repoRoot
+      ? checkCodemapStaleness({
+        codemapDir: resolvedCodemapDir,
+        repoDir: repoRoot,
+        indexFile: dataDir ? path.join(dataDir, 'knowledge-index.json') : undefined,
+      })
+      : null;
     if (section === 'project') {
-      return { roots: s.roots, safetyArchitecture: s.safetyArchitecture, commands: s.commands, helperBinaries: s.helperBinaries, runtimeData: s.runtimeData };
+      return { roots: s.roots, safetyArchitecture: s.safetyArchitecture, commands: s.commands, helperBinaries: s.helperBinaries, runtimeData: s.runtimeData, ...(codemap ? { codemap } : {}) };
     }
     return {
       roots: s.roots,
@@ -417,6 +477,7 @@ export function createProjectMap({
       crashDumps: s.crashDumps,
       runtimeData: s.runtimeData,
       boundaries: s.boundaries,
+      ...(codemap ? { codemap } : {}),
     };
   }
 

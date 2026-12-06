@@ -545,6 +545,35 @@ export function syncCanonEntriesToIndex(entries = [], indexFile = defaultIndexFi
   return synced;
 }
 
+/** S12: Unconditionally syncs the tracked repo's codemap freshness pointer into canonical knowledge-index.json. */
+export function syncCodemapPointerToIndex(pointer, indexFile = defaultIndexFile()) {
+  if (!pointer || typeof pointer !== 'object') return null;
+  const { index } = readIndexSync(indexFile);
+  const id = String(pointer.id || 'jarvis');
+  const key = `codemap:${id}`;
+  const stale = Boolean(pointer.stale);
+  const commit = String(pointer.commit || '');
+  const head = String(pointer.head || '');
+  const label = stale && commit && head ? `STALE (${commit} vs HEAD ${head})` : (commit ? `FRESH (${commit})` : 'MISSING');
+  const entry = {
+    kind: 'codemap',
+    id,
+    commit,
+    head,
+    stale,
+    label,
+    dir: String(pointer.dir || ''),
+    keywords: deriveKeywords(`codemap ${id}`, pointer.keywords, 'codemap'),
+    context: String(pointer.context || `Codemap pointer for ${id}: ${label}`).trim().slice(0, 400),
+    source: String(pointer.source || 'codemap/latest.json'),
+    confidence: stale ? 'disputed' : 'verified',
+  };
+  index.entries[key] = entry;
+  ensureSubjects(index, entry.keywords);
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return entry;
+}
+
 /** Sole canonical index writer helpers delegated to by knowledge.mjs. */
 export function writeIndexOverlay(index, indexFile = defaultIndexFile()) {
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });

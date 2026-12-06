@@ -28,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { classifyQuotaEvidence, defaultIsPidAlive, inspectExternalRun } from './agentmonitor.mjs';
+import { checkCodemapStaleness } from './projectmap.mjs';
 import { LANE_ENDS, MAX_ITEM_LANES, freshness, itemMayMove, laneId, newId, newItemId, notifyKey } from './ledger.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
 
@@ -694,4 +695,11 @@ export function createLanes({
   ];
 
   return { tools, reconcile, liveLine, recordPlan, stepSettled, stepLanes, laneStarted, laneFinished, notifyPending, delivered, status };
+}
+
+/** S12 / T23: Returns a visible staleness warning before a lane brief relies on an outdated codemap ('' if fresh). */
+export function codemapBriefWarning({ codemapDir, repoDir, id = 'jarvis', indexFile = undefined } = {}) {
+  const status = checkCodemapStaleness({ codemapDir, repoDir, id, indexFile });
+  if (!status.stale) return '';
+  return `WARNING: Codemap is ${status.label}. Refresh the codemap before relying on recorded line numbers.`;
 }
