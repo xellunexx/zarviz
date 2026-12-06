@@ -65,15 +65,36 @@ export function resumeNote(item) {
 /** A resumed request in one piece: what the chat is told, then their own words. */
 export const resumeText = (item) => `${resumeNote(item)}\n${item.text}`;
 
-/** The one question asked at launch (and after an interruption). turns: pending(). agents: [{ id, title }]. '' when nothing was cut off. */
-export function resumeQuestion(turns, agents, now = Date.now()) {
+/** The one question asked at launch (and after an interruption). turns: pending(). agents: [{ id, title }].
+ *  Optional 4th arg { disputed, missingFiles } folds S05 reconcile flags into the exact same single question.
+ *  '' when nothing was cut off or disputed. */
+export function resumeQuestion(turns, agents, now = Date.now(), { disputed = [], missingFiles = [] } = {}) {
   const parts = [];
   const age = (t) => {
     const ms = Math.max(0, now - (t.cutAt ?? t.at ?? now));
     return ms < 60_000 ? 'less than a minute ago' : ms < 3_600_000 ? `${Math.floor(ms / 60_000)} min ago` : `${Math.floor(ms / 3_600_000)} h ago`;
   };
-  for (const t of turns) parts.push(`"${one(t.text, 90)}" (${t.why === 'interrupted' ? 'interrupted by another request' : 'cut off when Jarvis stopped'}, started ${age(t)}${t.steps?.length ? `, after: ${one(t.steps.at(-1), 50)}` : ''})`);
+  const missingByTurn = new Map();
+  for (const m of Array.isArray(missingFiles) ? missingFiles : []) {
+    if (!m?.path) continue;
+    const key = m.turnId ?? '_';
+    if (!missingByTurn.has(key)) missingByTurn.set(key, []);
+    missingByTurn.get(key).push(m.path);
+  }
+  for (const t of turns) {
+    const miss = missingByTurn.get(t.id) ?? [];
+    const missNote = miss.length ? `, WARNING: ${miss.map((p) => path.basename(p)).join(', ')} is missing on disk` : '';
+    parts.push(`"${one(t.text, 90)}" (${t.why === 'interrupted' ? 'interrupted by another request' : 'cut off when Jarvis stopped'}, started ${age(t)}${t.steps?.length ? `, after: ${one(t.steps.at(-1), 50)}` : ''}${missNote})`);
+  }
   for (const a of agents) parts.push(`agent "${one(a.title, 60)}" (cut off when Jarvis stopped)`);
-  if (!parts.length) return '';
-  return `${parts.length === 1 ? 'A job was' : `${parts.length} jobs were`} not finished: ${parts.join('; ')}. Resume ${parts.length === 1 ? 'it' : 'them'}?`;
+  const disputedList = Array.isArray(disputed) ? disputed : [];
+  const disputedNote = disputedList.map((d) => `${d.id} "${one(d.text, 70)}" (${d.why})`).join('; ');
+  if (!parts.length && !disputedNote) return '';
+  const jobLine = parts.length
+    ? `${parts.length === 1 ? 'A job was' : `${parts.length} jobs were`} not finished: ${parts.join('; ')}. Resume ${parts.length === 1 ? 'it' : 'them'}?`
+    : '';
+  const checkLine = disputedNote
+    ? `Needs checking before trusting: ${disputedNote}. Reopen, keep done, or inspect?`
+    : '';
+  return [jobLine, checkLine].filter(Boolean).join(' ');
 }

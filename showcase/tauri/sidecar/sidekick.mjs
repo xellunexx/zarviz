@@ -77,6 +77,7 @@ import { createSideLane, matchVoiceKeyword, parseListenDone } from './sidelane.m
 import { gameModeNow, setActions } from './toggles.mjs';
 import { createWindowRegistry } from './windows.mjs';
 import { createInflight, resumeNote, resumeQuestion } from './inflight.mjs';
+import { reconcileState } from './reconcile.mjs';
 import { createLedger } from './ledger.mjs';
 import { createGitProbe } from './gitprobe.mjs';
 import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
@@ -157,7 +158,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on',
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on',
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -3765,16 +3766,37 @@ async function offerResume(why) {
   await startupReady;
   await agents.loaded;
   const turns = inflight.pending(), cut = agents.interrupted();
-  if (!turns.length && !cut.length) return;
+  const recon = why === 'launch'
+    ? reconcileState({
+      mode: config.ctxReconcile || 'on',
+      commitments: listCommitments(),
+      inflightPending: turns,
+      roots: config.ctxReconcileRoots,
+      noTouch: config.ctxNoTouch,
+      logLine,
+    })
+    : { visibleDisputed: [], missingFiles: [] };
+  if (!turns.length && !cut.length && !recon.visibleDisputed.length) return;
   resumeAsking = true;
   try {
-    logLine('resume_ask', { why, turns: turns.length, agents: cut.length });
+    logLine('resume_ask', { why, turns: turns.length, agents: cut.length, disputed: recon.visibleDisputed.length, missingFiles: recon.missingFiles.length });
+    if (!turns.length && !cut.length && recon.visibleDisputed.length) {
+      const q = resumeQuestion([], [], Date.now(), { disputed: recon.visibleDisputed, missingFiles: recon.missingFiles });
+      if (q) await ask({ placeholder: q, choices: ['Inspect later', 'Keep done'], choiceValues: ['later', 'keep'], trustedOnly: true });
+      return;
+    }
     // One question per job, so each is decided on its own (one may be worth resuming and another long stale).
+    let attachedDisputed = false;
     for (const item of [...turns.map((t) => ({ t })), ...cut.map((a) => ({ a }))]) {
       const key = item.t?.id ?? item.a?.id;
       if (resumeAsked.has(key)) continue;
       resumeAsked.add(key);
-      const r = await ask({ placeholder: resumeQuestion(item.t ? [item.t] : [], item.a ? [item.a] : []), choices: ['Resume', 'Not now', 'Discard'], choiceValues: ['resume', 'later', 'discard'], trustedOnly: true });
+      const q = resumeQuestion(item.t ? [item.t] : [], item.a ? [item.a] : [], Date.now(), {
+        disputed: attachedDisputed ? [] : recon.visibleDisputed,
+        missingFiles: recon.missingFiles,
+      });
+      attachedDisputed = true;
+      const r = await ask({ placeholder: q, choices: ['Resume', 'Not now', 'Discard'], choiceValues: ['resume', 'later', 'discard'], trustedOnly: true });
       const pick = r?.trusted === true && ['resume', 'later', 'discard'].includes(r.text) ? r.text : 'later';
       logLine('resume_answer', { why, pick });
       if (pick === 'later') continue;
