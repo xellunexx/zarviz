@@ -9,6 +9,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { dataPaths } from './datadir.mjs';
+import { reconcileState } from './reconcile.mjs';
 import { unicodeWords } from './textnorm.mjs';
 
 const STOP = new Set(
@@ -402,6 +403,7 @@ export function buildWorkingIndexEntry(item, existing = null) {
     workingKind: String(item.kind || 'open'),
     text,
     ref: item.ref ?? null,
+    ...(Array.isArray(item.aliases) && item.aliases.length ? { aliases: item.aliases.slice(0, 12) } : {}),
     status: String(item.status || 'open'),
     keywords,
     context: String(item.context || existing?.context || text).trim().slice(0, 400),
@@ -858,6 +860,7 @@ export async function runResync({
   listSkills = () => [],
   listJobs = () => [],
   listCommitments = null,
+  listInflightPending = null,
   listWorkingItems = null,
   listCanonEntries = null,
   getCodemapPointer = null,
@@ -865,6 +868,12 @@ export async function runResync({
   config = {},
   indexFile = defaultIndexFile(),
   logLine = null,
+  reconcileFn = reconcileState,
+  reconcileRoots = null,
+  reconcileNoTouch = null,
+  reconcileNow = null,
+  reconcileStatSync = null,
+  reconcileMaxMs = 50,
   backgroundProbe = null,
   onDrift = null,
   phase2TimeoutMs = 10_000,
@@ -888,6 +897,8 @@ export async function runResync({
   const factsNow = listFacts();
   const skillsNow = listSkills();
   const jobsNow = listJobs();
+  const commitmentsNow = typeof listCommitments === 'function' ? listCommitments() : null;
+  const inflightNow = typeof listInflightPending === 'function' ? listInflightPending() : [];
   const afterCounts = {
     facts: factsNow.length,
     rules: factsNow.filter((f) => f.rule === true).length,
@@ -899,7 +910,7 @@ export async function runResync({
     facts: factsNow,
     skills: skillsNow,
     jobs: jobsNow,
-    commitments: typeof listCommitments === 'function' ? listCommitments() : null,
+    commitments: commitmentsNow,
     workingItems: typeof listWorkingItems === 'function' ? listWorkingItems() : null,
     canonEntries: typeof listCanonEntries === 'function' ? listCanonEntries() : null,
     codemapPointer: typeof getCodemapPointer === 'function' ? getCodemapPointer() : null,
@@ -908,6 +919,23 @@ export async function runResync({
   });
 
   clearLiveBlocks?.();
+
+  // Phase 1 disk reality check (C08/S05): <=20 stats, <=50ms, 0 child procs, 0 network, strict no-touch guard.
+  const reconT0 = performance.now();
+  const reconciliation = (commitmentsNow || inflightNow.length)
+    ? (reconcileFn ?? reconcileState)({
+      mode: config?.ctxReconcile || 'on',
+      commitments: commitmentsNow ?? [],
+      inflightPending: inflightNow,
+      roots: reconcileRoots ?? config?.ctxReconcileRoots,
+      noTouch: reconcileNoTouch ?? config?.ctxNoTouch,
+      maxMs: reconcileMaxMs,
+      ...(reconcileNow != null ? { now: reconcileNow } : {}),
+      ...(reconcileStatSync ? { statSync: reconcileStatSync } : {}),
+      logLine,
+    })
+    : { skipped: true, shadow: false, commitments: [], disputed: [], visibleDisputed: [], unverified: [], missingFiles: [], statsUsed: 0 };
+  const reconcileMs = performance.now() - reconT0;
 
   const recovered = getRecoveryInfo?.() ?? null;
   const switchesOff = [];
@@ -927,6 +955,18 @@ export async function runResync({
       : `Index parity clean (${parity.totalEntries} entries).`,
   ];
 
+  if (reconciliation.visibleDisputed?.length) {
+    const shown = reconciliation.visibleDisputed
+      .slice(0, 5)
+      .map((d) => `${d.id}: "${d.text}" (${d.why})`)
+      .join('; ');
+    const extra = reconciliation.visibleDisputed.length > 5 ? ` (+${reconciliation.visibleDisputed.length - 5} more)` : '';
+    lines.push(`Disputed "done" items on disk (${reconciliation.visibleDisputed.length}): ${shown}${extra}.`);
+  }
+  if (reconciliation.missingFiles?.length) {
+    const shown = reconciliation.missingFiles.slice(0, 5).map((m) => m.path).join(', ');
+    lines.push(`Missing claimed files from cut requests (${reconciliation.missingFiles.length}): ${shown}.`);
+  }
   if (recovered?.aside || recovered?.restoredFromBackup) {
     lines.push(
       `Warning: corrupt ${path.basename(recovered.file || 'memory.json')} was preserved as ${path.basename(recovered.aside || 'backup')} and restored from backup.`,
@@ -941,7 +981,14 @@ export async function runResync({
 
   const phase1Ms = performance.now() - t0;
   const summary = lines.join('\n');
-  logLine?.('mem_resync', { phase1Ms: Math.round(phase1Ms), reloaded, parity, switchesOff: switchesOff.length });
+  logLine?.('mem_resync', {
+    phase1Ms: Math.round(phase1Ms),
+    reconcileMs: Math.round(reconcileMs),
+    disputed: reconciliation.visibleDisputed?.length ?? 0,
+    reloaded,
+    parity,
+    switchesOff: switchesOff.length,
+  });
 
   let phase2Promise = Promise.resolve({ drift: false, message: '' });
   if (backgroundProbe) {
@@ -964,6 +1011,7 @@ export async function runResync({
 
   return {
     phase1Ms,
+    reconcileMs,
     summary,
     reloaded,
     diffs: {
@@ -973,6 +1021,7 @@ export async function runResync({
       jobs: afterCounts.jobs - beforeCounts.jobs,
     },
     parity,
+    reconciliation,
     switchesOff,
     recovered,
     phase2Promise,

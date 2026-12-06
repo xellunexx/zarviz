@@ -94,19 +94,21 @@ export function reconcileState({
   noTouch = DEFAULT_NO_TOUCH,
   now = Date.now(),
   maxStats = MAX_RECONCILE_STATS,
+  maxMs = 50,
   statSync = fs.statSync,
   logLine = null,
 } = {}) {
   if (mode === 'off') {
     return { skipped: true, shadow: false, commitments: [], disputed: [], visibleDisputed: [], unverified: [], missingFiles: [], statsUsed: 0 };
   }
+  const t0 = performance.now();
   const shadow = mode === 'shadow';
   const effectiveRoots = Array.isArray(roots) && roots.length ? roots : DEFAULT_ROOTS();
   const effectiveNoTouch = [...new Set([...DEFAULT_NO_TOUCH, ...(Array.isArray(noTouch) ? noTouch : [])])];
 
   let statsUsed = 0;
   const safeStat = (p) => {
-    if (statsUsed >= maxStats) return { skipped: true, exists: null };
+    if (statsUsed >= maxStats || (maxMs > 0 && performance.now() - t0 >= maxMs)) return { skipped: true, exists: null };
     if (isNoTouchPath(p, effectiveNoTouch)) return { skipped: true, noTouch: true, exists: null };
     statsUsed++;
     try {
@@ -208,6 +210,36 @@ export function reconcileState({
     missingFiles: shadow ? [] : missingFiles,
     statsUsed,
   };
+}
+
+/**
+ * Safely reads HANDOFF.md presence and the last non-empty line of PROGRESS.log for a dead lane directory.
+ * Strictly enforces the no-touch guard BEFORE any statSync or readFileSync call.
+ */
+export function readDeadLaneArtifacts(dir, {
+  noTouch = DEFAULT_NO_TOUCH,
+  statSync = fs.statSync,
+  readFileSync = fs.readFileSync,
+} = {}) {
+  const effectiveNoTouch = [...new Set([...DEFAULT_NO_TOUCH, ...(Array.isArray(noTouch) ? noTouch : [])])];
+  if (!dir || isNoTouchPath(dir, effectiveNoTouch)) {
+    return { handoffExists: false, lastProgress: '', skippedNoTouch: true };
+  }
+  let handoffExists = false;
+  const handoffPath = path.join(dir, 'HANDOFF.md');
+  if (!isNoTouchPath(handoffPath, effectiveNoTouch)) {
+    try { handoffExists = statSync(handoffPath).isFile(); } catch {}
+  }
+  let lastProgress = '';
+  const progressPath = path.join(dir, 'PROGRESS.log');
+  if (!isNoTouchPath(progressPath, effectiveNoTouch)) {
+    try {
+      const raw = String(readFileSync(progressPath, 'utf8') ?? '');
+      const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length) lastProgress = lines[lines.length - 1].slice(0, 160);
+    } catch {}
+  }
+  return { handoffExists, lastProgress, skippedNoTouch: false };
 }
 
 /**

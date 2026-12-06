@@ -22,8 +22,11 @@ const knowledge = await import(modUrl('knowledge.mjs'));
 const ctxlayers = await import(modUrl('ctxlayers.mjs'));
 const brain = await import(modUrl('brain.mjs'));
 const workingset = await import(modUrl('workingset.mjs'));
-const { createAgents } = await import(modUrl('agents.mjs'));
+const { createAgents, newsDesk } = await import(modUrl('agents.mjs'));
 const { createTools } = await import(modUrl('tools.mjs'));
+const { createAgentMonitor } = await import(modUrl('agentmonitor.mjs'));
+const { createLedger } = await import(modUrl('ledger.mjs'));
+const { createLanes } = await import(modUrl('lanes.mjs'));
 
 const INDEX_FILE = path.join(store.DIR, 'knowledge-index.json');
 const WORKING_FILE = path.join(store.DIR, 'working-set.json');
@@ -371,6 +374,235 @@ async function testS04W4WorkingSetToolAndNotifyClose() {
   console.log('S04-W4 pass: working_set tool add/list/close works end-to-end');
 }
 
+// S04-W5: Production composition — detached policy launch creates promise with production ref + launchId alias,
+// real agentMonitor + lanes + newsDesk deliver realistic monitor dedupe key (`external:<runId>:finished:finished`)
+// and ledger notify key (`agentops:<runId>|finished|<fp>`), closing the SAME promise idempotently across repeats & restart.
+async function testS04W5DetachedPolicyMonitorAndLedgerDeliveryClosesPromise() {
+  for (const w of workingset.listWorkingItems()) await workingset.dropWorkingItem(w.id);
+
+  assert.equal(typeof workingset.deliverLaneNews, 'function', 'S04-W5: workingset exports production deliverLaneNews');
+  assert.equal(typeof workingset.extractClosureRefs, 'function', 'S04-W5: workingset exports extractClosureRefs');
+
+  const runsDir = path.join(tmpHome, 's04-w5-runs');
+  const ledgerDir = path.join(tmpHome, 's04-w5-ledger');
+  const policyDir = path.join(tmpHome, 's04-w5-proj');
+  const runId = '20261206-045500-devin-w5';
+  const launchId = 'lnch-w5-901';
+  const runDir = path.join(runsDir, runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(policyDir, { recursive: true });
+
+  let now = Date.now();
+  const fakePolicies = {
+    authorizeLaunch: ({ id, cwd }) => ({
+      ok: true,
+      launchId,
+      resolvedCwd: cwd,
+      resolvedExecutable: process.execPath,
+      argv: ['-e', 'process.exit(0)'],
+      policy: { id, displayName: 'Devin Release Audit', permissionProfile: 'workspace', approval: { policyDigest: 'sha256:w5' } },
+    }),
+    recordLaunchResult: () => {},
+  };
+  const fakeAgentOps = {
+    availability: () => ({ ok: true }),
+    launch: async () => {
+      fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
+        runId,
+        launchId,
+        agent: 'devin',
+        displayName: 'Devin Release Audit',
+        status: 'running',
+        processId: process.pid,
+        startedAt: new Date(now - 2000).toISOString(),
+        projectDir: policyDir,
+      }));
+      return { ok: true, runId, runDir, runnerPid: process.pid, status: 'running' };
+    },
+  };
+
+  const ledger = createLedger({ dir: ledgerDir, now: () => now });
+  const lanes = createLanes({
+    ledger,
+    agentsManager: { list: () => [], get: () => null },
+    runsDir,
+    sessionsDir: path.join(tmpHome, 's04-w5-empty-sessions'),
+    now: () => now,
+    isPidAlive: (pid) => pid === process.pid,
+    processStarts: async (pids) => new Map(pids.map((p) => [p, now - 5000])),
+  });
+  const monitor = createAgentMonitor({
+    runsDir,
+    dataDir: path.join(tmpHome, 's04-w5-mon-data'),
+    internalAgents: () => [],
+    now: () => now,
+    isPidAlive: (pid) => pid === process.pid,
+    processStarts: async (pids) => new Map(pids.map((p) => [p, now - 5000])),
+    alertOnBaselineTerminal: false,
+  });
+
+  // 1. Launch via REAL tools.mjs run_agent_policy detached path.
+  const { tools } = createTools({
+    allowActions: () => true,
+    ask: async () => 'approve',
+    openUrl: async () => {},
+    userName: 'Xel',
+    workdir: policyDir,
+    readOnly: () => [],
+    agentPolicies: fakePolicies,
+    agentOps: fakeAgentOps,
+    agentMonitor: monitor,
+  });
+  const runPolicyTool = tools.find((t) => t.name === 'run_agent_policy');
+  await runPolicyTool.execute({ id: 'devin-audit', cwd: policyDir, prompt: 'Verify S04 closure', detached: true });
+  await store.flushWrites();
+
+  // Baseline poll while run is active so ledger & monitor track the running lane.
+  monitor.poll({ forceEmit: false });
+  await lanes.reconcile();
+
+  const openBefore = workingset.listWorkingItems({ status: 'open' });
+  const promiseItem = openBefore.find((w) => w.kind === 'promise' && w.ref === runId);
+  assert.ok(promiseItem, `S04-W5: detached launch created working-set promise for ${runId}`);
+
+  // 2. Run completes on disk (DONE.txt) -> monitor emits dedupeKey `external:<runId>:finished:finished`,
+  // ledger queues `agentops:<runId>|finished|<fp>` and stands behind the monitor event.
+  now += 5000;
+  fs.writeFileSync(path.join(runDir, 'DONE.txt'), '# DONE\nAll checks passed.\n');
+  monitor.poll({ forceEmit: true });
+  await lanes.reconcile();
+
+  const pendingMonitor = monitor.pendingNews();
+  assert.equal(pendingMonitor.length, 1, 'S04-W5: agentMonitor emitted realistic completion event');
+  assert.ok(pendingMonitor[0].id.startsWith(`external:${runId}:finished:`), `S04-W5: monitor event id is dedupeKey, got ${pendingMonitor[0].id}`);
+
+  // 3. Deliver through EXACT production sidekick.mjs newsDesk composition (withLaneNews + markTold -> deliverLaneNews).
+  const said = [];
+  const deliveredIds = [];
+  let pendingClose = Promise.resolve();
+  const desk = newsDesk({
+    gates: () => ({}),
+    news: () => [...pendingMonitor, ...lanes.notifyPending({ covered: pendingMonitor })],
+    markTold: (ids) => {
+      deliveredIds.push(...ids);
+      monitor.markReported(ids);
+      pendingClose = workingset.deliverLaneNews({ ids, agentMonitor: monitor, lanes });
+    },
+    enqueue: () => { throw new Error('offline test uses say'); },
+    say: (text) => said.push(text),
+    signedIn: () => false,
+    now: () => now,
+  });
+  desk.tick();
+  now += 2000;
+  assert.equal(desk.tick(), 'said', 'S04-W5: newsDesk delivered completion news');
+  await pendingClose;
+  await store.flushWrites();
+
+  assert.ok(deliveredIds.some((id) => id.startsWith(`external:${runId}:finished:`)), 'S04-W5: production delivery passed monitor dedupeKey (not raw runId)');
+  assert.ok(ledger.notifications().some((n) => n.lane === `agentops:${runId}` && n.deliveredAt != null), 'S04-W5: ledger recorded notify.delivered');
+  assert.ok(
+    !workingset.listWorkingItems({ status: 'open' }).some((w) => w.id === promiseItem.id),
+    'S04-W5: detached launch promise MUST close when realistic monitor dedupeKey is delivered',
+  );
+
+  // 4. Idempotency: repeated delivery with monitor key, ledger notify key, raw runId, and restart does not duplicate or reopen.
+  const ledgerKey = ledger.notifications().find((n) => n.lane === `agentops:${runId}`)?.key;
+  assert.ok(ledgerKey, 'S04-W5: ledger notification key exists');
+  await workingset.deliverLaneNews({ ids: [pendingMonitor[0].id, ledgerKey, runId, launchId], agentMonitor: monitor, lanes });
+  await store.flushWrites();
+  const freshWs = await import(modUrl('workingset.mjs', '?restart=s04w5'));
+  const allAfter = freshWs.listWorkingItems();
+  const matching = allAfter.filter((w) => w.ref === runId);
+  assert.equal(matching.length, 1, 'S04-W5: repeated delivery/restart must not duplicate working-set item');
+  assert.equal(matching[0].status, 'closed', 'S04-W5: repeated delivery/restart must not reopen closed promise');
+
+  // 5. Ledger-only notification key (no monitor coverage) & launchId alias closure.
+  const runId2 = '20261206-045600-codex-w5b';
+  const launchId2 = 'lnch-w5-902';
+  const runDir2 = path.join(runsDir, runId2);
+  fs.mkdirSync(runDir2, { recursive: true });
+  const fakePolicies2 = {
+    authorizeLaunch: ({ id, cwd }) => ({
+      ok: true,
+      launchId: launchId2,
+      resolvedCwd: cwd,
+      resolvedExecutable: process.execPath,
+      argv: ['-e', 'process.exit(0)'],
+      policy: { id, displayName: 'Codex Lane', permissionProfile: 'workspace', approval: { policyDigest: 'sha256:w5b' } },
+    }),
+    recordLaunchResult: () => {},
+  };
+  const fakeAgentOps2 = {
+    availability: () => ({ ok: true }),
+    launch: async () => {
+      fs.writeFileSync(path.join(runDir2, 'run.json'), JSON.stringify({
+        runId: runId2,
+        launchId: launchId2,
+        agent: 'codex',
+        displayName: 'Codex Lane',
+        status: 'running',
+        processId: process.pid,
+        startedAt: new Date(now - 1000).toISOString(),
+        projectDir: policyDir,
+      }));
+      return { ok: true, runId: runId2, runDir: runDir2, runnerPid: process.pid, status: 'running' };
+    },
+  };
+  const { tools: tools2 } = createTools({
+    allowActions: () => true,
+    ask: async () => 'approve',
+    openUrl: async () => {},
+    userName: 'Xel',
+    workdir: policyDir,
+    readOnly: () => [],
+    agentPolicies: fakePolicies2,
+    agentOps: fakeAgentOps2,
+  });
+  await tools2.find((t) => t.name === 'run_agent_policy').execute({ id: 'codex-lane', cwd: policyDir, prompt: 'Run ledger-only check', detached: true });
+  await lanes.reconcile();
+  now += 4000;
+  fs.writeFileSync(path.join(runDir2, 'run.json'), JSON.stringify({
+    runId: runId2,
+    launchId: launchId2,
+    agent: 'codex',
+    displayName: 'Codex Lane',
+    status: 'failed',
+    exitCode: 1,
+    startedAt: new Date(now - 5000).toISOString(),
+    completedAt: new Date(now).toISOString(),
+    projectDir: policyDir,
+  }));
+  await lanes.reconcile();
+  const ledgerPending = lanes.notifyPending({ covered: [] });
+  const item2News = ledgerPending.find((n) => n.agentId === `agentops:${runId2}`);
+  assert.ok(item2News && item2News.id.startsWith(`agentops:${runId2}|failed|`), `S04-W5: ledger emitted realistic notifyKey, got ${item2News?.id}`);
+  await workingset.deliverLaneNews({ ids: [item2News.id], lanes });
+  await store.flushWrites();
+  assert.ok(
+    !workingset.listWorkingItems({ status: 'open' }).some((w) => w.ref === runId2),
+    'S04-W5: ledger notify key (`agentops:<runId>|failed|<fp>`) closes detached launch promise',
+  );
+
+  // 6. Closure by auth.launchId alias (e.g., monitor/ledger referencing launchId instead of runId).
+  const runId3 = '20261206-045700-gemini-w5c';
+  const launchId3 = 'lnch-w5-903';
+  const p3 = await workingset.recordAgentLaunch({
+    laneId: runId3,
+    kind: 'agentops',
+    aliases: [launchId3],
+    title: 'Gemini alias check',
+  });
+  assert.ok(workingset.listWorkingItems({ status: 'open' }).some((w) => w.id === p3.id));
+  await workingset.deliverLaneNews({ ids: [`external:${launchId3}:finished:finished`] });
+  assert.ok(
+    !workingset.listWorkingItems({ status: 'open' }).some((w) => w.id === p3.id),
+    'S04-W5: closure by monitor key carrying auth.launchId alias closes the promise',
+  );
+
+  console.log('S04-W5 pass: detached policy promises close via monitor dedupeKey, ledger notifyKey, and launchId alias idempotently across restarts');
+}
+
 try {
   await testT01FiveOperationalOpenItemsSurviveFoldAndRestart();
   await testT14AllFourPillarsSurviveRestartOnGreeting();
@@ -379,6 +611,7 @@ try {
   await testS04W2RealRunAgentPolicyWritesWorkingSet();
   await testS04W3RealPlanStepsMirrorsToWorkingSet();
   await testS04W4WorkingSetToolAndNotifyClose();
+  await testS04W5DetachedPolicyMonitorAndLedgerDeliveryClosesPromise();
   console.log('ctx-workingset tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

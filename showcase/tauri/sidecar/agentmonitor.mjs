@@ -1297,6 +1297,23 @@ export function createAgentMonitor({
     return n;
   }
 
+  function resolveNotificationRefs(ids) {
+    const out = [];
+    for (const id of ids ?? []) {
+      const evt = eventsByKey.get(String(id));
+      if (!evt) continue;
+      const activeNow = lastAgents.some((a) => a.id === evt.agentId && a.source === evt.source && a.active);
+      out.push({
+        id: evt.id,
+        agentId: evt.agentId,
+        source: evt.source,
+        kind: evt.kind,
+        terminal: evt.kind !== 'blocked' || !activeNow,
+      });
+    }
+    return out;
+  }
+
   /**
    * Stable prompt-cache-friendly summary for Jarvis's <live-state> block.
    * Uses start clock (HH:MM) rather than live-ticking seconds so the prompt prefix stays cached
@@ -1401,6 +1418,7 @@ export function createAgentMonitor({
     acknowledge,
     pendingNews,
     markReported,
+    resolveNotificationRefs,
     liveText,
     toDashboardData,
     resolveOpenTarget,

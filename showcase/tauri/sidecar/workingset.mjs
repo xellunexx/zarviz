@@ -72,8 +72,88 @@ const cleanKind = (k) => {
   return WORKING_KINDS.has(v) ? v : 'open';
 };
 const cleanText = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
-const copy = (x) => (x ? { ...x } : null);
+const cleanRef = (r) => {
+  const s = String(r ?? '').trim();
+  return s ? s.slice(0, 180) : null;
+};
+const cleanAliases = (aliases, primaryRef = null) => {
+  if (!Array.isArray(aliases)) return [];
+  const out = [];
+  const seen = new Set(primaryRef ? [primaryRef] : []);
+  for (const a of aliases) {
+    const s = cleanRef(a);
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= 12) break;
+  }
+  return out;
+};
+const copy = (x) => (x ? { ...x, ...(Array.isArray(x.aliases) ? { aliases: x.aliases.slice() } : {}) } : null);
 const defaultTtl = (kind) => (kind === 'promise' ? PROMISE_TTL_MS : OPEN_TTL_MS);
+
+const LANE_PREFIX_RE = /^(jarvis-agent|agentops|claude-code|manual):(.+)$/;
+const MONITOR_DEDUPE_RE = /^(external|internal):([^:|]+):([^:|]+):(.+)$/;
+
+/**
+ * Extracts all canonical closure identity tokens from any ref, lane id, ledger notification key,
+ * or agentMonitor dedupeKey so launch promises close reliably across all lane classes.
+ */
+export function extractClosureRefs(input) {
+  const out = new Set();
+  const add = (val) => {
+    const s = cleanRef(val);
+    if (s) out.add(s);
+  };
+  const queue = Array.isArray(input) ? [...input] : [input];
+  const seen = new Set();
+  while (queue.length) {
+    const raw = cleanRef(queue.shift());
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    add(raw);
+
+    // Class 1: Ledger notification key `<laneKind>:<own>|<notifyKind>|<fingerprint>`
+    const pipeParts = raw.split('|');
+    if (pipeParts.length === 3 && LANE_PREFIX_RE.test(pipeParts[0])) {
+      queue.push(pipeParts[0]);
+      continue;
+    }
+
+    // Class 2: Ledger lane id `<laneKind>:<own>`
+    const laneMatch = raw.match(LANE_PREFIX_RE);
+    if (laneMatch) {
+      const [, laneKind, own] = laneMatch;
+      add(own);
+      // Continued Jarvis agent runs use `<agentId>.<runNumber>` (lanes.mjs:91).
+      if (laneKind === 'jarvis-agent' && /\.\d+$/.test(own)) {
+        const base = own.replace(/\.\d+$/, '');
+        if (base) {
+          add(base);
+          add(`jarvis-agent:${base}`);
+        }
+      }
+      continue;
+    }
+
+    // Class 3: AgentMonitor dedupeKey `${source}:${id}:${attentionKind}:${detailOrState}`
+    const monMatch = raw.match(MONITOR_DEDUPE_RE);
+    if (monMatch) {
+      const [, source, id] = monMatch;
+      add(id);
+      if (source === 'external') add(`agentops:${id}`);
+      else if (source === 'internal') add(`jarvis-agent:${id}`);
+    }
+  }
+  return [...out];
+}
+
+function itemClosureTokens(item) {
+  const inputs = [];
+  if (item?.ref) inputs.push(item.ref);
+  if (Array.isArray(item?.aliases)) inputs.push(...item.aliases);
+  return extractClosureRefs(inputs);
+}
 
 function enforceCap(items) {
   const open = items.filter((x) => x.status === 'open');
@@ -100,6 +180,7 @@ export async function addWorkingItem({
   kind = 'open',
   text,
   ref = null,
+  aliases = [],
   keywords = [],
   context = '',
   source = 'working-set.json',
@@ -111,17 +192,22 @@ export async function addWorkingItem({
   const k = cleanKind(kind);
   const items = load().items;
   const normKey = canonicalTextKey(clean);
-  const refStr = ref != null && String(ref).trim() ? String(ref).trim().slice(0, 80) : null;
+  const refStr = cleanRef(ref);
+  const aliasList = cleanAliases(aliases, refStr);
+  const incomingTokens = new Set(extractClosureRefs([refStr, ...aliasList]));
 
-  // Deduplicate open item with same ref+kind or identical canonical text.
+  // Deduplicate open item with same canonical ref/alias+kind or identical canonical text.
   const existing = items.find((x) => x.status === 'open' && (
-    (refStr && x.ref === refStr && x.kind === k) || canonicalTextKey(x.text) === normKey
+    (incomingTokens.size > 0 && x.kind === k && itemClosureTokens(x).some((t) => incomingTokens.has(t)))
+    || canonicalTextKey(x.text) === normKey
   ));
   if (existing) {
     existing.text = clean;
     existing.touchedAt = now;
     existing.expiresAt = expiresAt ?? (now + defaultTtl(k));
     if (refStr) existing.ref = refStr;
+    const mergedAliases = cleanAliases([...(existing.aliases ?? []), ...aliasList], existing.ref);
+    if (mergedAliases.length) existing.aliases = mergedAliases;
     if (Array.isArray(keywords) && keywords.length) existing.keywords = keywords.slice(0, 8);
     if (context) existing.context = String(context).trim().slice(0, 400);
     await save();
@@ -134,6 +220,7 @@ export async function addWorkingItem({
     kind: k,
     text: clean,
     ref: refStr,
+    ...(aliasList.length ? { aliases: aliasList } : {}),
     status: 'open',
     createdAt: now,
     touchedAt: now,
@@ -154,6 +241,7 @@ export async function addWorkingItem({
 export async function closeWorkingItem(id, { reason = 'closed' } = {}, now = Date.now()) {
   const item = load().items.find((x) => x.id === String(id));
   if (!item) return null;
+  if (item.status === 'closed') return copy(item);
   item.status = 'closed';
   item.closedAt = now;
   item.closeReason = String(reason).slice(0, 120);
@@ -162,10 +250,12 @@ export async function closeWorkingItem(id, { reason = 'closed' } = {}, now = Dat
   return copy(item);
 }
 
-export async function closeByRef(ref, { reason = 'delivered' } = {}, now = Date.now()) {
-  const refStr = String(ref ?? '').trim();
-  if (!refStr) return [];
-  const matched = load().items.filter((x) => x.status === 'open' && x.ref === refStr);
+export async function closeByRef(refOrRefs, { reason = 'delivered' } = {}, now = Date.now()) {
+  const targetTokens = new Set(extractClosureRefs(refOrRefs));
+  if (!targetTokens.size) return [];
+  const matched = load().items.filter((x) => (
+    x.status === 'open' && itemClosureTokens(x).some((t) => targetTokens.has(t))
+  ));
   if (!matched.length) return [];
   for (const item of matched) {
     item.status = 'closed';
@@ -188,9 +278,12 @@ export async function dropWorkingItem(id) {
 }
 
 export async function touchWorkingSubject(refOrId, now = Date.now()) {
-  const key = String(refOrId ?? '').trim();
+  const key = cleanRef(refOrId);
   if (!key) return 0;
-  const matched = load().items.filter((x) => x.status === 'open' && (x.id === key || x.ref === key));
+  const targetTokens = new Set(extractClosureRefs(key));
+  const matched = load().items.filter((x) => (
+    x.status === 'open' && (x.id === key || itemClosureTokens(x).some((t) => targetTokens.has(t)))
+  ));
   if (!matched.length) return 0;
   for (const item of matched) {
     item.touchedAt = now;
@@ -219,16 +312,71 @@ export async function pruneExpired(now = Date.now()) {
 }
 
 /** Deterministic structural capture: agent / policy / Claude Code launch creates a tracked promise. */
-export async function recordAgentLaunch({ laneId, title }, now = Date.now()) {
-  const id = String(laneId ?? '').trim();
+export async function recordAgentLaunch({ laneId, title, kind = null, aliases = [] }, now = Date.now()) {
+  const id = cleanRef(laneId);
   const label = cleanText(title || `Follow up on ${id || 'background agent'}`);
+  const extraAliases = [...(Array.isArray(aliases) ? aliases : [])];
+  if (kind && id && !LANE_PREFIX_RE.test(id)) extraAliases.push(`${kind}:${id}`);
+  for (const a of Array.isArray(aliases) ? aliases : []) {
+    const clean = cleanRef(a);
+    if (kind && clean && !LANE_PREFIX_RE.test(clean)) extraAliases.push(`${kind}:${clean}`);
+  }
   return addWorkingItem({
     kind: 'promise',
     text: label,
-    ref: id || null,
+    ref: id,
+    aliases: extraAliases,
     source: 'agent_launch',
     confidence: 'verified',
   }, now);
+}
+
+/**
+ * Production news-delivery closure bridge (sidekick.mjs laneNewsTold):
+ * records ledger `notify.delivered`, resolves monitor dedupe keys and ledger notify keys back to
+ * canonical lane/run refs, and idempotently closes matching working-set promises.
+ */
+export async function deliverLaneNews({
+  ids = [],
+  agentMonitor = null,
+  lanes = null,
+  onLedgerError = null,
+  closeByRefFn = closeByRef,
+} = {}) {
+  const idList = (Array.isArray(ids) ? ids : []).map((x) => String(x ?? '').trim()).filter(Boolean);
+  if (!idList.length) return { deliveredLanes: [], closed: [] };
+
+  let deliveredLanes = [];
+  if (lanes?.delivered) {
+    try {
+      const res = lanes.delivered(idList);
+      if (Array.isArray(res)) deliveredLanes = res;
+    } catch (e) {
+      onLedgerError?.(e);
+    }
+  }
+
+  const monitorRefs = typeof agentMonitor?.resolveNotificationRefs === 'function'
+    ? agentMonitor.resolveNotificationRefs(idList)
+    : [];
+  const nonTerminalBlockedIds = new Set(
+    monitorRefs.filter((r) => r.kind === 'blocked' && r.terminal === false).map((r) => r.id),
+  );
+
+  const closureRefs = new Set(deliveredLanes);
+  for (const r of monitorRefs) {
+    if (r.kind === 'blocked' && r.terminal === false) continue;
+    if (r.agentId) closureRefs.add(r.agentId);
+    if (r.id) closureRefs.add(r.id);
+  }
+  for (const id of idList) {
+    if (!nonTerminalBlockedIds.has(id)) closureRefs.add(id);
+  }
+
+  const closed = closureRefs.size
+    ? await closeByRefFn([...closureRefs], { reason: 'notify.delivered' })
+    : [];
+  return { deliveredLanes, closed };
 }
 
 /** Deterministic structural capture: mirror unfinished plan_steps as open working items. */

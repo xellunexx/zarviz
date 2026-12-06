@@ -44,7 +44,7 @@ import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './k
 import { createConfigReloader, isResyncAsk, prepareTurnParity, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, assembleDeepRecall, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
 import { createCtxSourceTool } from './rolling.mjs';
-import { closeByRef, createWorkingSetTool, ingestOpenItems, listWorkingItems, reloadWorkingSet, syncPlanSteps } from './workingset.mjs';
+import { closeByRef, createWorkingSetTool, deliverLaneNews, ingestOpenItems, listWorkingItems, reloadWorkingSet, syncPlanSteps } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
@@ -1037,7 +1037,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, noTouch: () => config.ctxNoTouch, onDeadLaneNotification: (msg) => ui({ kind: 'say', text: msg }), onDelivered: (lane) => closeByRef(lane, { reason: 'notify.delivered' }).catch(() => {}), log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.
@@ -1049,10 +1049,7 @@ const laneSuffix = (step) => { try { const l = lanes.stepLanes(step); return l.l
 // The ended lanes nobody has told yet join the news, less the ones the agents' own news or the monitor is already
 // telling (told by one voice, not two); what was told is then marked in the ledger, so a restart never repeats it.
 const withLaneNews = (own) => { try { return [...own, ...lanes.notifyPending({ covered: own })]; } catch (e) { ledgerTrouble(e); return own; } };
-const laneNewsTold = (ids) => {
-  try { lanes.delivered(ids); } catch (e) { ledgerTrouble(e); }
-  for (const id of ids ?? []) closeByRef(String(id), { reason: 'notify.delivered' }).catch(() => {});
-};
+const laneNewsTold = (ids) => deliverLaneNews({ ids, agentMonitor, lanes, onLedgerError: ledgerTrouble }).catch(() => {});
 // Connections (mcp.mjs): apps and services through their MCP servers, added only by asking Jarvis. Connected the
 // first time one is needed (or a moment after launch, when some are saved).
 const mcp = createMcp({ secrets, log: (kind, data) => logLine(kind, data) });
@@ -1618,6 +1615,7 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     listSkills,
     listJobs,
     listCommitments,
+    listInflightPending: () => inflight.pending(),
     listWorkingItems,
     clearLiveBlocks: () => liveBlocks.clear(),
     config,
@@ -1625,14 +1623,17 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     backgroundProbe: async () => {
       const driftNotes = [];
       try { await projects.reconcile?.(); } catch (e) { driftNotes.push(`projects: ${e?.message ?? e}`); }
-      try { await lanes.reconcile?.(); } catch (e) { driftNotes.push(`lanes: ${e?.message ?? e}`); }
+      try {
+        const laneRes = await lanes.reconcile?.({ silent: true });
+        if (laneRes?.deadNotifications?.length) driftNotes.push(...laneRes.deadNotifications);
+      } catch (e) { driftNotes.push(`lanes: ${e?.message ?? e}`); }
       try { agentMonitor.poll({ forceEmit: true }); } catch {}
       return { drift: driftNotes.length > 0, message: driftNotes.join('; ') };
     },
     onDrift: (msg) => { ui({ kind: 'say', text: `Background resync found drift: ${msg}` }); },
   });
   ui({ kind: 'say', text: res.summary });
-  logLine('resync_phrase', { byVoice, phase1Ms: Math.round(res.phase1Ms), parity: res.parity });
+  logLine('resync_phrase', { byVoice, phase1Ms: Math.round(res.phase1Ms), parity: res.parity, disputed: res.reconciliation?.visibleDisputed?.length ?? 0 });
   return res;
 }
 function enqueue(text, { interrupt = false, image = null, note = '', byVoice = false, listenAfter = false, news = null } = {}) {

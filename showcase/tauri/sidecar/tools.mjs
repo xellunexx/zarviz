@@ -1597,6 +1597,8 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
           if (!launched.ok) throw new Error(`Policy "${auth.policy.id}" detached launch ${auth.launchId} failed: ${launched.error}`);
           await recordAgentLaunch({
             laneId: launched.runId || auth.launchId,
+            kind: 'agentops',
+            aliases: [launched.runId, auth.launchId].filter(Boolean),
             title: `${auth.policy.displayName || auth.policy.id}: ${String(prompt).slice(0, 60)}`,
           }).catch(() => {});
           try { agentMonitor?.poll({ forceEmit: true }); } catch {}
@@ -1613,6 +1615,8 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         const effectiveRunsDir = agentRunsDir || agentOps?.runsDir || agentMonitor?.runsDir || '';
         await recordAgentLaunch({
           laneId: auth.launchId,
+          kind: 'agentops',
+          aliases: [auth.launchId],
           title: `${auth.policy.displayName || auth.policy.id}: ${String(prompt).slice(0, 60)}`,
         }).catch(() => {});
         const res = await runPolicyLaunch({
@@ -1639,7 +1643,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
           error: res.error,
         });
         const out = clip((res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : '')).trim() || '(no output)', 16_000);
-        if (res.ok) await closeByRef(auth.launchId, { reason: 'policy_completed' }).catch(() => {});
+        await closeByRef(auth.launchId, { reason: res.ok ? 'policy_completed' : 'policy_failed' }).catch(() => {});
         if (!res.ok) throw new Error(`Policy "${auth.policy.id}" launch ${auth.launchId} failed (${res.error ?? `exit ${res.exitCode}`}):\n${out}`);
         return out;
       },

@@ -965,7 +965,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         let a;
         try { a = await start(args); }
         catch (e) { throw new Error(`${e.message} The launch failed, so there is no agent: say plainly that the handoff didn't start and why, never that it's handed off or on its way, right away in one short sentence, and what you will do instead (do it yourself if you can), and never go quiet.`); }
-        await recordAgentLaunch({ laneId: a.id, title: a.title }).catch(() => {});
+        await recordAgentLaunch({
+          laneId: a.id,
+          kind: 'jarvis-agent',
+          aliases: Number(a.runs) > 1 ? [`jarvis-agent:${a.id}.${a.runs}`] : [],
+          title: a.title,
+        }).catch(() => {});
         if (a.sub) return `Started ${a.subLabel} as ${a.id} "${a.title}" in ${a.dir}, on its own model. It shows in the corner of the screen. If another part of the request needs another subagent, start it now with its own complete prompt; otherwise write nothing more: the launch is your reply.`;
         return `Started ${a.id} "${a.title}" (${a.type}, returns ${a.returns}) in ${a.dir}. It shows in the corner of the screen. Write nothing more and call no other tools: the launch is your reply.`;
       },
@@ -990,7 +995,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       }),
       execute: async ({ title, brief, folder, access, model, continue: cont }) => {
         const a = await start({ type: 'claude_code', title, brief, folder, access, model, continue: cont });
-        await recordAgentLaunch({ laneId: a.id, title: a.title }).catch(() => {});
+        await recordAgentLaunch({
+          laneId: a.id,
+          kind: 'jarvis-agent',
+          aliases: Number(a.runs) > 1 ? [`jarvis-agent:${a.id}.${a.runs}`] : [],
+          title: a.title,
+        }).catch(() => {});
         return `${a.id} is waiting for ${userName}'s yes on its row: ${a.ask.question} Tell them in one short line; it starts when they press Start or say yes to you.`;
       },
     },
@@ -1021,7 +1031,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         const sid = String(id);
         const a = agents.get(sid);
         if (a && a.told === false) { a.told = true; saveState(a); }
-        closeByRef(sid, { reason: 'told' }).catch(() => {});
+        if (a) closeByRef([sid, `jarvis-agent:${sid}`], { reason: 'told' }).catch(() => {});
       }
     },
     liveText: () => liveAgentsText([...agents.values()], { now: now(), userName }),

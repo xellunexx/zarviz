@@ -31,6 +31,7 @@ import { classifyQuotaEvidence, defaultIsPidAlive, inspectExternalRun } from './
 import { checkCodemapStaleness } from './projectmap.mjs';
 import { LANE_ENDS, MAX_ITEM_LANES, freshness, itemMayMove, laneId, newId, newItemId, notifyKey } from './ledger.mjs';
 import { filetimeToMs, identityOf, processStarts as systemStarts } from './procident.mjs';
+import { readDeadLaneArtifacts, reconcileDeadLanes } from './reconcile.mjs';
 
 // One cycle starts no new look after this long; what was not reached waits for the next one.
 export const CYCLE_BUDGET_MS = 30_000;
@@ -192,8 +193,11 @@ export function createLanes({
   ledger, agentsManager = null, agentsDir = null, enabled = () => true, now = () => Date.now(), log = () => {}, userName = 'the user',
   home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), extraRunsDirs = [], sessionsDir = path.join(home, '.claude', 'sessions'),
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
+  noTouch = null, onDeadLaneNotification = null, onDelivered = null, statSync = fs.statSync, readFileSync = fs.readFileSync,
 } = {}) {
   const agentopsScanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
+  const reportedDeadLanes = new Set();
+  const deadProgressByLane = new Map();
   const say = (kind, data) => { try { log(kind, data); } catch { /* the log never breaks a request */ } };
   const failed = (what, e) => say('ledger_error', { what, error: one(e?.message ?? e, 160) });
   // The record as it is now, or null when it can not be read. Never changed here: every change is an event.
@@ -279,6 +283,7 @@ export function createLanes({
     if (!readable && unreadable) return { ok: false, error: 'the AgentOps runs folder could not be read' };
     await learn(found.flatMap(({ meta }) => [Number(meta.processId), Number(meta.runnerPid)]));
     const views = [];
+    const deferredDeadIds = [];
     for (const { id, runDir, meta, writtenAt } of found) {
       // A run's process is the one on record when it has the recorded number and start (from run.json ticks or
       // the ledger's recorded process start). Otherwise it must not have started after the record naming it was written.
@@ -294,10 +299,16 @@ export function createLanes({
       };
       const r = inspectExternalRun(runDir, meta, { now: now(), isPidAlive, processStarts: starts });
       if (!r) continue;
+      // Silent dead-PID exit on a tracked open lane (no completion marker, not PID reuse): defer to reconcileDeadLanes
+      // so HANDOFF.md / PROGRESS.log are checked (under no-touch guard) and one operator notification is emitted.
+      if (r.effectiveStatus === 'exited-unread' && !r.pidAlive && !r.pidReused && st.lanes[id] && !st.lanes[id].ended && st.lanes[id].process?.pid > 0) {
+        deferredDeadIds.push(id);
+        continue;
+      }
       const pid = Number(r.processId ?? r.runnerPid), w = Number.isInteger(pid) && pid > 0 ? as(pid) : null;
       views.push(runView(id, r, STILL_THERE.includes(w) ? { processStart: ticksFor(pid) ?? starts.get(pid) ?? null, identity: w } : {}));
     }
-    return { ok: true, views, partial };
+    return { ok: true, views, partial, deferredDeadIds };
   }
   async function sessionsProbe(st) {
     let names;
@@ -429,8 +440,10 @@ export function createLanes({
 
   // ---------- the cycle ----------
   let running = null, lastCycleAt = 0;
-  async function cycle() {
+  async function cycle({ silent = false } = {}) {
     const t0 = Date.now(), c = { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, errors: [] };
+    const deadNotifications = [];
+    let deadLaneCount = 0;
     const start = read();
     starts = new Map();
     if (start) {
@@ -443,24 +456,96 @@ export function createLanes({
         if (!r?.ok) { c.failed++; c.errors.push(`${kind}: ${one(r?.error ?? 'no answer', 120)}`); continue; }
         // A source that answered but could not look at all it should: counted and said, and what it did see stands.
         if (r.error) { c.failed++; c.errors.push(`${kind}: ${one(r.error, 120)}`); }
-        const seen = new Set();
+        const seen = new Set(Array.isArray(r.deferredDeadIds) ? r.deferredDeadIds : []);
         for (const v of r.views ?? []) { seen.add(v.id); c.lanes++; try { see(v, c, { first }); } catch (e) { failed('see', e); } }
         // Whatever this source did not show, when it looked at everything: gone.
         if (r.partial) continue;
         for (const l of Object.values(read()?.lanes ?? {})) if (l.kind === kind && !l.ended && !seen.has(l.id)) { try { gone(l, c); } catch (e) { failed('gone', e); } }
+      }
+      // S05 / T21: Reconcile any still-working lanes whose PID died silently without a HANDOFF.md.
+      const afterSources = read();
+      if (afterSources) {
+        const effectiveNoTouch = typeof noTouch === 'function' ? noTouch() : noTouch;
+        const candidates = [];
+        for (const l of Object.values(afterSources.lanes)) {
+          if (l.ended) continue;
+          if (!['running', 'working'].includes(String(l.state || ''))) continue;
+          const pid = Number(l.process?.pid);
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          const alive = !!isPidAlive(pid);
+          const artifacts = alive
+            ? { handoffExists: false, lastProgress: '' }
+            : readDeadLaneArtifacts(l.where?.dir, { noTouch: effectiveNoTouch, statSync, readFileSync });
+          candidates.push({
+            id: l.id,
+            name: l.title || l.id,
+            pid,
+            state: 'working',
+            handoffExists: artifacts.handoffExists,
+            lastProgress: artifacts.lastProgress,
+          });
+        }
+        for (const n of Object.values(afterSources.notifications ?? {})) {
+          if (n?.lane && n.kind === 'failed') reportedDeadLanes.add(n.lane);
+        }
+        if (candidates.length) {
+          const deadRes = reconcileDeadLanes({
+            lanes: candidates,
+            isPidAlive,
+            alreadyReportedIds: reportedDeadLanes,
+            now: now(),
+            recordLedgerEnd: (evt) => {
+              const cur = read();
+              const rec = cur?.lanes[evt.id];
+              if (!rec || rec.ended) return;
+              const evLabel = label(evt.reason || 'dead-pid-no-handoff');
+              if (!put({
+                actor: { kind: 'probe', id: 'reconcile' },
+                type: 'lane.ended',
+                project: rec.where.project,
+                ev: { class: 'measured', source: 'reconcile', at: evt.at },
+                data: { lane: evt.id, state: 'failed', evidence: evLabel },
+              })) return;
+              c.ended++;
+              const fp = fingerprint('failed', evLabel);
+              const key = notifyKey(evt.id, 'failed', fp);
+              if (!cur.notifications?.[key]) {
+                if (put({
+                  actor: { kind: 'probe', id: 'reconcile' },
+                  type: 'notify.queued',
+                  project: rec.where.project,
+                  lane: evt.id,
+                  ev: { class: 'measured', source: 'reconcile', at: evt.at },
+                  data: { key, kind: 'failed', lane: evt.id, subject: rec.title, fingerprint: fp },
+                })) c.queued++;
+              }
+              settleItem(read()?.lanes[evt.id]?.item);
+            },
+          });
+          deadLaneCount = deadRes.deadLanes.length;
+          for (const dl of deadRes.deadLanes) {
+            if (dl.lastProgress) deadProgressByLane.set(dl.id, dl.lastProgress);
+          }
+          deadNotifications.push(...deadRes.notifications);
+          if (!silent && typeof onDeadLaneNotification === 'function') {
+            for (let i = 0; i < deadRes.notifications.length; i++) {
+              try { onDeadLaneNotification(deadRes.notifications[i], deadRes.deadLanes[i]); } catch {}
+            }
+          }
+        }
       }
     } else { c.failed = SOURCES.length; c.errors.push('the record could not be read'); }
     lastCycleAt = now();
     const out = { ...c, ms: Date.now() - t0 };
     if (!out.errors.length) delete out.errors;
     if (c.registered || c.adopted || c.observed || c.same || c.ended) { try { await ledger.saveSnapshot(); } catch (e) { failed('snapshot', e); } }
-    say('ledger_lanes', out);
-    return out;
+    say('ledger_lanes', deadLaneCount ? { ...out, deadLanes: deadLaneCount } : out);
+    return { ...out, deadLanes: deadLaneCount, deadNotifications };
   }
   /** Looks at every source again. One cycle at a time: a call during one gets that one's result. Never throws. */
-  function reconcile() {
-    if (!on()) return Promise.resolve({ lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, ms: 0, off: true });
-    return (running ??= cycle().catch((e) => { failed('cycle', e); return { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: SOURCES.length, ms: 0 }; }).finally(() => { running = null; }));
+  function reconcile(opts = {}) {
+    if (!on()) return Promise.resolve({ lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: 0, ms: 0, off: true, deadLanes: 0, deadNotifications: [] });
+    return (running ??= cycle(opts).catch((e) => { failed('cycle', e); return { lanes: 0, registered: 0, adopted: 0, observed: 0, same: 0, ended: 0, queued: 0, failed: SOURCES.length, ms: 0, deadLanes: 0, deadNotifications: [] }; }).finally(() => { running = null; }));
   }
 
   // ---------- the agents' own start and finish (agents.mjs calls these) ----------
@@ -507,9 +592,17 @@ export function createLanes({
       // An agent the manager has already told about (its own flag, kept in its folder): the mark follows. Not for a
       // stop either: the manager's flag is set for every stopped agent, so it says nothing here.
       const a = agentIdOf(l) ? agentsManager?.get?.(agentIdOf(l)) : null;
-      if (!stopped && a && a.told !== false) { put({ actor: actorOf('jarvis-agents'), type: 'notify.delivered', project: null, lane: l.id, ev: { class: 'measured', source: 'jarvis-agents', at: now() }, data: { key: n.key } }); continue; }
+      if (!stopped && a && a.told !== false) {
+        if (put({ actor: actorOf('jarvis-agents'), type: 'notify.delivered', project: null, lane: l.id, ev: { class: 'measured', source: 'jarvis-agents', at: now() }, data: { key: n.key } })) {
+          try { onDelivered?.(l.id, n.key); } catch {}
+        }
+        continue;
+      }
       const code = l.ended?.evidence ?? 'none', cls = l.ended?.class ?? 'unverified';
-      const how = stopped ? `${STOPPED_SAYS[code] ?? 'it stopped'} (evidence ${code}, ${cls})` : `Ended as ${n.kind} (evidence ${code}, ${cls}).`;
+      const lastProg = deadProgressByLane.get(l.id);
+      const how = stopped
+        ? `${STOPPED_SAYS[code] ?? 'it stopped'} (evidence ${code}, ${cls})`
+        : `Ended as ${n.kind} (evidence ${code}, ${cls}).${lastProg ? ` Last progress: ${lastProg}` : ''}`;
       out.push({
         id: n.key, ledger: true, title: n.subject, type: l.engine ?? l.kind, kind: NEWS_KIND[n.kind] ?? 'failed', old: false,
         outcome: n.kind === 'finished' ? how : null, report: null, needs_you: null, files: [], place: l.where.dir, question: null, reason: how, asked: null, evidence: how, agentId: l.id,
@@ -518,18 +611,22 @@ export function createLanes({
     return out;
   }
   /** These were told (the news desk's markTold): each one's delivered mark goes on record, once. ids: the ledger's
-   *  own keys, or the ids of the other news that stood for them. */
+   *  own keys, or the ids of the other news that stood for them. Returns the resolved lane IDs for closure. */
   function delivered(ids) {
-    if (!on()) return;
+    if (!on()) return [];
     const st = read();
-    if (!st) return;
+    if (!st) return [];
+    const deliveredLanes = new Set();
     for (const id of ids ?? []) {
       for (const key of [String(id), ...(stoodFor.get(String(id)) ?? [])]) {
         const n = st.notifications[key];
-        if (n && n.deliveredAt == null) put({ actor: { kind: 'jarvis', id: 'news' }, type: 'notify.delivered', project: null, lane: n.lane, ev: { class: 'measured', source: 'news-desk', at: now() }, data: { key } });
+        if (!n) continue;
+        if (n.deliveredAt == null) put({ actor: { kind: 'jarvis', id: 'news' }, type: 'notify.delivered', project: null, lane: n.lane, ev: { class: 'measured', source: 'news-desk', at: now() }, data: { key } });
+        if (n.lane) deliveredLanes.add(n.lane);
       }
       stoodFor.delete(String(id));
     }
+    return [...deliveredLanes];
   }
 
   // ---------- the visible to-do: its steps are items, and lanes are wired to a step ----------
