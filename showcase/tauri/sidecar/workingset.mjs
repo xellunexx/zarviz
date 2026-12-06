@@ -3,6 +3,7 @@
 // language-agnostic (zero language-specific regexes), and unconditional canonical sync to knowledge-index.json.
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { z } from 'zod';
 import {
   isAutoReloadEnabled,
   removeWorkingItemFromIndex,
@@ -271,4 +272,51 @@ export async function ingestOpenItems(openList = [], { source = 'fold' } = {}, n
     }, now));
   }
   return out;
+}
+
+/** Explicit model-callable tool (`working_set`) for recording, closing, dropping, or listing open work in any language (C06). */
+export function createWorkingSetTool() {
+  return {
+    name: 'working_set',
+    description: 'Manage Jarvis\'s operational working set (open work, bugs, pending reviews, installs, switches, promised follow-ups) across restarts and folds in any language. action: add, close, drop, or list.',
+    parameters: z.object({
+      action: z.enum(['add', 'close', 'drop', 'list']),
+      kind: z.enum(['open', 'promise', 'install', 'bug', 'review', 'switch']).optional(),
+      text: z.string().min(1).max(160).optional(),
+      id: z.string().max(40).optional(),
+      ref: z.string().max(80).optional(),
+      reason: z.string().max(120).optional(),
+    }),
+    execute: async ({ action, kind = 'open', text, id, ref, reason }) => {
+      if (action === 'list') {
+        const open = listWorkingItems({ status: 'open' });
+        if (!open.length) return 'Working set is empty.';
+        return open.map((w) => `- ${w.id} (${w.kind}): ${w.text}${w.ref ? ` [ref:${w.ref}]` : ''}`).join('\n');
+      }
+      if (action === 'add') {
+        if (!text) throw new Error('working_set add requires text.');
+        const item = await addWorkingItem({ kind, text, ref: ref ?? null, source: 'working_set_tool', confidence: 'verified' });
+        return `Added working-set item ${item.id} (${item.kind}): ${item.text}`;
+      }
+      if (action === 'close') {
+        if (id) {
+          const closed = await closeWorkingItem(id, { reason: reason || 'closed' });
+          if (!closed) throw new Error(`No working-set item with id ${id}.`);
+          return `Closed working-set item ${closed.id}: ${closed.text}`;
+        }
+        if (ref) {
+          const closed = await closeByRef(ref, { reason: reason || 'closed' });
+          return closed.length ? `Closed ${closed.length} working-set item(s) for ref ${ref}.` : `No open working-set item for ref ${ref}.`;
+        }
+        throw new Error('working_set close requires id or ref.');
+      }
+      if (action === 'drop') {
+        if (!id) throw new Error('working_set drop requires id.');
+        const dropped = await dropWorkingItem(id);
+        if (!dropped) throw new Error(`No working-set item with id ${id}.`);
+        return `Dropped working-set item ${dropped.id}: ${dropped.text}`;
+      }
+      throw new Error(`Unknown working_set action "${action}".`);
+    },
+  };
 }

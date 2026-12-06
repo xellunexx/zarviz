@@ -22,6 +22,8 @@ const knowledge = await import(modUrl('knowledge.mjs'));
 const ctxlayers = await import(modUrl('ctxlayers.mjs'));
 const brain = await import(modUrl('brain.mjs'));
 const workingset = await import(modUrl('workingset.mjs'));
+const { createAgents } = await import(modUrl('agents.mjs'));
+const { createTools } = await import(modUrl('tools.mjs'));
 
 const INDEX_FILE = path.join(store.DIR, 'knowledge-index.json');
 const WORKING_FILE = path.join(store.DIR, 'working-set.json');
@@ -169,10 +171,214 @@ async function testT24LanguageAgnosticPromisesAndStructuralCapture() {
   console.log('T24 pass: language-agnostic structural capture + English/non-English open[] promises survive restart until closed');
 }
 
+// S04-W1: Real agents.mjs use_claude_code & send_agent launch tools write promises into working-set.json,
+// and agents.markTold([id]) closes those promises automatically.
+async function testS04W1RealAgentLaunchAndMarkToldClose() {
+  for (const w of workingset.listWorkingItems()) await workingset.dropWorkingItem(w.id);
+
+  const fakeChild = () => {
+    const handlers = new Map();
+    return {
+      pid: 424242,
+      connected: true,
+      on: (ev, fn) => handlers.set(ev, fn),
+      send: () => {},
+      kill: () => {},
+    };
+  };
+  const ag = createAgents({
+    fork: () => fakeChild(),
+    ui: () => {},
+    root: tmpHome,
+    home: tmpHome,
+    userName: 'Xel',
+    runner: path.join(sidecarDir, 'agentrun.mjs'),
+    safety: { checkRead: () => ({ level: 'allow' }), checkWrite: () => ({ level: 'allow' }), checkOpen: () => ({ level: 'allow' }) },
+    config: {
+      model: () => ({ provider: 'anthropic', model: 'claude-test' }),
+      creds: async () => ({ apiKey: 'test-key' }),
+      allowActions: () => true,
+      claudeCode: async () => ({ bin: process.execPath, loggedIn: true }),
+      image: () => null,
+      open: () => {},
+      reveal: () => {},
+    },
+    log: () => {},
+    killTree: async () => ({ ok: true, survivors: [] }),
+  });
+  await ag.loaded;
+
+  // 1. Real use_claude_code tool call writes a working-set promise immediately (starts waiting for operator yes).
+  const ccTool = ag.tools.find((t) => t.name === 'use_claude_code');
+  assert.ok(ccTool, 'S04-W1: use_claude_code tool exists');
+  const ccOut = await ccTool.execute({
+    title: 'Fix release script',
+    brief: 'Inspect build.sh and fix signing path.',
+  });
+  const ccIdMatch = ccOut.match(/\b(a[a-z0-9]{2,8})\b/);
+  assert.ok(ccIdMatch, `S04-W1: extracted claude_code agent id from "${ccOut}"`);
+  const ccId = ccIdMatch[1];
+
+  const openAfterCC = workingset.listWorkingItems({ status: 'open' });
+  assert.ok(
+    openAfterCC.some((w) => w.kind === 'promise' && w.ref === ccId),
+    'S04-W1: real use_claude_code launch must write a promise into working-set.json',
+  );
+  const idxAfterCC = knowledge.loadKnowledgeIndex(INDEX_FILE);
+  const wsEntry = openAfterCC.find((w) => w.ref === ccId);
+  assert.ok(idxAfterCC.entries[`working:${wsEntry.id}`], 'S04-W1(canon): use_claude_code promise landed in knowledge-index.json');
+
+  // 2. Real markTold([ccId]) closes the working-set promise when delivery happens.
+  const rec = ag.get(ccId);
+  rec.told = false;
+  ag.markTold([ccId]);
+  // Give the async closeByRef a tick to flush.
+  await new Promise((r) => setTimeout(r, 40));
+  await store.flushWrites();
+  assert.ok(
+    !workingset.listWorkingItems({ status: 'open' }).some((w) => w.ref === ccId),
+    'S04-W1: agents.markTold([id]) must close the matching working-set promise',
+  );
+
+  // 3. Real send_agent tool call also writes a working-set promise (stop immediately after launch).
+  const sendTool = ag.tools.find((t) => t.name === 'send_agent');
+  assert.ok(sendTool, 'S04-W1: send_agent tool exists');
+  const sendOut = await sendTool.execute({
+    type: 'researcher',
+    title: 'Check release notes',
+    brief: 'Read CHANGELOG.md and summarize.',
+    returns: 'answer',
+  });
+  const sendIdMatch = sendOut.match(/\b(a[a-z0-9]{2,8})\b/);
+  assert.ok(sendIdMatch, `S04-W1: extracted send_agent id from "${sendOut}"`);
+  const sendId = sendIdMatch[1];
+  try {
+    assert.ok(
+      workingset.listWorkingItems({ status: 'open' }).some((w) => w.kind === 'promise' && w.ref === sendId),
+      'S04-W1: real send_agent launch must write a promise into working-set.json',
+    );
+  } finally {
+    ag.stopAll();
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  console.log('S04-W1 pass: real use_claude_code & send_agent launches write working-set promises and markTold closes them');
+}
+
+// S04-W2: Real tools.mjs run_agent_policy detached launch writes working-set promise.
+async function testS04W2RealRunAgentPolicyWritesWorkingSet() {
+  for (const w of workingset.listWorkingItems()) await workingset.dropWorkingItem(w.id);
+
+  const policyDir = path.join(tmpHome, 'proj-w2');
+  fs.mkdirSync(policyDir, { recursive: true });
+  const fakePolicies = {
+    authorizeLaunch: ({ id, cwd }) => ({
+      ok: true,
+      launchId: 'lnch-w2-001',
+      resolvedCwd: cwd,
+      resolvedExecutable: process.execPath,
+      argv: ['-e', 'process.exit(0)'],
+      policy: { id, displayName: 'Devin Audit Policy', permissionProfile: 'workspace', approval: { policyDigest: 'sha256:abc' } },
+    }),
+    recordLaunchResult: () => {},
+  };
+  const fakeAgentOps = {
+    availability: () => ({ ok: true }),
+    launch: async () => ({ ok: true, runId: 'run-w2-777', runDir: policyDir, runnerPid: 12345, status: 'running' }),
+  };
+  const { tools } = createTools({
+    allowActions: () => true,
+    ask: async () => 'approve',
+    openUrl: async () => {},
+    userName: 'Xel',
+    workdir: policyDir,
+    readOnly: () => [],
+    agentPolicies: fakePolicies,
+    agentOps: fakeAgentOps,
+  });
+
+  const runPolicyTool = tools.find((t) => t.name === 'run_agent_policy');
+  assert.ok(runPolicyTool, 'S04-W2: run_agent_policy tool exists');
+  await runPolicyTool.execute({
+    id: 'devin-audit',
+    cwd: policyDir,
+    prompt: 'Audit memory parity tests',
+    detached: true,
+  });
+  await store.flushWrites();
+
+  const open = workingset.listWorkingItems({ status: 'open' });
+  assert.ok(
+    open.some((w) => w.kind === 'promise' && w.ref === 'run-w2-777'),
+    'S04-W2: real run_agent_policy detached launch must write a working-set promise with ref=runId',
+  );
+  console.log('S04-W2 pass: real run_agent_policy launch writes working-set promise');
+}
+
+// S04-W3: Real tools.mjs plan_steps tool mirrors unfinished steps into working-set.json and closes skipped steps.
+async function testS04W3RealPlanStepsMirrorsToWorkingSet() {
+  for (const w of workingset.listWorkingItems()) await workingset.dropWorkingItem(w.id);
+
+  const { tools } = createTools({
+    allowActions: () => true,
+    ask: async () => 'yes',
+    openUrl: async () => {},
+    userName: 'Xel',
+    workdir: tmpHome,
+    readOnly: () => [],
+    onPlan: () => ({}),
+  });
+  const planTool = tools.find((t) => t.name === 'plan_steps');
+  assert.ok(planTool, 'S04-W3: plan_steps tool exists');
+
+  await planTool.execute({ steps: ['Inspect build log', 'Patch S04 wiring', 'Run mutation suite'] });
+  await store.flushWrites();
+  const open1 = workingset.listWorkingItems({ status: 'open' });
+  assert.ok(open1.some((w) => w.text.includes('Inspect build log')), 'S04-W3: step 1 mirrored to working-set.json');
+  assert.ok(open1.some((w) => w.text.includes('Patch S04 wiring')), 'S04-W3: step 2 mirrored to working-set.json');
+  assert.ok(open1.some((w) => w.text.includes('Run mutation suite')), 'S04-W3: step 3 mirrored to working-set.json');
+
+  await planTool.execute({ skipped: [{ step: 1, why: 'already checked' }] });
+  await store.flushWrites();
+  const open2 = workingset.listWorkingItems({ status: 'open' });
+  assert.ok(!open2.some((w) => w.text.includes('Inspect build log')), 'S04-W3: skipped step 1 closed in working-set.json');
+  assert.ok(open2.some((w) => w.text.includes('Patch S04 wiring')), 'S04-W3: step 2 still open');
+  console.log('S04-W3 pass: real plan_steps tool mirrors open steps and closes skipped steps in working-set.json');
+}
+
+// S04-W4: Real working_set tool supports add/list/close/drop in any language and persists to working-set.json + canon index.
+async function testS04W4WorkingSetToolAndNotifyClose() {
+  for (const w of workingset.listWorkingItems()) await workingset.dropWorkingItem(w.id);
+
+  assert.equal(typeof workingset.createWorkingSetTool, 'function', 'S04-W4: workingset exports createWorkingSetTool');
+  const wsTool = workingset.createWorkingSetTool();
+  assert.equal(wsTool.name, 'working_set', 'S04-W4: tool name is working_set');
+
+  const addedMsg = await wsTool.execute({
+    action: 'add',
+    kind: 'promise',
+    text: 'Ще проверя билда и ще пиша веднага',
+    ref: 'lane-notify-42',
+  });
+  assert.match(addedMsg, /w[a-f0-9]{6}/, 'S04-W4: add returns created working item id');
+
+  const listed = await wsTool.execute({ action: 'list' });
+  assert.ok(listed.includes('Ще проверя билда'), 'S04-W4: list shows open non-English working item');
+
+  const idMatch = addedMsg.match(/\b(w[a-f0-9]{6})\b/);
+  await wsTool.execute({ action: 'close', id: idMatch[1], reason: 'delivered' });
+  const listedAfter = await wsTool.execute({ action: 'list' });
+  assert.ok(!listedAfter.includes('Ще проверя билда'), 'S04-W4: close removes item from open list');
+  console.log('S04-W4 pass: working_set tool add/list/close works end-to-end');
+}
+
 try {
   await testT01FiveOperationalOpenItemsSurviveFoldAndRestart();
   await testT14AllFourPillarsSurviveRestartOnGreeting();
   await testT24LanguageAgnosticPromisesAndStructuralCapture();
+  await testS04W1RealAgentLaunchAndMarkToldClose();
+  await testS04W2RealRunAgentPolicyWritesWorkingSet();
+  await testS04W3RealPlanStepsMirrorsToWorkingSet();
+  await testS04W4WorkingSetToolAndNotifyClose();
   console.log('ctx-workingset tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

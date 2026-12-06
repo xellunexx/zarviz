@@ -25,6 +25,7 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 import { reviewQueue } from './reviewqueue.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
 import { routeCapture } from './memunify.mjs';
+import { closeByRef, recordAgentLaunch, syncPlanSteps } from './workingset.mjs';
 import { dataPaths } from './datadir.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
@@ -455,6 +456,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   // Anti-self-approval: while an agent-policy approval prompt is open, refuse all UI automation
   // (click/type) so the agent can never drive its own approval UI.
   let pendingPolicyConfirm = false;
+  let planStepsMirror = [];
   function ensureNoPendingApproval() {
     if (agentPolicies?.hasPending?.() || pendingPolicyConfirm) {
       throw new Error('Blocked for safety: an operator approval prompt is waiting for human input. Never click or type to approve your own edit.');
@@ -1612,6 +1614,10 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
             error: launched.ok ? null : launched.error,
           });
           if (!launched.ok) throw new Error(`Policy "${auth.policy.id}" detached launch ${auth.launchId} failed: ${launched.error}`);
+          await recordAgentLaunch({
+            laneId: launched.runId || auth.launchId,
+            title: `${auth.policy.displayName || auth.policy.id}: ${String(prompt).slice(0, 60)}`,
+          }).catch(() => {});
           try { agentMonitor?.poll({ forceEmit: true }); } catch {}
           return JSON.stringify({
             launched: true,
@@ -1624,6 +1630,10 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
           }, null, 2);
         }
         const effectiveRunsDir = agentRunsDir || agentOps?.runsDir || agentMonitor?.runsDir || '';
+        await recordAgentLaunch({
+          laneId: auth.launchId,
+          title: `${auth.policy.displayName || auth.policy.id}: ${String(prompt).slice(0, 60)}`,
+        }).catch(() => {});
         const res = await runPolicyLaunch({
           executable: auth.resolvedExecutable,
           argv: auth.argv,
@@ -1648,6 +1658,7 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
           error: res.error,
         });
         const out = clip((res.stdout + (res.stderr ? `\n[stderr]\n${res.stderr}` : '')).trim() || '(no output)', 16_000);
+        if (res.ok) await closeByRef(auth.launchId, { reason: 'policy_completed' }).catch(() => {});
         if (!res.ok) throw new Error(`Policy "${auth.policy.id}" launch ${auth.launchId} failed (${res.error ?? `exit ${res.exitCode}`}):\n${out}`);
         return out;
       },
@@ -1795,7 +1806,20 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       }),
       // What the ledger would not wire (a fifth lane on a step, a lane that serves another open step, a lane it has no
       // record of) comes back in words.
-      execute: async (args) => { const kept = onPlan(args); return kept?.refused?.length ? `ok. Not wired: ${kept.refused.join(' ')}` : 'ok'; },
+      execute: async (args) => {
+        const kept = onPlan(args);
+        if (Array.isArray(args?.steps) && args.steps.length) {
+          planStepsMirror = args.steps.slice(0, 8).map((t) => ({ title: String(t).slice(0, 120), status: 'pending' }));
+        }
+        for (const n of args?.now ?? []) {
+          if (planStepsMirror[n - 1]) planStepsMirror[n - 1].status = 'in_progress';
+        }
+        for (const s of args?.skipped ?? []) {
+          if (planStepsMirror[(s?.step ?? 0) - 1]) planStepsMirror[s.step - 1].status = 'skipped';
+        }
+        if (planStepsMirror.length) await syncPlanSteps(planStepsMirror, { ref: 'plan_steps' }).catch(() => {});
+        return kept?.refused?.length ? `ok. Not wired: ${kept.refused.join(' ')}` : 'ok';
+      },
     },
     {
       name: 'show_list', description: "Show the user their list on screen (reminders and commitments, Today and Later). Use when they ask to see their list, to-dos or reminders; then answer in a few words, don't read it all out.",
