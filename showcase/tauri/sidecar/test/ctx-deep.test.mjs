@@ -4,14 +4,17 @@
 //      never auto-write-through on addFact/forgetFact; L3 Deep recall reads canon + Second Brain + opt-in read-only hindsight
 //      within <=600ms, <=300 tokens, tagging external hits unverified; 6 longest tool descriptions trimmed measurably.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
+const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s11-'));
 process.env.HOME = tmpHome;
@@ -155,10 +158,55 @@ async function testL3DeepRecallCanonAndReadOnlyExternal() {
   console.log(`L3 Deep pass: canon + Second Brain + read-only hindsight in ${elapsedMs.toFixed(1)}ms (${deep.tokens} tok <=300, external=unverified, timeout guarded)`);
 }
 
+// 4. S11-W1 (S11-A): On a fresh install config (no settings.json overrides), real sidekick.mjs starts with
+//    memorySinks off by default ([]), ctxDeep.secondBrain false, and mcpLiveToolIndex false.
+async function testS11W1FreshConfigDefaultsOffInLiveSidekick() {
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s11-fresh-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    fs.mkdirSync(skDataDir, { recursive: true });
+    // Fresh config: onboarded only, zero memory/sink/deep keys set.
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({ onboarded: true, introDone: true }), 'utf8');
+
+    const env = { ...process.env, HOME: skHome, USERPROFILE: skHome, JARVIS_DATA_DIR: skDataRoot, JARVIS_NO_UPDATE_CHECK: '1', JARVIS_DEVIN: path.join(skHome, 'no-devin.cmd') };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const panelStates = [];
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      try {
+        const msg = JSON.parse(line);
+        if (msg?.type === 'panel' && msg?.msg?.kind === 'state' && msg.msg.state) panelStates.push(msg.msg.state);
+      } catch {}
+    });
+    try {
+      child.stdin.write(JSON.stringify({ type: 'panel_open' }) + '\n');
+      const deadline = Date.now() + 10_000;
+      while (!panelStates.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
+      assert.ok(panelStates.length >= 1, 'S11-W1: received initial panel state from fresh sidekick');
+      const st = panelStates.at(-1);
+      assert.deepEqual(st.memorySinks, [], 'S11-W1: fresh config has 0 enabled memory write-through sinks (memorySinks: [])');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+
+    const skSrc = fs.readFileSync(SIDEKICK, 'utf8');
+    assert.match(skSrc, /memorySinks:\s*\[\]/, 'S11-W1: DEFAULTS sets memorySinks: []');
+    assert.match(skSrc, /ctxDeep:\s*\{\s*secondBrain:\s*false,\s*mcp:\s*\[\]\s*\}/, 'S11-W1: DEFAULTS sets ctxDeep.secondBrain: false');
+    assert.match(skSrc, /mcpLiveToolIndex:\s*false/, 'S11-W1: DEFAULTS sets mcpLiveToolIndex: false');
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S11-W1 pass: fresh sidekick config defaults memorySinks=[], ctxDeep.secondBrain=false, mcpLiveToolIndex=false');
+}
+
 try {
   testP4ToolDescriptionDiet();
   await testT11McpNoDumpAndExternalMemoryCleanupD1();
   await testL3DeepRecallCanonAndReadOnlyExternal();
+  await testS11W1FreshConfigDefaultsOffInLiveSidekick();
   console.log('ctx-deep tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
