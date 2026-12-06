@@ -4,9 +4,9 @@
 // canonical store selection first; keyword cards are appended after it and deduplicated.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DIR, readJson, selectFacts } from './store.mjs';
+import { DIR, readJson, selectFacts, selectRelevantFacts } from './store.mjs';
 import { removeIndexEntry, upsertIndexEntry, writeIndexOverlay } from './memunify.mjs';
-import { DEFAULT_INTENTS, detectIntents, detectSubjectsUnicode, normalizeTriggerText, unicodeTokens } from './ctxtrigger.mjs';
+import { DEFAULT_INTENTS, DEFAULT_SUBJECT_ALIASES, detectIntents, detectSubjectsUnicode, normalizeTriggerText, unicodeTokens } from './ctxtrigger.mjs';
 import { estTokens } from './ctxlayers.mjs';
 import { SKILL_TRIGGER_RE, matchSkillTriggers } from './skills.mjs';
 
@@ -15,6 +15,8 @@ export const ACTIVE_WINDOW_MS = 30 * 60_000;
 export const ACTIVE_TURNS = 2;
 export const KEYWORD_CARD_CAP = 12;
 export const SPLIT_HINT_TOKENS = 2500;
+export const KEYWORD_ENTRY_SHARE = 0.05;
+export const KEYWORD_MIN_SPECIFICITY = 0.5;
 // F5 measured cap: 5 delegation skills = 9,979 B / 2,772 tokens; 3,200 fits all 5 cleanly with header headroom,
 // while any overflow routes deterministically to requiredSkillSlugs (pre-action use_skill LAW gate).
 export const INTENT_SKILL_BUDGET_TOKENS = 3_200;
@@ -35,8 +37,106 @@ export function stripAssistantNames(text, names = ['jarvis']) {
 }
 export const stripLeadingWakeWord = (text) => stripAssistantNames(text, ['jarvis']);
 const padded = (s) => ` ${normalizeKeywordText(s)} `;
+function mergeRegistryAliases(registry = {}) {
+  const out = {};
+  for (const [key, subject] of Object.entries(registry ?? {})) {
+    const def = DEFAULT_SUBJECT_ALIASES[key];
+    if (!def) { out[key] = subject; continue; }
+    const baseAliases = Array.isArray(subject) ? subject : (Array.isArray(subject?.aliases) ? subject.aliases : []);
+    const merged = [...new Set([...baseAliases, ...(def.aliases ?? [])])];
+    out[key] = Array.isArray(subject) ? merged : { ...(subject ?? {}), aliases: merged };
+  }
+  return out;
+}
+
 export function detectKeywords(text, registry = {}, { voice = false, assistantNames = ['jarvis'] } = {}) {
-  return detectSubjectsUnicode(text, registry, { assistantNames });
+  return detectSubjectsUnicode(text, mergeRegistryAliases(registry), { assistantNames });
+}
+
+let statsWriteEpoch = 0;
+const statsCache = new WeakMap();
+
+/**
+ * O9 (T5-2): Corpus statistics for explicit keyword gating (kwDf over index entries, textDf over fact/skill/canon docs).
+ */
+export function computeKeywordStats(entries = {}, facts = [], skills = []) {
+  const entryList = Object.values(entries ?? {}).filter(Boolean);
+  const kwDf = new Map();
+  for (const e of entryList) {
+    for (const k of new Set((e.keywords ?? []).map(normalizeKeywordText).filter(Boolean))) {
+      kwDf.set(k, (kwDf.get(k) ?? 0) + 1);
+    }
+  }
+  const textDf = new Map();
+  const addDoc = (doc) => {
+    for (const w of new Set(unicodeTokens(doc))) textDf.set(w, (textDf.get(w) ?? 0) + 1);
+  };
+  const seenFactIds = new Set();
+  for (const f of Array.isArray(facts) ? facts : []) {
+    if (!f || f.confidence === 'replaced') continue;
+    if (f.id) seenFactIds.add(f.id);
+    const e = f.id ? (entries?.[`fact:${f.id}`] ?? entries?.[`memory:${f.id}`]) : null;
+    addDoc(`${f.text ?? ''} ${e?.context ?? f.context ?? ''}`);
+  }
+  for (const e of entryList) {
+    if ((e.kind === 'fact' || e.kind === 'memory') && !seenFactIds.has(e.id)) {
+      addDoc(`${e.text ?? ''} ${e.context ?? ''}`);
+    } else if (e.kind === 'canon') {
+      addDoc(`${e.text ?? ''} ${e.context ?? ''}`);
+    }
+  }
+  const seenSkillSlugs = new Set();
+  for (const s of Array.isArray(skills) ? skills : []) {
+    if (!s) continue;
+    if (s.slug) seenSkillSlugs.add(s.slug);
+    addDoc(s.description ?? '');
+  }
+  for (const e of entryList) {
+    if (e.kind === 'skill' && !seenSkillSlugs.has(e.id)) {
+      addDoc(`${e.howToSummary ?? ''} ${e.context ?? ''}`);
+    }
+  }
+  return { entryCount: entryList.length, kwDf, textDf };
+}
+
+function getCachedKeywordStats(entries, facts, skills) {
+  if (!entries || typeof entries !== 'object') return computeKeywordStats({}, facts, skills);
+  const entryKeysLen = Object.keys(entries).length;
+  const sig = `${statsWriteEpoch}:${entryKeysLen}:${facts?.length ?? 0}:${skills?.length ?? 0}`;
+  const hit = statsCache.get(entries);
+  if (hit && hit.sig === sig) return hit.stats;
+  const stats = computeKeywordStats(entries, facts, skills);
+  statsCache.set(entries, { sig, stats });
+  return stats;
+}
+
+/**
+ * O9 (T5-2): A registry subject is an explicit keyword when it is multi-word, OR when it links <= 5%
+ * of index entries AND at least half of the docs mentioning the word carry it as a keyword (kwDf/textDf >= 0.5).
+ */
+export function isExplicitKeyword(keyword, stats, { entryShare = KEYWORD_ENTRY_SHARE, minSpecificity = KEYWORD_MIN_SPECIFICITY } = {}) {
+  const k = normalizeKeywordText(keyword);
+  if (!k) return false;
+  if (/\s/.test(k)) return true;
+  if (!stats || !stats.entryCount) return false;
+  const kd = stats.kwDf.get(k) ?? 0;
+  const rawTd = stats.textDf.get(k) ?? 0;
+  // Unlinked subject absent from corpus prose cannot load noise items; keep registry subject activatable.
+  if (kd === 0) return rawTd === 0;
+  const td = Math.max(1, rawTd);
+  return kd <= Math.max(1, Math.ceil(entryShare * stats.entryCount)) && (kd / td) >= minSpecificity;
+}
+
+/** O9 (Q1=A): Formats the keyword catalog on demand for the list_keywords tool. */
+export function formatKeywordList(index = loadKnowledgeIndex(), { facts = [], skills = [], includeGated = false } = {}) {
+  const registry = index?.subjects ?? {};
+  const entries = index?.entries ?? {};
+  const stats = computeKeywordStats(entries, facts, skills);
+  const rows = Object.keys(registry)
+    .filter((k) => includeGated || isExplicitKeyword(k, stats))
+    .sort((a, b) => a.localeCompare(b))
+    .map((k) => `${k}:${stats.kwDf.get(normalizeKeywordText(k)) ?? 0}`);
+  return rows.length ? rows.join(', ') : '';
 }
 
 const emptyState = () => ({ turnCount: 0, subjects: {}, intents: {} });
@@ -102,25 +202,32 @@ export function loadKnowledgeIndex(file = KNOWLEDGE_FILE) {
   return j?.version === 1 && j.subjects && j.entries ? j : emptyKnowledgeIndex();
 }
 export async function saveKnowledgeIndex(index, file = KNOWLEDGE_FILE) {
+  statsWriteEpoch++;
   writeIndexOverlay({ ...emptyKnowledgeIndex(), ...index, version: 1 }, file);
 }
 export async function upsertKnowledgeEntry(kind, entry, file = KNOWLEDGE_FILE) {
   validateEntry(kind, entry);
+  statsWriteEpoch++;
   const id = String(entry.id ?? `${kind}:${Date.now()}`);
   const keywords = entry.keywords.map(normalizeKeywordText).filter(Boolean);
   return upsertIndexEntry(kind, { ...entry, id, keywords }, file);
 }
 export async function removeKnowledgeEntry(kind, id, file = KNOWLEDGE_FILE) {
+  statsWriteEpoch++;
   removeIndexEntry(kind, id, file);
 }
 
-const entryHit = (entry, active) => (entry.keywords ?? []).some((k) => active.includes(k));
+const explicitKeywordMatch = (entryKeyword, activeKeyword) => entryKeyword === activeKeyword;
+const entryHit = (entry, active) => (entry.keywords ?? []).some((k) => {
+  const nk = normalizeKeywordText(k);
+  return active.some((a) => explicitKeywordMatch(nk, a));
+});
 const clip = (x, n = 110) => {
   const t = String(x ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
-export function assembleKnowledge({ text = '', registry = {}, entries = {}, facts = [], skills = [], jobs = [], now = Date.now(), state = null, assistantNames = ['jarvis'], baseFacts = null, uncapped = false, splitHintTokens = SPLIT_HINT_TOKENS, intents = null, readSkill = null, intentSkillBudgetTokens = INTENT_SKILL_BUDGET_TOKENS } = {}) {
+export function assembleKnowledge({ text = '', registry = {}, entries = {}, facts = [], skills = [], jobs = [], now = Date.now(), state = null, assistantNames = ['jarvis'], baseFacts = null, uncapped = false, splitHintTokens = SPLIT_HINT_TOKENS, intents = null, readSkill = null, intentSkillBudgetTokens = INTENT_SKILL_BUDGET_TOKENS, selectAmbient = selectRelevantFacts } = {}) {
   const cleanText = stripAssistantNames(text, assistantNames);
   let nextState = noteUserTurn(state ?? emptyState(), now);
   const priorActive = activeSubjects(nextState, now);
@@ -136,11 +243,18 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   const activeIntents = intentRes.activeIntents;
   const targetEntities = intentRes.targetEntities;
   const detectedHits = intentRes.detectedHits;
-  // Use direct registry matches, plus intent-resolved subjects when an intent fires so speech aliases always activate.
-  const directDetected = detectKeywords(text, registry, { assistantNames });
+  // O9 (T5-2): Gate direct registry hits and intent-resolved subjects through isExplicitKeyword.
+  const kwStats = getCachedKeywordStats(entries, facts, skills);
+  const rawDirectDetected = detectKeywords(text, registry, { assistantNames });
+  const rawIntentSubjects = activeIntents.length ? (intentRes.detectedSubjects ?? []) : [];
+  const rawCandidates = [...new Set([...rawDirectDetected, ...rawIntentSubjects])];
+  const directDetected = rawDirectDetected.filter((k) => isExplicitKeyword(k, kwStats));
+  const gatedIntentSubjects = rawIntentSubjects.filter((k) => isExplicitKeyword(k, kwStats) || targetEntities.includes(k));
   const detected = activeIntents.length
-    ? [...new Set([...directDetected, ...intentRes.detectedSubjects])]
+    ? [...new Set([...directDetected, ...gatedIntentSubjects])]
     : directDetected;
+  const explicitKeywords = detected.slice();
+  const gatedOutKeywords = rawCandidates.filter((k) => !explicitKeywords.includes(k));
 
   // Update state.intents
   nextState.intents ??= {};
@@ -178,6 +292,8 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   const carriedKeywords = active.filter((k) => !detected.includes(k));
 
   // Intent-attached canon, skills, and tagged facts (ranked ahead of ordinary keyword hits)
+  // Q4=A: When canon-lane-brief is in skills, delegation_prompt attaches it instead of the 5 folded skills.
+  const hasCanonLaneBrief = Array.isArray(skills) && skills.some((s) => s?.slug === 'canon-lane-brief');
   const intentCanonIds = new Set();
   const intentSkillSlugs = [];
   const intentFactTags = new Set();
@@ -185,7 +301,10 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     const rule = intentRes.matchedRules[intentName];
     if (!rule) continue;
     for (const cid of rule.attachCanon ?? []) intentCanonIds.add(String(cid));
-    for (const slug of rule.attachSkills ?? []) if (!intentSkillSlugs.includes(slug)) intentSkillSlugs.push(slug);
+    const attachedSkills = (intentName === 'delegation_prompt' && hasCanonLaneBrief)
+      ? ['canon-lane-brief']
+      : (rule.attachSkills ?? []);
+    for (const slug of attachedSkills) if (!intentSkillSlugs.includes(slug)) intentSkillSlugs.push(slug);
     for (const tag of rule.attachFactTags ?? []) intentFactTags.add(normalizeTriggerText(tag));
     for (const ent of targetEntities) {
       for (const tag of rule.entityFactTags?.[ent] ?? []) intentFactTags.add(normalizeTriggerText(tag));
@@ -194,10 +313,10 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   const intentSkillSet = new Set(intentSkillSlugs);
 
   // SK4: Match explicit skill triggers ("Use when/for/before/after") on the user's turn.
-  // Intent-attached skills (e.g. delegation_prompt's 5 skills) always rank first; trigger-matched skills append after them.
+  // Intent-attached skills (e.g. delegation_prompt's skills) always rank first; trigger-matched skills append after them.
   const triggerMatches = activeIntents.includes('delegation_prompt')
     ? []
-    : matchSkillTriggers(text, skills, { assistantNames });
+    : matchSkillTriggers(text, skills, { assistantNames, facts, entries });
   const triggerMatchBySlug = new Map(triggerMatches.map((m) => [m.slug, m]));
   const orderedInlineSkillSlugs = [...intentSkillSlugs];
   for (const m of triggerMatches) {
@@ -205,6 +324,46 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   }
 
   const allEntries = Object.values(entries ?? {});
+  // O9 (T5-3): Explicit keyword set estimated <= splitHintTokens (2,500 t) loads linked facts in full
+  // and inlines linked skill bodies (within intentSkillBudgetTokens). Over 2,500 t -> compact cards, none dropped.
+  // Exact keyword equality only (no morph linking).
+  const FOLDED_DELEGATION_SKILLS = new Set([
+    'design-brief-for-agent',
+    'powershell-clipboard-copy',
+    'file-agent-prompts-archive',
+    'stall-resilient-delegation',
+    'agent-cli-control',
+  ]);
+  const explicitFull = { facts: [], skills: [] };
+  const explicitSkillSet = new Set();
+  if (directDetected.length) {
+    const linked = allEntries.filter((e) => e && (e.keywords ?? []).some((k) => {
+      const nk = normalizeKeywordText(k);
+      return directDetected.some((d) => explicitKeywordMatch(nk, d));
+    }));
+    const factById0 = new Map(facts.map((f) => [f.id, f]));
+    const lf = linked
+      .filter((e) => e.kind === 'fact' || e.kind === 'memory')
+      .map((e) => factById0.get(e.id))
+      .filter(Boolean);
+    const rawLs = [...new Set(linked.filter((e) => e.kind === 'skill').map((e) => e.id))];
+    const clbActive = hasCanonLaneBrief && (orderedInlineSkillSlugs.includes('canon-lane-brief') || rawLs.includes('canon-lane-brief'));
+    const ls = clbActive ? rawLs.filter((slug) => !FOLDED_DELEGATION_SKILLS.has(slug)) : rawLs;
+    const est = lf.reduce((n, f) => n + estTokens(String(f.text ?? '')), 0)
+      + ls.reduce((n, slug) => {
+        const loaded = typeof readSkill === 'function' ? readSkill(slug) : null;
+        const sMeta = skills.find((x) => x.slug === slug);
+        return n + estTokens(String(loaded?.steps ?? sMeta?.steps ?? ''));
+      }, 0);
+    if (est <= splitHintTokens) {
+      explicitFull.facts = lf;
+      explicitFull.skills = ls;
+      for (const slug of ls) {
+        explicitSkillSet.add(slug);
+        if (!orderedInlineSkillSlugs.includes(slug)) orderedInlineSkillSlugs.push(slug);
+      }
+    }
+  }
   const isIntentAttached = (e) => {
     if (!e || !activeIntents.length) return false;
     if (e.kind === 'canon') {
@@ -243,20 +402,31 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   const tagged = [...taggedMap.values()].map((x) => x.entry);
   const lines = [];
 
-  // Base layer first: exactly the canonical relevance/recent selection over the same fact set. Keyword content is
-  // appended after this layer and never replaces or reorders it.
-  const selectedBase = baseFacts ?? selectFacts(facts, text, 40);
+  // Base layer first: O9 (T5-1) meaning-only ambient selection (cap 8, >=2 distinctive shared tokens, no 40-fact fill),
+  // plus O9 (T5-3) full facts from explicit keyword sets <= splitHintTokens (2,500 t).
+  // O9 (T5-5): selection error falls back to core + explicit hits only (never 40-fact fill), with selectionError logged.
+  let selectedAmbient = [];
+  let selectionError = null;
+  try {
+    selectedAmbient = baseFacts ?? selectAmbient(facts, text, { cap: 8, minShared: 2, docShare: 0.05, entries, skills, now });
+  } catch (err) {
+    selectionError = String(err?.message ?? err).slice(0, 200);
+    selectedAmbient = [];
+  }
+  const ambientFactIds = selectedAmbient.map((f) => f.id);
+  const selectedBase = selectedAmbient;
   const baseIds = selectedBase.map((f) => f.id);
   const baseIdSet = new Set(baseIds);
   if (selectedBase.length) {
     lines.push(
-      `Memory fallback (${active.length || activeIntents.length ? 'base relevance/recent selection' : 'no active keyword; legacy relevance/recent selection'}):`,
+      'Memory (relevant):',
       ...selectedBase.map((f) => `- ${f.id}: ${f.confidence === 'disputed' ? '[DISPUTED] ' : ''}${String(f.text ?? '')}`),
     );
   }
 
   const baseLineCount = lines.length;
   const extraFactIds = [];
+  const explicitFullFactSet = new Set(explicitFull.facts.map((f) => f.id));
   const inlinedSkillSlugs = [];
   const requiredSkillSlugs = [];
   const canonIds = [];
@@ -275,10 +445,16 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     });
     const factById = new Map(facts.map((f) => [f.id, f]));
     const canonEntries = rankedTagged.filter((x) => x.kind === 'canon');
+    const explicitFullFactRows = explicitFull.facts
+      .filter((f) => f && !baseIdSet.has(f.id))
+      .map((f) => ({
+        id: f.id,
+        row: `- ${f.id}: ${f.confidence === 'disputed' ? '[DISPUTED] ' : ''}${String(f.text ?? '')}`,
+      }));
     const memoryCards = [];
     for (const e of rankedTagged.filter((x) => x.kind === 'fact' || x.kind === 'memory')) {
       const f = factById.get(e.id);
-      if (!f || baseIdSet.has(f.id)) continue;
+      if (!f || baseIdSet.has(f.id) || explicitFullFactSet.has(f.id)) continue;
       const context = clip(e.context, 45), textLine = clip(f.text, 70);
       const dispPrefix = f.confidence === 'disputed' ? '[DISPUTED] ' : '';
       memoryCards.push({ kind: e.kind, id: f.id, row: clip(`- ${f.id}: ${dispPrefix}${textLine}${context && context !== textLine ? ` — ${context}` : ''}`, 112) });
@@ -352,7 +528,7 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     const memoryRows = chosenMemory.map((x) => x.row);
     const skillRows = chosenSkills.map((x) => x.row);
     const routineRows = chosenRoutines.map((x) => x.row);
-    extraFactIds.push(...chosenMemory.map((x) => x.id));
+    extraFactIds.push(...explicitFullFactRows.map((x) => x.id), ...chosenMemory.map((x) => x.id));
     for (const ce of canonEntries) {
       const trigger = taggedMap.get(`canon:${ce.id}`)?.byIntent ? `intent:${activeIntents.join(',')}` : ((ce.keywords ?? []).find((k) => active.includes(k)) || 'keyword');
       canonIds.push({ id: ce.id, trigger, ...(Array.isArray(ce.paths) && ce.paths.length ? { paths: ce.paths } : {}) });
@@ -360,12 +536,20 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     }
     for (const slug of inlinedSkillSlugs) {
       const trig = triggerMatchBySlug.get(slug);
+      const trigger = trig
+        ? `skill_trigger:${trig.clause}`
+        : explicitSkillSet.has(slug) && !intentSkillSet.has(slug)
+          ? `keyword:${directDetected.join(',')}`
+          : `intent:${activeIntents.join(',')}`;
       triangleTrace.push({
         id: slug,
         kind: 'skill',
-        trigger: trig ? `skill_trigger:${trig.clause}` : `intent:${activeIntents.join(',')}`,
+        trigger,
         mode: 'full',
       });
+    }
+    for (const ef of explicitFullFactRows) {
+      triangleTrace.push({ id: ef.id, kind: 'fact', trigger: `keyword:${directDetected.join(',')}`, mode: 'full' });
     }
     for (const m of chosenMemory) {
       const e = entries[`fact:${m.id}`] ?? entries[`memory:${m.id}`];
@@ -390,6 +574,7 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
         ...inlinedSkillBlocks,
       );
     }
+    if (explicitFullFactRows.length) triangle.push('Memories (explicit keyword; full):', ...explicitFullFactRows.map((x) => x.row));
     if (memoryRows.length) triangle.push('Memories (keyword-linked; full fact ids are above or in memory):', ...memoryRows);
     if (skillRows.length) triangle.push('Skill cards (full bodies stay lazy through use_skill):', ...skillRows);
     if (routineRows.length) triangle.push('Routines (why/when/service/accounts/access):', ...routineRows);
@@ -423,16 +608,20 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
   if (skillCatalog.length) lines.push('Skills catalog (use_skill reads the full steps):', ...skillCatalog);
   const jobCatalog = jobs.map((j) => `${j.id} ${clip(j.title, 35)}${j.paused ? '[paused]' : ''}${j.repeat ? `[${j.repeat}]` : ''}`);
   if (jobCatalog.length) lines.push('Scheduled jobs catalog (update_job changes them):', ...pack(jobCatalog));
-  const counts = {};
-  for (const e of allEntries) for (const k of e.keywords ?? []) counts[k] = (counts[k] ?? 0) + 1;
-  const catalog = Object.keys(registry ?? {}).sort((a, b) => a.localeCompare(b)).map((k) => `${k}:${counts[k] ?? 0}`);
-  if (catalog.length) lines.push('Keyword catalog (say a keyword to load its triangle):', ...pack(catalog));
+  // O9 (Q1=A): Keyword catalog leaves the per-turn prompt; replaced by one pointer line backed by list_keywords.
+  const registryKeys = Object.keys(registry ?? {});
+  const explicitCatalogCount = registryKeys.filter((k) => isExplicitKeyword(k, kwStats)).length;
+  if (registryKeys.length) {
+    lines.push(`Keywords: ${explicitCatalogCount}; say one to load its items (list_keywords)`);
+  }
 
   const out = lines.join('\n');
   return {
     text: out,
     active,
     detected,
+    explicitKeywords,
+    gatedOutKeywords,
     detectedHits,
     carriedKeywords,
     activeIntents,
@@ -447,6 +636,8 @@ export function assembleKnowledge({ text = '', registry = {}, entries = {}, fact
     baseChars: baseText.length,
     appendedChars: appendedText.length,
     ids: tagged.map((e) => `${e.kind}:${e.id}`),
+    ambientFactIds,
+    selectionError,
     baseFactIds: baseIds,
     factIds: [...baseIds, ...extraFactIds],
     cleanText,

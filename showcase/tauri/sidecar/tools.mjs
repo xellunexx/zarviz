@@ -18,13 +18,13 @@ import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPho
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
-import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
+import { addCommitment, forgetFact, getCommitment, listFacts, parseDue, parseRepeat, repeatLabel, updateCommitment } from './store.mjs';
 import { cleanFact } from './brain.mjs';
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, listJobs, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, matchingRequiredSkill, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
 import { reviewQueue } from './reviewqueue.mjs';
-import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
+import { formatKeywordList, loadKnowledgeIndex, removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
 import { routeCapture } from './memunify.mjs';
 import { closeByRef, recordAgentLaunch, syncPlanSteps } from './workingset.mjs';
 import { dataPaths } from './datadir.mjs';
@@ -261,7 +261,7 @@ export const guardFetch = async (url) => { const v = await checkFetch(url); retu
 const FILE_PROVENANCE_TOOLS = new Set(['read_file', 'search_files', 'list_files', 'find_files']);
 const JARVIS_INTERNAL_STATE_TOOLS = new Set([
   'about_jarvis',
-  'remember_commitment', 'update_commitment', 'list_commitments', 'snooze_reminder',
+  'remember_commitment', 'update_commitment', 'list_commitments', 'list_keywords', 'snooze_reminder',
   'remember_fact', 'forget_fact', 'plan_steps', 'show_list',
   'edit_file', 'write_file',
   'schedule_job', 'update_job', 'list_jobs',
@@ -1163,6 +1163,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     recordGateResult({ gate: 'brief_canon', tool, ok: true });
   }
 
+  function enforceBriefGateBeforeGenericBlock({ verdict, ...args }) {
+    if (verdict?.level !== BLOCK) return;
+    enforceBriefGate(args);
+  }
+
   const delegationTypedLedgers = new Map();
   function enforceActInAppBriefGate(steps, target = 'front') {
     const activeIntents = (typeof getActiveIntents === 'function' ? getActiveIntents() : []) ?? [];
@@ -1424,6 +1429,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         if (!allowActions()) throw new Error(actionsOff);
         p = at(p);
         const v = checkWrite(p, HOME, { exists: true, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
+        enforceBriefGateBeforeGenericBlock({ verdict: v, tool: 'edit_file', path: p, content: new_text });
         const f = allowed(v);
         const cur = await fs.readFile(f, 'utf8');
         const first = cur.indexOf(old_text);
@@ -1459,6 +1465,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         p = at(p);
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
         const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true });
+        enforceBriefGateBeforeGenericBlock({ verdict: v, tool: 'write_file', path: p, content });
         const f = allowed(v);
         enforceRequiredSkillGate({ tool: 'write_file', path: f });
         enforceBriefGate({ tool: 'write_file', path: f, content });
@@ -1981,6 +1988,12 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
       name: 'list_commitments', description: "List the open commitments you're keeping track of.",
       parameters: z.object({}),
       execute: async () => commitmentsText() || 'Nothing open.',
+    },
+    {
+      name: 'list_keywords',
+      description: 'List active subject keywords and how many entries each links. Say any keyword to load its linked facts, skills and routines.',
+      parameters: z.object({ include_gated: z.boolean().optional() }),
+      execute: async ({ include_gated = false } = {}) => formatKeywordList(loadKnowledgeIndex(), { facts: listFacts(), skills: listSkills(), includeGated: include_gated }) || 'No keywords indexed.',
     },
     ...(jobs ? [{
       name: 'schedule_job',

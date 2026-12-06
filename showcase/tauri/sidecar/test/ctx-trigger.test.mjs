@@ -83,6 +83,12 @@ function testT07UncappedKeywordTriangleAndGenericUnicodeTrigger() {
       access: 'active',
     };
   }
+  // Q3: add filler distractor subjects so 'apollo' (20 entries) sits under the unconditional 5% explicit-keyword ceiling.
+  for (let i = 0; i < 390; i++) {
+    const kw = `afill${i}`;
+    registry[kw] = { label: kw, aliases: [kw] };
+    entries[`fact:afill${i}`] = { kind: 'fact', id: `afill${i}`, keywords: [kw], context: `Filler ${i}` };
+  }
 
   // Test English query AND non-Latin alias queries (Cyrillic & Katakana data aliases — zero hardcoded language code).
   for (const query of ['apollo status', 'аполо статус', 'アポロ status', 'apollo check']) {
@@ -128,10 +134,17 @@ function testT07UncappedKeywordTriangleAndGenericUnicodeTrigger() {
     context: `Subsystem ${i} specification context`,
     createdAt: 2000 + i,
   }));
-  const megaEntries = Object.fromEntries(megaFacts.map((f) => [
-    `fact:${f.id}`,
-    { kind: 'fact', id: f.id, keywords: ['platform'], context: f.context },
-  ]));
+  const megaEntries = Object.fromEntries([
+    ...megaFacts.map((f) => [
+      `fact:${f.id}`,
+      { kind: 'fact', id: f.id, keywords: ['platform'], context: f.context },
+    ]),
+    // Q3: add filler distractor subjects so 'platform' (120 entries) sits under the unconditional 5% ceiling.
+    ...Array.from({ length: 2300 }, (_, i) => [
+      `fact:pfill${i}`,
+      { kind: 'fact', id: `pfill${i}`, keywords: [`pfill${i}`], context: `Filler ${i}` },
+    ]),
+  ]);
   const megaOut = knowledge.assembleKnowledge({
     text: 'platform overview',
     registry: { platform: { label: 'platform', aliases: ['platform'] } },

@@ -235,6 +235,8 @@
   const capR = notchOn;
   const N = () => Jarvis.notch;
   let showThoughts = false;
+  let desktopPopups = true;
+  const POPUP_KINDS = new Set(['agent', 'agents', 'agent_monitor', 'agent_stop_failed', 'say', 'aside', 'greet', 'intro', 'activity', 'activity_tick', 'list', 'summon', 'holo', 'live']);
   const thoughtsOn = () => (Jarvis.notch ? !!Jarvis.notch.thoughtsShown : showThoughts);
   if (Jarvis.notch) {
     Jarvis.notch._busy = () => responding;
@@ -602,6 +604,21 @@
       }
       return;
     }
+    if (m.kind === 'desktop_popups') {
+      desktopPopups = m.on !== false;
+      if (!desktopPopups) {
+        if (thought) { thought.end(); thought = null; }
+        Jarvis.notch?.close?.();
+        Jarvis.agentBox?.collapse?.();
+        Jarvis.pins?.clear?.();
+        Jarvis.ink?.clear?.({ all: true });
+        Jarvis.holoStage?.close?.('popups_off');
+        const a = getAgent();
+        if (a?.visible) a.hide({ instant: true });
+      }
+      return;
+    }
+    if (!desktopPopups && POPUP_KINDS.has(m.kind)) return;
     if (m.kind === 'ui_prefs') {
       if (m.opacity != null) Jarvis.setOpacity?.(m.opacity);
       if (m.showThoughts != null) {

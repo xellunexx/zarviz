@@ -299,63 +299,84 @@ function tokenInSetTolerant(token, set) {
   for (const other of set) if (morphTokenEqual(token, other)) return true;
   return false;
 }
-function extractTriggerClauses(description, skill = {}) {
-  const clauses = [];
-  for (const t of Array.isArray(skill.triggers) ? skill.triggers : []) if (String(t).trim().length >= 2) clauses.push(String(t).trim());
+function extractTriggerClausesTagged(description, skill = {}) {
+  const out = [];
+  const seen = new Set();
+  const add = (c, declared) => {
+    const trimmed = String(c ?? '').trim();
+    if (!trimmed) return;
+    const key = `${declared ? '1' : '0'}:${trimmed}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ c: trimmed, declared });
+  };
+  for (const t of Array.isArray(skill.triggers) ? skill.triggers : []) {
+    if (String(t).trim().length >= 2) add(t, true);
+  }
   const raw = String(description ?? '');
   const m = SKILL_TRIGGER_RE.exec(raw);
   if (m) {
     const tail = raw.slice(m.index + m[0].length);
-    clauses.push(...tail
-      .split(/[,;—–]|\s+-\s+|\bor\b|\bbefore\b|\bafter\b/i)
-      .map((c) => c.trim())
-      .filter((c) => c.length >= 3));
+    for (const c of tail.split(/[,;—–]|\s+-\s+|\bor\b|\bbefore\b|\bafter\b/i).map((x) => x.trim()).filter((x) => x.length >= 3)) {
+      add(c, false);
+    }
   }
-  return [...new Set(clauses)];
+  return out;
 }
 
 /**
- * SK4: Data-driven skill trigger matcher. Matches a turn against skills carrying explicit "Use when/for/before/after"
- * triggers without false-firing on unrelated turns (e.g. "what's the weather"). Returns [{ slug, score, clause }].
+ * SK4 / O9 (T5-4): Data-driven skill trigger matcher. Clause match requires >= 2 shared distinctive tokens
+ * (doc frequency <= 10% over skill+fact docs) AND coverage >= 0.5, or a declared multi-word `triggers:`
+ * phrase contained in the turn. Single-token and cross-clause fallback paths are removed.
  */
-export function matchSkillTriggers(text, skills = [], { assistantNames = ['jarvis'] } = {}) {
+export function matchSkillTriggers(text, skills = [], { assistantNames = ['jarvis'], facts = [], entries = null } = {}) {
   const cleaned = stripAddressNames(text, assistantNames);
   if (!cleaned) return [];
-  const turnTokens = new Set(triggerTokens(cleaned));
-  if (!turnTokens.size) return [];
-  const hayPadded = ` ${cleaned} `;
-  const hits = [];
+  const turnTokens = [...new Set(unicodeTokens(cleaned))].filter((w) => w.length >= 3);
+  if (!turnTokens.length) return [];
+  const hayPadded = ` ${normalizeTriggerText(cleaned)} `;
   const skillList = Array.isArray(skills) ? skills : [];
-  const tokenDf = new Map();
+  const factList = Array.isArray(facts) ? facts : [];
+  const df = new Map();
+  let docCount = 0;
+  const countDoc = (doc) => {
+    docCount++;
+    for (const w of new Set(unicodeTokens(doc))) df.set(w, (df.get(w) ?? 0) + 1);
+  };
   for (const s of skillList) {
-    for (const tok of new Set(extractTriggerClauses(s?.description, s).flatMap((clause) => triggerTokens(clause)))) tokenDf.set(tok, (tokenDf.get(tok) ?? 0) + 1);
+    if (!s) continue;
+    countDoc(`${String(s.slug ?? '').replace(/-/g, ' ')} ${s.description ?? ''}`);
   }
-  const distinctiveDfCeiling = Math.max(2, Math.ceil(skillList.length * 0.2));
+  for (const f of factList) {
+    if (!f || f.confidence === 'replaced') continue;
+    const e = entries && f.id ? (entries[`fact:${f.id}`] ?? entries[`memory:${f.id}`]) : null;
+    const kws = [...new Set([...(Array.isArray(e?.keywords) ? e.keywords : []), ...(Array.isArray(f.keywords) ? f.keywords : [])])];
+    countDoc(`${f.text ?? ''} ${e?.context ?? f.context ?? ''} ${kws.join(' ')}`);
+  }
+  const distinctiveCeiling = Math.max(3, Math.ceil(0.10 * Math.max(1, docCount)));
+  const isDistinctive = (w) => w.length >= 3 && (df.get(w) ?? 0) <= distinctiveCeiling;
 
+  const hits = [];
   for (const s of skillList) {
     if (!s?.slug || (!hasSkillTrigger(s.description) && !(Array.isArray(s.triggers) && s.triggers.length))) continue;
     if (s.router) continue;
-    const clauses = extractTriggerClauses(s.description, s);
-    const allClauseTokens = [...new Set(clauses.flatMap((clause) => triggerTokens(clause)))];
+    const clauses = extractTriggerClausesTagged(s.description, s);
     let bestScore = 0;
     let bestClause = '';
-    for (const clause of clauses) {
-      const normClause = normalizeTriggerText(clause);
-      const cTokens = triggerTokens(clause);
+    for (const { c, declared } of clauses) {
+      const normClause = normalizeTriggerText(c);
+      if (declared && normClause.includes(' ') && hayPadded.includes(` ${normClause} `)) {
+        if (20 > bestScore) { bestScore = 20; bestClause = c; }
+        continue;
+      }
+      const cTokens = [...new Set(unicodeTokens(c))].filter(isDistinctive);
       if (!cTokens.length) continue;
-      const shared = cTokens.filter((tok) => tokenInSetTolerant(tok, turnTokens));
+      const shared = cTokens.filter((tok) => turnTokens.some((x) => morphTokenEqual(tok, x)));
       const coverage = shared.length / cTokens.length;
-      let sc = 0;
-      if (cTokens.length >= 2 && normClause.includes(' ') && hayPadded.includes(` ${normClause} `)) sc = 10 + cTokens.length;
-      else if (coverage === 1) sc = 7 + cTokens.length;
-      else if (shared.length >= 2 && coverage >= 0.65) sc = 5 + shared.length * 2 + coverage;
-      if (sc > bestScore) { bestScore = sc; bestClause = clause; }
-    }
-    const hitClauses = clauses.filter((clause) => triggerTokens(clause).some((tok) => tokenInSetTolerant(tok, turnTokens) && (tokenDf.get(tok) ?? 0) <= distinctiveDfCeiling));
-    const sharedAcrossClauses = [...new Set(hitClauses.flatMap((clause) => triggerTokens(clause).filter((tok) => tokenInSetTolerant(tok, turnTokens) && (tokenDf.get(tok) ?? 0) <= distinctiveDfCeiling)))];
-    if (hitClauses.length >= 2 && sharedAcrossClauses.length >= 2) {
-      const sc = 6 + sharedAcrossClauses.length;
-      if (sc > bestScore) { bestScore = sc; bestClause = hitClauses[0] ?? ''; }
+      if (shared.length >= 2 && coverage >= 0.5) {
+        const sc = 10 + shared.length;
+        if (sc > bestScore) { bestScore = sc; bestClause = c; }
+      }
     }
     if (bestScore > 0) hits.push({ slug: s.slug, score: bestScore, clause: bestClause.slice(0, 80) });
   }

@@ -17,6 +17,16 @@ export function cleanOpacity(v) {
 /** What the overlay is told about itself: sent when it loads, and again whenever either setting changes. */
 export const uiPrefs = (config) => ({ kind: 'ui_prefs', opacity: cleanOpacity(config?.opacity), showThoughts: config?.showThoughts === true, showActivity: config?.showActivity !== false });
 
+/** UI-1: Visual pop-up kinds rendered outside the Jarvis panel window; suppressed when config.desktopPopups === false. */
+export const DESKTOP_POPUP_KINDS = new Set([
+  'agent', 'agents', 'agent_monitor', 'agent_stop_failed',
+  'say', 'aside', 'greet', 'intro',
+  'activity', 'activity_tick', 'list', 'summon', 'holo', 'live',
+]);
+export function shouldSuppressDesktopPopup(msg, config) {
+  return config?.desktopPopups === false && !!msg && DESKTOP_POPUP_KINDS.has(msg.kind);
+}
+
 // A trace's details: a few short plain values, so a page can't push text or structures into the log through it.
 function traceData(d) {
   const out = {};
@@ -70,6 +80,12 @@ export function createUiWire({ config, save, ui, refresh = () => {}, copy, stop,
         case 'set_activity':
           config.showActivity = m.on !== false;
           save(); tell(); refresh();
+          return true;
+        case 'set_desktop_popups':
+          config.desktopPopups = m.on !== false;
+          save();
+          ui({ kind: 'desktop_popups', on: config.desktopPopups });
+          refresh();
           return true;
         case 'ui_trace': {
           // What the overlay did by itself and why (a box folded, opened, moved or was dropped): the record for an

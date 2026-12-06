@@ -2,6 +2,7 @@
 // Verifies zero bypass across write_file, edit_file, run_command clipboard, ship_brief sanctioned path,
 // post-turn clipboard audit, act_in_app type, run_agent_policy (foreground + detached), use_claude_code, and send_agent.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -837,6 +838,51 @@ async function testTR10V567Rows() {
   activeIntents = [];
 }
 
+async function testTR12AliasSpellingsReachBriefGateFirst() {
+  if (process.platform !== 'win32') {
+    console.log('T-R12 skip: Windows alias spellings are Windows-only');
+    return;
+  }
+  const tool = makeToolHarness();
+  activeIntents = ['delegation_prompt'];
+  const laneDir = path.join(tmpHome, 'agentops', 'lanes', 'alias-target');
+  fs.mkdirSync(laneDir, { recursive: true });
+  const plainTarget = path.join(laneDir, 'alias.txt');
+  const variants = [
+    ['long-path prefix', `\\\\?\\${plainTarget}`],
+    ['localhost admin share', `\\\\localhost\\${plainTarget[0]}$${plainTarget.slice(1)}`],
+  ];
+  try {
+    const psQuote = laneDir.replace(/'/g, "''");
+    const short = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `((New-Object -ComObject Scripting.FileSystemObject).GetFolder('${psQuote}')).ShortPath`], { encoding: 'utf8' }).trim();
+    if (short && short.toLowerCase() !== laneDir.toLowerCase()) variants.push(['8.3 short name', path.join(short, 'alias.txt')]);
+  } catch {}
+  try {
+    for (const [label, target] of variants) {
+      await assert.rejects(
+        () => tool('write_file').execute({ path: target, content: `Non-canon prompt text for ${label}. `.repeat(12) }),
+        /AgentOps LAW gate|CANON FAIL/i,
+        `T-R12: write_file through ${label} must reach the AgentOps brief gate before generic path safety`,
+      );
+      assert.equal(fs.existsSync(plainTarget), false, `T-R12: ${label} write must not land in the lane`);
+    }
+    const editPlain = path.join(laneDir, 'alias-edit.txt');
+    fs.writeFileSync(editPlain, 'SEED', 'utf8');
+    for (const [label, target] of variants) {
+      const editTarget = target.replace(/alias\.txt$/i, 'alias-edit.txt');
+      await assert.rejects(
+        () => tool('edit_file').execute({ path: editTarget, old_text: 'SEED', new_text: `Non-canon replacement for ${label}. `.repeat(12) }),
+        /AgentOps LAW gate|CANON FAIL/i,
+        `T-R12: edit_file through ${label} must reach the AgentOps brief gate before generic path safety`,
+      );
+      assert.equal(fs.readFileSync(editPlain, 'utf8'), 'SEED', `T-R12: ${label} edit must not change the lane file`);
+    }
+  } finally {
+    activeIntents = [];
+  }
+  console.log(`T-R12 pass: ${variants.length} Windows path-alias spellings reach the AgentOps gate before generic safety`);
+}
+
 async function testTR11RedirectedDesktopAndStartProcessGate() {
   const tool = makeToolHarness();
   activeIntents = ['delegation_prompt'];
@@ -911,6 +957,7 @@ await testTR5DrawAndInkCopyGated(shippedText);
 await testTR6McpUseConnectionGated(shippedText);
 await testTR7EncodedCommandDecodedByAgentOpsGate();
 await testTR10V567Rows();
+await testTR12AliasSpellingsReachBriefGateFirst();
 await testTR11RedirectedDesktopAndStartProcessGate();
 testTR8ShipBriefRoundTripFailureRefuses(validPath);
 console.log('canon-gate AC4+R2..R10 tests (T-LAW0..9 + T-R2..R10): passed');

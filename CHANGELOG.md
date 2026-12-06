@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Memory recall selection (O9), turn-4 close-out tests, and Desktop pop-ups toggle (UI-1)
+- **O9 Ambient fact selection (T5-1):** Added `selectRelevantFacts` in `store.mjs` (Unicode tokens, distinctive df <= 5% over fact+skill corpus, morph-tolerant match, >=2 shared tokens, cap 8, no newest-8 or 40-fact fill) and wired `knowledge.mjs` to render `Memory (relevant):` instead of `Memory fallback`.
+- **O9 Explicit keyword gate, alias merge & tool-backed catalog (T5-2, Q1=A, Q5=A):** Added `computeKeywordStats` and `isExplicitKeyword` (unconditional <= 5% entry share and `kwDf/textDf >= 0.5`; multi-word subjects always pass) cached per index write; merged `DEFAULT_SUBJECT_ALIASES` into existing registry subjects in `detectKeywords`; replaced the per-turn keyword catalog with `Keywords: N; say one to load its items (list_keywords)` backed by the new `list_keywords` tool in `tools.mjs`.
+- **O9 Explicit-full vs cards & `canon-lane-brief` substitution (T5-3, Q4=A):** Explicit keyword sets <= 2,500 tokens load linked facts in full (`Memories (explicit keyword; full):`) and inline linked skill bodies (exact keyword equality only); sets over 2,500 tokens render every linked item as a compact card with zero drops. On `delegation_prompt`, when `canon-lane-brief` is in `skills`, it attaches `canon-lane-brief` instead of the 5 folded delegation skills.
+- **O9 Skill matcher precision (T5-4):** Tightened `matchSkillTriggers` in `skills.mjs` to require >= 2 shared distinctive tokens (df <= 10%) and coverage >= 0.5, or a declared multi-word `triggers:` phrase; removed single-token and cross-clause fallback paths.
+- **O9 Safe default & trace fields (T5-5):** Wrapped ambient selection in `try/catch` (falls back to core + explicit hits only, never 40-fact fill, logs `selectionError`) and added `explicitKeywords`, `gatedOutKeywords`, `ambientIds`, and `ruleBlockTokens` to `recall_trace` in `sidekick.mjs`.
+- **Desktop pop-ups toggle (UI-1):** Added persistent `desktopPopups` setting (default ON) across `uiwire.mjs`, `sidekick.mjs`, `showcase/panel/panel.js` (General page `"Desktop pop-ups"` switch), and `showcase/jarvis/host.js`; OFF suppresses desktop overlay pop-ups (agent cards, thoughts, outputs, text briefs, activity/events, list/holo pop-ups) while keeping the Jarvis panel and disk logs updated.
+- **Turn-4 close-out & O9/UI-1 tests:** Added `test/canon-t4c.test.mjs`, `test/recall-select.test.mjs`, `test/skill-trigger-precision.test.mjs`, `test/recall-safe-default.test.mjs`, and `test/ui-popups-toggle.test.mjs`.
+
+### Test-only fold hook documentation
+- Documented in `sidekick.mjs` that the `test_apply_fold` UI message is a test-only hook and remains inert unless `JARVIS_TEST_HOOKS=1` is set deliberately.
+
 ### Skill bootstrap regression oracle
 - Strengthened `test/canon-skillhook.test.mjs` so the real `applyPendingFold` path is exercised twice: the second fold leaves an older bootstrap-carrying user turn in visible history, proving the post-fold bootstrap is forcibly re-sent instead of relying on the older copy. Measured in the mutation harness: unmutated control passed, while the `bootstrap-not-forced-after-fold` mutant failed the new assertion.
 

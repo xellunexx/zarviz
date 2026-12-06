@@ -85,7 +85,7 @@ import { createLedger } from './ledger.mjs';
 import { createGitProbe } from './gitprobe.mjs';
 import { ACTIVE_EVERY_MS, createProjects } from './projects.mjs';
 import { createLanes } from './lanes.mjs';
-import { cleanOpacity, createUiWire } from './uiwire.mjs';
+import { cleanOpacity, createUiWire, shouldSuppressDesktopPopup } from './uiwire.mjs';
 import { createActivity } from './activity.mjs';
 import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
@@ -122,6 +122,7 @@ const ui = (msg) => {
     if (guideVoices.has(msg.id)) { if (msg.end) guideVoices.delete(msg.id); return send({ type: 'onboard', msg }); }
   }
   if (intro && msg.kind === 'agent') return send({ type: 'onboard', msg: { kind: 'chat', e: msg.e } });
+  if (shouldSuppressDesktopPopup(msg, config)) return;
   send({ type: 'ui', msg });
 };
 const ob = (msg) => send({ type: 'onboard', msg });
@@ -161,7 +162,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', ctxConfidence: 'on', ctxHandoff: 'on', mcpLiveToolIndex: false, memorySinks: [], ctxDeep: { secondBrain: false, mcp: [] }, learnSkills: false, learnFacts: true, memCaptureRouter: true,
+  provider: null, model: null, sound: true, desktopPopups: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', ctxReseed: 'on', ctxProvenance: 'on', ctxFallback: 'uncapped', ctxConfidence: 'on', ctxHandoff: 'on', mcpLiveToolIndex: false, memorySinks: [], ctxDeep: { secondBrain: false, mcp: [] }, learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1385,6 +1386,8 @@ ${live ? LIVE_VOICE_LINE() : VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voic
 ${knowledgeText}${working ? `
 ${working}` : ''}${monitored ? `
 ${monitored}` : ''}`;
+  const ruleFacts = layeredFacts.filter((f) => f.rule === true && f.confidence !== 'replaced');
+  const ruleBlockTokens = ruleFacts.length ? Math.ceil(ruleFacts.reduce((n, f) => n + String(f.text ?? '').length + String(f.id ?? '').length + 5, 0) / 3.6) : 0;
   const trace = {
     core: {
       identityIds: core?.identityIds ?? [],
@@ -1395,6 +1398,11 @@ ${monitored}` : ''}`;
     deepHits: lastDeepRecallHits,
     intents: knowledge.activeIntents ?? [],
     detected: knowledge.detectedHits ?? [],
+    explicitKeywords: knowledge.explicitKeywords ?? [],
+    gatedOutKeywords: knowledge.gatedOutKeywords ?? [],
+    ambientIds: knowledge.ambientFactIds ?? [],
+    ruleBlockTokens,
+    ...(knowledge.selectionError ? { selectionError: knowledge.selectionError } : {}),
     carried: knowledge.carriedKeywords ?? [],
     canonIds: knowledge.canonIds ?? [],
     baseFactIds: knowledge.baseFactIds ?? [],
@@ -3407,7 +3415,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null, gameModeNow: gameModeNow({ supported: HANDS_OK, enabled: config.gameSidebar !== false, active: sidebarOn }), thoughts: config.showThoughts === true, activity: config.showActivity !== false, opacity: cleanOpacity(config.opacity),
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, selfEdit: !!config.allowSelfEdit, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, devin: { ...devinState, models: devinModels(devinState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null, gameModeNow: gameModeNow({ supported: HANDS_OK, enabled: config.gameSidebar !== false, active: sidebarOn }), thoughts: config.showThoughts === true, activity: config.showActivity !== false, desktopPopups: config.desktopPopups !== false, opacity: cleanOpacity(config.opacity),
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -3648,6 +3656,7 @@ async function onMenu(id, via) {
   else if (id === 'ask') await typeToAsk();
   else if (id === 'stop') { cancelListenNow(); cancelFocusWait(); const cancelled = busy; if (busy) stoppedBy = 'stop'; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : via === 'button' ? 'button' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'thoughts') await uiWire.handle({ type: 'set_thoughts', on: config.showThoughts !== true });
+  else if (id === 'desktop_popups') await uiWire.handle({ type: 'set_desktop_popups', on: config.desktopPopups === false });
   else if (id === 'new') {
     endIntro();
     freshSession('new'); menu();
@@ -4334,6 +4343,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (pendingMigrationNotice) { const msg = pendingMigrationNotice; pendingMigrationNotice = null; say(msg, 'happy'); panelNote(msg); }
     retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
+    ui({ kind: 'desktop_popups', on: config.desktopPopups !== false });
     ui({ kind: 'voice_fx', fx: voiceFxMode() });
     notchUi();
     ui({ kind: 'size', size: sizeNow() });
@@ -4362,6 +4372,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'live_hangup') { if (!liveCall.hangUp(m.via === 'esc' ? 'esc' : 'tap')) ui({ kind: 'live', state: 'closed' }); }
   else if (m.type === 'live_pcm' && typeof m.data === 'string') liveCall.pcm(m.data);
   else if (m.type === 'system_sleep') liveCall.hangUp('sleep');
+  // Test-only fold hook: it must stay inert unless JARVIS_TEST_HOOKS=1 is set deliberately.
   else if (m.type === 'test_apply_fold' && process.env.JARVIS_TEST_HOOKS === '1') {
     const plan = session?.messages?.length ? planFold(session.messages, { trigger: 1 }) : { ok: false };
     if (plan.ok) {
@@ -4416,7 +4427,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Game mode as it is right now (the overlay says when its sidebar goes on or off), for the General page.
   else if (m.type === 'sidebar_state') { sidebarOn = m.on === true; if (panelOpen) panel(); }
   // An output box's Cancel and Copy, and the opacity and thought-process settings (uiwire.mjs).
-  else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'set_activity' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
+  else if (m.type === 'cancel_turn' || m.type === 'copy_artifact' || m.type === 'set_thoughts' || m.type === 'set_opacity' || m.type === 'set_activity' || m.type === 'set_desktop_popups' || m.type === 'ui_trace') uiWire.handle(m).catch((e) => console.error('ui wire', e));
   // The agents' corner: Stop, Allow / Don't allow, a file tile, Open folder, and closing a shelf or a failed row.
   else if (m.type === 'agent_stop') {
     handleAgentStop(m.id, { agents, agentMonitor, agentOps, ui, logLine, onError: (e) => console.error('agentops stop', e) });

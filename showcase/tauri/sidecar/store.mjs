@@ -8,6 +8,7 @@ import {
   syncFactsBatchToIndex, syncFactToIndex,
 } from './memunify.mjs';
 import { canonicalTextKey, unicodeWords } from './textnorm.mjs';
+import { unicodeTokens } from './ctxtrigger.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -735,6 +736,71 @@ export function selectFacts(facts, context = '', limit = 40, now = Date.now()) {
   }).sort((a, b) => b.score - a.score);
   for (const { f } of scored) { if (chosen.size >= limit) break; chosen.add(f.id); }
   return [...rules, ...ordinary.filter((f) => chosen.has(f.id))];
+}
+
+function morphTokenEqual(a, b) {
+  if (a === b) return true;
+  const aa = [...String(a ?? '')], bb = [...String(b ?? '')];
+  if (aa.length < 5 || bb.length < 5) return false;
+  let prefix = 0;
+  while (prefix < aa.length && prefix < bb.length && aa[prefix] === bb[prefix]) prefix++;
+  return prefix >= 4 && prefix * 2 >= Math.max(aa.length, bb.length);
+}
+
+/**
+ * O9 (T5-1): Meaning-only ambient fact selection. Picks active facts sharing >= minShared distinctive
+ * Unicode tokens (doc frequency <= docShare of corpus, morph-tolerant), ranked by shared count then IDF,
+ * capped at `cap` (default 8). No newest-8 fill, no recency padding, no fill to 40.
+ */
+export function selectRelevantFacts(facts = [], text = '', { cap = 8, minShared = 2, docShare = 0.05, entries = null, skills = null, now = Date.now() } = {}) {
+  const active = (Array.isArray(facts) ? facts : []).filter((f) => f && !isFactExpired(f, now) && f.confidence !== 'replaced');
+  if (!active.length || !cap) return [];
+  const docTokens = new Map();
+  const df = new Map();
+  const seenIds = new Set();
+  let corpusDocs = 0;
+  const countDoc = (toks) => {
+    corpusDocs++;
+    for (const w of toks) df.set(w, (df.get(w) ?? 0) + 1);
+  };
+  for (const f of active) {
+    if (f.id) seenIds.add(f.id);
+    const e = entries && f.id ? (entries[`fact:${f.id}`] ?? entries[`memory:${f.id}`]) : null;
+    const kws = [...new Set([...(Array.isArray(e?.keywords) ? e.keywords : []), ...(Array.isArray(f.keywords) ? f.keywords : [])])];
+    const doc = `${f.text ?? ''} ${e?.context ?? f.context ?? ''} ${kws.join(' ')}`;
+    const toks = [...new Set(unicodeTokens(doc))];
+    docTokens.set(f, toks);
+    countDoc(toks);
+  }
+  if (entries && typeof entries === 'object') {
+    for (const e of Object.values(entries)) {
+      if (!e || !((e.kind === 'fact' || e.kind === 'memory') && !seenIds.has(e.id))) continue;
+      const doc = `${e.text ?? ''} ${e.context ?? ''} ${(e.keywords ?? []).join(' ')}`;
+      countDoc([...new Set(unicodeTokens(doc))]);
+    }
+  }
+  for (const s of Array.isArray(skills) ? skills : []) {
+    if (!s) continue;
+    const doc = `${String(s.slug ?? '').replace(/-/g, ' ')} ${s.description ?? ''}`;
+    countDoc([...new Set(unicodeTokens(doc))]);
+  }
+  const N = Math.max(1, corpusDocs);
+  const ceiling = Math.max(1, Math.ceil(docShare * N));
+  const isDistinctive = (w) => w.length >= 3 && (df.get(w) ?? 0) <= ceiling;
+  const turnToks = [...new Set(unicodeTokens(text))].filter(isDistinctive);
+  if (!turnToks.length) return [];
+
+  const scored = [];
+  for (const f of active) {
+    const fToks = (docTokens.get(f) ?? []).filter(isDistinctive);
+    if (!fToks.length) continue;
+    const shared = turnToks.filter((w) => fToks.some((x) => morphTokenEqual(w, x)));
+    if (shared.length < minShared) continue;
+    const idf = shared.reduce((sum, w) => sum + Math.log(N / Math.max(1, df.get(w) ?? 1)), 0);
+    scored.push({ f, n: shared.length, idf });
+  }
+  scored.sort((a, b) => b.n - a.n || b.idf - a.idf || String(a.f.id ?? '').localeCompare(String(b.f.id ?? '')));
+  return scored.slice(0, cap).map((x) => x.f);
 }
 
 export function pickFacts(context = '', limit = 40) {

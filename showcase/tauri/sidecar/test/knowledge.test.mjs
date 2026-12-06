@@ -53,6 +53,8 @@ const entries = Object.fromEntries([
   ['fact:out1', { kind: 'fact', id: 'out1', keywords: ['outreach'], memoryType: 'history', context: 'outreach context' }],
   ['skill:yt-card', { kind: 'skill', id: 'yt-card', keywords: ['youtube'], paths: ['C:/creator-tools'], project: 'creator-tools', howToSummary: 'Use Studio with the right channel.', context: 'YouTube upload work' }],
   ['job:jb32975', { kind: 'job', id: 'jb32975', keywords: ['youtube'], why: 'Daily Xelz Price Tag Short', when: 'daily', frequency: 'daily', service: 'creator-tools + YouTube', accounts: ['Xel'], access: 'private-first; never public early', context: 'Daily upload routine' }],
+  // Q3: filler subjects so 'youtube' (47 entries) sits under the unconditional 5% explicit-keyword ceiling.
+  ...Array.from({ length: 920 }, (_, i) => [`fact:kfill${i}`, { kind: 'fact', id: `kfill${i}`, keywords: [`kfilltopic${i}`], memoryType: 'history', context: `Filler topic ${i}` }]),
 ]);
 const skills = [{ slug: 'yt-card', name: 'YouTube card', description: 'Upload flow' }];
 const jobs = [{ id: 'jb32975', title: 'Xelz daily Short', brief: 'private first', repeat: 'daily' }];
@@ -66,43 +68,44 @@ assert.ok(assembled.text.includes('C:/creator-tools'));
 assert.ok(assembled.text.includes('jb32975'), 'the keyword routine remains reachable through its card or the always-present catalog');
 assert.ok(!assembled.text.includes('out1'), 'unrelated memory stays out while youtube is active');
 assert.ok(!assembled.text.includes('outreach context'), 'unrelated full memory card stays lazy');
-assert.ok(assembled.text.includes('rule1'), 'pinned rule still loads');
 const idle = K.assembleKnowledge({ text: 'hello', registry, entries, facts, skills, jobs, now });
-assert.ok(idle.text.includes('Memory fallback'), 'no active keyword: legacy memory fallback keeps facts reachable');
-assert.ok((idle.text.match(/\n- fy\d+/g) ?? []).length <= 40, 'fallback stays compact instead of injecting every memory');
+// O9 (T5-1/T5-2, Q3 OBSOLETE replacements): no 40-fact fallback on "hello"; per-turn keyword catalog replaced by Keywords: N line.
+assert.equal(idle.baseFactIds.length, 0, 'O9 T5-1: "hello" loads 0 ambient facts (no 40-fact fill)');
+assert.ok(!idle.text.includes('Memory fallback'), 'O9 T5-1: legacy Memory fallback header removed');
 assert.ok(!idle.text.includes('YouTube context'), 'no active keyword: triangle cards are not injected');
-assert.ok(idle.text.includes('youtube'), 'compact keyword catalog remains');
+assert.match(idle.text, /^Keywords: \d+; say one to load its items \(list_keywords\)$/m, 'O9 T5-2: per-turn prompt carries Keywords: N pointer line');
 assert.ok(idle.text.includes('yt-card'), 'compact skill catalog is always present');
 assert.ok(idle.text.includes('jb32975'), 'compact job catalog is always present');
-assert.ok(idle.text.includes('rule1'), 'pinned rules load with no active keyword');
 
 
-// A keyword adds its triangle on top of the normal relevant-memory selection; it never replaces that selection.
+// A keyword adds its triangle on top of meaning-relevant ambient memory selection; it never replaces relevant matches.
 {
   const smallFacts = [
     { id: 'pref1', text: 'ochak likes concise status replies' },
     { id: 'yt1', text: 'Price Tag uploads stay private first' },
     { id: 'order1', text: 'The order reference is kept in the usual place' },
+    ...Array.from({ length: 40 }, (_, i) => ({ id: `padm${i}`, text: `The ordinary archive note number ${i} about daily routines.` })),
   ];
   const smallEntries = {
     'fact:yt1': { kind: 'fact', id: 'yt1', keywords: ['youtube'], memoryType: 'rule', context: 'Upload safety.' },
+    ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`fact:padm${i}`, { kind: 'fact', id: `padm${i}`, keywords: [`padm${i}`], memoryType: 'history', context: `Pad ${i}` }])),
   };
-  const mixed = K.assembleKnowledge({ text: 'status of my order youtube', registry, entries: smallEntries, facts: smallFacts, skills: [], jobs: [], now });
+  const mixed = K.assembleKnowledge({ text: 'check order reference youtube', registry, entries: smallEntries, facts: smallFacts, skills: [], jobs: [], now });
   assert.ok(mixed.active.includes('youtube'));
-  assert.ok(mixed.text.includes('pref1'), 'ordinary preference facts remain reachable in a keyword turn');
-  assert.ok(mixed.text.includes('order1'), 'ordinary order facts remain reachable in a keyword turn');
+  assert.ok(mixed.text.includes('Memory (relevant):'), 'O9 T5-1: relevant facts render under Memory (relevant)');
+  assert.ok(mixed.text.includes('order1'), 'meaning-relevant order fact loads alongside keyword hit');
+  assert.ok(!mixed.text.includes('pref1'), 'O9 T5-1: unrelated pref1 stays out (no 40-fact fill)');
   assert.ok(mixed.text.includes('yt1'), 'the keyword-linked fact is added too');
 }
 
-// Base-layer facts and pinned rules are the canonical memory text, exactly as stored. Only keyword-appended cards
-// are compacted; the base renderer must never clip or whitespace-fold them.
+// Relevant ambient facts render at full text, never clipped like keyword cards.
 {
-  const longFact = `base fact exact ${'x'.repeat(320)} with tail`;
-  const longRule = `pinned rule exact ${'r'.repeat(320)} with tail`;
-  const out = K.assembleKnowledge({ text: 'hello', registry: {}, entries: {}, facts: [{ id: 'longfact', text: longFact }, { id: 'longrule', text: longRule, rule: true }], skills: [], jobs: [], now });
-  assert.ok(out.text.includes(longFact), 'ordinary base fact appears at full text');
-  assert.ok(out.text.includes(longRule), 'pinned rule appears at full text');
-  assert.ok(!/^- long(?:fact|rule): .{150,180}…$/m.test(out.text), 'base rows are not clipped like keyword cards');
+  const longFact = `telemetry calibration exact ${'x'.repeat(320)} with tail`;
+  const padFacts = Array.from({ length: 40 }, (_, i) => ({ id: `lp${i}`, text: `Ordinary archive note number ${i} about routine.` }));
+  const out = K.assembleKnowledge({ text: 'telemetry calibration check', registry: {}, entries: {}, facts: [{ id: 'longfact', text: longFact }, ...padFacts], skills: [], jobs: [], now });
+  assert.ok(out.text.includes('Memory (relevant):'), 'O9 T5-1: relevant header used');
+  assert.ok(out.text.includes(longFact), 'relevant ambient fact appears at full text');
+  assert.ok(!/^- longfact: .{150,180}…$/m.test(out.text), 'relevant rows are not clipped like keyword cards');
 }
 
 // The assistant's own name is stripped anywhere in the message before keyword detection, so address/wake words
@@ -115,19 +118,22 @@ assert.ok(idle.text.includes('rule1'), 'pinned rules load with no active keyword
   assert.equal(K.stripAssistantNames('Good morning Jarvis, thanks Jarvis', ['jarvis']).trim(), 'Good morning , thanks');
 }
 
-// Ordinary memory selection is the canonical base algorithm byte-for-byte in outcome: same ids, same order, and the
-// newest eight facts always present once there are more than forty. Keyword rows append after that base selection.
+// O9 (T5-1, Q3 OBSOLETE replacement): ambient selection uses selectRelevantFacts (cap 8, minShared 2, no newest-8 fill).
 {
-  const probeFacts = Array.from({ length: 45 }, (_, i) => ({ id: `base${i}`, text: `ordinary fact ${i} about life`, createdAt: 1000 + i, updatedAt: 1000 + i }))
-    .concat([{ id: 'order-hit', text: 'the status of my order reference lives in the orders note', createdAt: 1, updatedAt: 1 }]);
-  const contexts = ['status of my order', 'hello', 'thanks Jarvis', 'Good morning Jarvis'];
+  const probeFacts = Array.from({ length: 45 }, (_, i) => ({ id: `base${i}`, text: `The ordinary fact ${i} about life`, createdAt: 1000 + i, updatedAt: 1000 + i }))
+    .concat([{ id: 'order-hit', text: 'The status of my order reference lives in the orders note', createdAt: 1, updatedAt: 1 }]);
+  const contexts = ['status of my order reference', 'hello', 'thanks Jarvis', 'Good morning Jarvis'];
   for (const text of contexts) {
-    const want = S.selectFacts(probeFacts, text, 40).map((f) => f.id);
+    const want = S.selectRelevantFacts(probeFacts, text, { cap: 8, minShared: 2, docShare: 0.05 }).map((f) => f.id);
     const out = K.assembleKnowledge({ text, registry: {}, entries: {}, facts: probeFacts, skills: [], jobs: [], now });
-    assert.deepEqual(out.baseFactIds, want, `base selection differs for ${JSON.stringify(text)}`);
+    assert.deepEqual(out.baseFactIds, want, `ambient selection differs for ${JSON.stringify(text)}`);
+    assert.ok(out.baseFactIds.length <= 8, `ambient cap <= 8 for ${JSON.stringify(text)}`);
   }
+  const helloOut = K.assembleKnowledge({ text: 'hello', registry: {}, entries: {}, facts: probeFacts, skills: [], jobs: [], now });
+  assert.equal(helloOut.baseFactIds.length, 0, 'O9 T5-1: "hello" selects 0 ambient facts (no newest-8 fill)');
+  // selectFacts itself remains intact for other callers (pickFacts).
   const newestWanted = S.selectFacts(probeFacts, 'five newest facts', 40).map((f) => f.id);
-  for (const id of probeFacts.filter((f) => /^base4[0-4]$/.test(f.id)).map((f) => f.id)) assert.ok(newestWanted.includes(id), `newest fact ${id} is selected`);
+  for (const id of probeFacts.filter((f) => /^base4[0-4]$/.test(f.id)).map((f) => f.id)) assert.ok(newestWanted.includes(id), `legacy selectFacts still keeps ${id}`);
 }
 
 // Five ordinary chat turns that address Jarvis do not activate a subject or grow the memory block turn over turn.
@@ -196,8 +202,13 @@ assert.equal(incomplete.item.incomplete, true);
 const incompleteConfirm = await q.confirm(incomplete.item.id);
 assert.equal(incompleteConfirm.ok, false, 'incomplete review item cannot enter trusted memory');
 
-// A missing index must never empty memory: it falls back to the pre-triangle relevance/recent selection.
-const noIndex = K.assembleKnowledge({ text: 'ordinary memory', registry: {}, entries: {}, facts, skills, jobs, now });
-assert.ok(noIndex.text.includes('Memory fallback'), 'missing index falls back');
-assert.ok(noIndex.text.includes('fy'), 'missing index keeps facts available');
+// O9 (T5-1, Q3 OBSOLETE replacement): missing index uses meaning-based Memory (relevant) without 40-fact fallback.
+const relFacts = [
+  ...facts,
+  { id: 'rel1', text: 'Workshop calibration telemetry guide for ordinary memory checks.' },
+];
+const noIndex = K.assembleKnowledge({ text: 'workshop calibration telemetry', registry: {}, entries: {}, facts: relFacts, skills, jobs, now });
+assert.ok(noIndex.text.includes('Memory (relevant):'), 'O9 T5-1: missing index renders Memory (relevant)');
+assert.ok(noIndex.text.includes('rel1'), 'missing index still surfaces meaning-relevant facts');
+assert.ok(noIndex.baseFactIds.length <= 8, 'O9 T5-1: missing index stays within cap 8');
 console.log('knowledge/KMR tests: passed');

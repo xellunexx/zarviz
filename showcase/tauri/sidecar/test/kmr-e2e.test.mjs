@@ -13,7 +13,7 @@ fs.mkdirSync(DATA, { recursive: true });
 fs.mkdirSync(path.join(SKILLS, 'youtube-download'), { recursive: true });
 
 const facts = [];
-for (let i = 0; i < 160; i++) facts.push({ id: `f${i}`, text: i < 45 ? `Ochak uses YouTube channel workflow ${i}` : `Ordinary memory ${i}`, createdAt: i, updatedAt: i });
+for (let i = 0; i < 160; i++) facts.push({ id: `f${i}`, text: i < 45 ? `Ochak uses YouTube channel workflow ${i} with full multi-channel upload checklist, thumbnail review, private staging, caption verification, scheduling notes, and release metadata archive ${'x'.repeat(80)}` : `Ordinary memory ${i}`, createdAt: i, updatedAt: i });
 fs.writeFileSync(path.join(DATA, 'memory.json'), JSON.stringify({ version: 1, commitments: [], facts }));
 const jobs = [];
 for (let i = 0; i < 45; i++) jobs.push({ id: `j${i}`, title: i < 3 ? `YouTube routine ${i}` : `Routine ${i}`, brief: 'Check the YouTube channel workflow.', type: 'researcher', due: Date.now() + 86400000, repeat: 'daily' });
@@ -31,6 +31,8 @@ const entries = {};
 for (const f of facts.slice(0, 45)) entries[`fact:${f.id}`] = { kind: 'fact', id: f.id, keywords: ['youtube'], memoryType: 'history', context: 'YouTube channel workflow history.' };
 entries['skill:youtube-download'] = { kind: 'skill', id: 'youtube-download', keywords: ['youtube'], paths: [path.join(SKILLS, 'youtube-download')], project: 'youtube', howToSummary: 'Download or check a YouTube video.', context: 'YouTube video workflow.' };
 for (const j of jobs.slice(0, 3)) entries[`job:${j.id}`] = { kind: 'job', id: j.id, keywords: ['youtube'], why: 'Keep the YouTube channel current.', when: 'daily', frequency: 'daily', service: 'researcher', accounts: ['YouTube'], access: 'background agent brief', context: 'YouTube channel routine.' };
+// Q3: add filler distractor subjects so 'youtube' (49 entries) sits under the unconditional 5% explicit-keyword ceiling.
+for (let i = 0; i < 950; i++) entries[`fact:kmrfill${i}`] = { kind: 'fact', id: `kmrfill${i}`, keywords: [`kmrfill${i}`], memoryType: 'history', context: `Filler ${i}.` };
 const assembled = K.assembleKnowledge({ text: 'youtube', registry: { youtube: { aliases: ['youtube'] } }, entries, facts: store.listFacts(), skills: skills.listSkills(), jobs: jobsMod.listJobs() });
 assert.equal(assembled.active.includes('youtube'), true, 'typed keyword activates youtube');
 const memoryCardRows = assembled.text.split('Memories (keyword-linked; full fact ids are above or in memory):')[1]?.split(/\n(?:Skill cards|Routine cards|Skills catalog)/)[0] ?? '';
