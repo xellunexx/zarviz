@@ -435,3 +435,17 @@ export function createReviewQueue({
 }
 
 export const reviewQueue = createReviewQueue();
+
+/** S10: Loads the 4 staged D5 migration category batches from an offline staging directory (read-only). */
+export function loadMigrationBatches(stagingDir) {
+  const batchesDir = path.join(String(stagingDir ?? ''), 'batches');
+  const names = [
+    'batch-1-rules-identity.json',
+    'batch-2-contradictions-expired.json',
+    'batch-3-duplicates-keywords.json',
+    'batch-4-skills-canon.json',
+  ];
+  const batches = names.map((name) => readJson(path.join(batchesDir, name))).filter(Boolean);
+  const manifest = readJson(path.join(String(stagingDir ?? ''), 'manifest.json'));
+  return { manifest, batches };
+}
