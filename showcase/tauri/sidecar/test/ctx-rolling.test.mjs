@@ -3,10 +3,12 @@
 // T16 (post-fold/re-seed keeps pinned rule & open item automatically, retrieves exact turn-2 quote verbatim via ctx_source,
 //      archives confirmed review card into pending/confirmed/, and includes spoken turns in fold summary [B7]).
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { claudeCodeBinaryPath } from '@kenkaiiii/gg-core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
@@ -381,6 +383,167 @@ async function testS06W5EndToEndFoldArchiveSeedCtxSourceTool() {
   console.log(`S06-W5 pass: end-to-end fold -> archive -> seed (${emittedRef}) -> live ctx_source tool returned exact verbatim text`);
 }
 
+// S06-V06A: Spawns REAL sidekick.mjs on the Anthropic Claude Code route (stubbing ONLY the external
+// @anthropic-ai/claude-agent-sdk transport via Node --import) with a saved session on disk and verifies
+// sidekick.mjs makeAgent(cc) passes real sessionId (sid) to ClaudeCodeAgent so the live seed carries
+// src=turn:<sid>:<seq> and Rolling state receipts.
+async function testS06V06ALiveSidekickClaudeCodeSessionIdProvenance() {
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s06-v06a-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    const sessDir = path.join(skDataDir, 'sessions');
+    const ccHome = path.join(skDataDir, 'signin', 'claude-code');
+    const ccCfg = path.join(ccHome, 'config');
+    const fakeCcLog = path.join(skHome, 'fake-cc.ndjson');
+    const sid = '20261206-120100-c0ffee';
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.mkdirSync(ccCfg, { recursive: true });
+
+    // Jarvis-owned Claude Code credentials + dummy binary at resolved path so claudeCodeRoute('anthropic') returns cc.
+    fs.writeFileSync(path.join(ccCfg, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: { accessToken: 'fake-access-v06a', refreshToken: 'fake-refresh-v06a', expiresAt: Date.now() + 3600_000 },
+    }), 'utf8');
+    fs.writeFileSync(path.join(ccCfg, '.claude.json'), JSON.stringify({
+      oauthAccount: { accountUuid: 'acct-v06a', organizationUuid: 'org-v06a', emailAddress: 'v06a@example.com' },
+    }), 'utf8');
+    const dummyBin = claudeCodeBinaryPath({ home: ccHome });
+    fs.mkdirSync(path.dirname(dummyBin), { recursive: true });
+    fs.writeFileSync(dummyBin, 'stub', 'utf8');
+
+    // Pre-existing saved session with an older large tool result (>1200 chars) so compaction emits src=turn:<sid>:<seq>.
+    fs.writeFileSync(path.join(sessDir, `${sid}.json`), JSON.stringify({
+      version: 1,
+      id: sid,
+      startedAt: Date.now() - 120_000,
+      lastActiveAt: Date.now() - 60_000,
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      messages: [
+        { role: 'user', content: 'Inspect deploy.log from earlier.' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'tool_call', id: 'tc_v06a_1', name: 'read_file', args: { path: 'deploy.log' } },
+          ],
+        },
+        {
+          role: 'tool',
+          content: [
+            { type: 'tool_result', toolCallId: 'tc_v06a_1', content: 'DEPLOY_HEADER_V06A\n' + 'status line ok '.repeat(140) },
+          ],
+        },
+        { role: 'assistant', content: [{ type: 'text', text: 'Inspected deploy.log.' }] },
+        { role: 'user', content: 'Thanks, stand by.' },
+        { role: 'assistant', content: [{ type: 'text', text: 'Standing by.' }] },
+      ],
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({
+      onboarded: true,
+      setupVersion: 2,
+      introDone: true,
+      allowActions: true,
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      replies: 'text',
+      ctxReseed: 'on',
+    }), 'utf8');
+
+    // Test-only ESM hook that intercepts ONLY @anthropic-ai/claude-agent-sdk query/startup to record the prompt
+    // built by real sidekick.mjs -> real ClaudeCodeAgent -> real claudeCodeLoop without launching claude.exe.
+    const stubModPath = path.join(skHome, 'fake-claude-sdk.mjs');
+    const hooksPath = path.join(skHome, 'sdk-hooks.mjs');
+    const regPath = path.join(skHome, 'sdk-register.mjs');
+    fs.writeFileSync(stubModPath, `
+import fs from 'node:fs';
+export async function startup() { return null; }
+export function query({ prompt, options }) {
+  const gen = (async function* () {
+    for await (const msg of prompt) {
+      const text = (msg?.message?.content ?? []).map((p) => p?.text || '').join('\\n');
+      if (process.env.FAKE_CC_LOG) {
+        fs.appendFileSync(process.env.FAKE_CC_LOG, JSON.stringify({ promptText: text, model: options?.model }) + '\\n');
+      }
+      break;
+    }
+    yield { type: 'system', subtype: 'init', session_id: 'fake-cc-sess' };
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', model: options?.model || 'claude-sonnet-4-5', content: [{ type: 'text', text: 'Checked.' }] } };
+    yield { type: 'result', subtype: 'success', is_error: false, result: 'Checked.', session_id: 'fake-cc-sess' };
+  })();
+  gen.interrupt = async () => {};
+  gen.close = () => {};
+  return gen;
+}
+`, 'utf8');
+    fs.writeFileSync(hooksPath, `
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === '@anthropic-ai/claude-agent-sdk') {
+    return { url: ${JSON.stringify(pathToFileURL(stubModPath).href)}, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}
+`, 'utf8');
+    fs.writeFileSync(regPath, `
+import { register } from 'node:module';
+register(${JSON.stringify(pathToFileURL(hooksPath).href)});
+`, 'utf8');
+
+    const env = {
+      ...process.env,
+      HOME: skHome,
+      USERPROFILE: skHome,
+      JARVIS_DATA_DIR: skDataRoot,
+      JARVIS_NO_UPDATE_CHECK: '1',
+      JARVIS_DEVIN: path.join(skHome, 'no-devin.cmd'),
+      FAKE_CC_LOG: fakeCcLog,
+    };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, ['--import', pathToFileURL(regPath).href, SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    let buf = '', stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+        try { out.push(JSON.parse(buf.slice(0, i))); } catch {}
+      }
+    });
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+    const ccEntries = () => {
+      try { return fs.readFileSync(fakeCcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+    };
+    const until = async (pred, label, ms = 12_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.fail(`S06-V06A: timed out waiting for ${label}\ncc=${JSON.stringify(ccEntries()).slice(-800)}\nstderr=${stderr.slice(-1200)}`);
+    };
+    try {
+      send({ type: 'ui_ready' });
+      await until(() => out.some((o) => o.type === 'menu'), 'sidekick startup menu');
+      const asksBefore = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length;
+      send({ type: 'write_tap' });
+      await until(() => out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length > asksBefore, 'ask bar');
+      const ask = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').at(-1).msg;
+      send({ type: 'answer', id: ask.id, text: 'What was in deploy.log?' });
+      await until(() => ccEntries().length >= 1, 'live ClaudeCodeAgent prompt through sidekick.mjs');
+      const promptText = ccEntries()[0].promptText;
+      assert.ok(promptText.includes(`src=turn:${sid}:`), `S06-V06A: real sidekick.mjs makeAgent(cc) MUST pass sessionId so ClaudeCodeAgent seed carries src=turn:${sid}: (got: ${promptText.slice(0, 400)})`);
+      assert.ok(promptText.includes('Rolling state receipts (use ctx_source(ref)'), 'S06-V06A: real sidekick.mjs makeAgent(cc) seed MUST emit rolling state receipts');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
+    }
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S06-V06A pass: real sidekick.mjs makeAgent(cc) passes live sessionId to ClaudeCodeAgent emitting src=turn:<sid>:<seq> & rolling receipts');
+}
+
 try {
   await testT12TokenCutAndGoldenRecall();
   await testT16OriginalsPreservedAndSpokenFoldB7();
@@ -389,6 +552,7 @@ try {
   await testS06W3RealDevinChatAgentEmitsProvenanceSeed();
   await testS06W4ArchivedTurnsSurvivesRestartNoDuplicateSrc();
   await testS06W5EndToEndFoldArchiveSeedCtxSourceTool();
+  await testS06V06ALiveSidekickClaudeCodeSessionIdProvenance();
   console.log('ctx-rolling tests: all passed');
 } finally {
   try { fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}

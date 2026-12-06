@@ -16,6 +16,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name) => pathToFileURL(path.join(sidecarDir, name)).href;
 const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
+const FAKE_DEVIN = path.join(__dirname, 'fakedevin.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s12-'));
 process.env.HOME = tmpHome;
@@ -300,11 +301,119 @@ async function testS12W2ProductionMakeAgentHandoffPacket() {
   console.log('S12-W2 pass: production makeAgent handoff builds and injects canonical packet on model switch');
 }
 
+// S12-V12A: Spawns REAL sidekick.mjs resuming a saved anthropic session onto devin/swe-chatslow (cross-provider switch)
+// and verifies makeAgent() invokes prepareAgentHandoff -> buildPacket and injects "# Jarvis Handoff Packet" into the live prompt.
+async function testS12V12ALiveSidekickMakeAgentHandoffPacket() {
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s12-v12a-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    const sessDir = path.join(skDataDir, 'sessions');
+    const fakeLog = path.join(skHome, 'fake-devin.ndjson');
+    fs.mkdirSync(sessDir, { recursive: true });
+
+    fs.writeFileSync(path.join(sessDir, '20261206-120000-a1b2c3.json'), JSON.stringify({
+      version: 1,
+      id: '20261206-120000-a1b2c3',
+      startedAt: Date.now() - 120_000,
+      lastActiveAt: Date.now() - 60_000,
+      provider: 'anthropic',
+      model: 'claude-opus-4-6',
+      messages: [
+        { role: 'user', content: 'Review the release checklist.' },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checked all 4 release gates.' }] },
+      ],
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(path.join(skDataDir, 'memory.json'), JSON.stringify({
+      version: 1,
+      commitments: [],
+      facts: [
+        { id: 'f_rule_v12a', text: 'Never merge without green verification.', rule: true, createdAt: Date.now() - 10_000 },
+      ],
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(path.join(skDataDir, 'working-set.json'), JSON.stringify({
+      version: 1,
+      items: [
+        { id: 'ws_v12a', kind: 'promise', text: 'Confirm release tag v2.4', status: 'open', ref: 'rel-24', createdAt: Date.now() - 5000, updatedAt: Date.now() - 5000 },
+      ],
+    }, null, 2), 'utf8');
+
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({
+      onboarded: true,
+      setupVersion: 2,
+      introDone: true,
+      allowActions: true,
+      provider: 'devin',
+      model: 'devin/swe-chatslow',
+      replies: 'text',
+      ctxHandoff: 'on',
+    }), 'utf8');
+
+    const env = {
+      ...process.env,
+      HOME: skHome,
+      USERPROFILE: skHome,
+      JARVIS_DATA_DIR: skDataRoot,
+      JARVIS_NO_UPDATE_CHECK: '1',
+      JARVIS_DEVIN: FAKE_DEVIN,
+      FAKE_DEVIN_LOG: fakeLog,
+      FAKE_DEVIN_TEST_MODELS: '1',
+    };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    let buf = '', stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+        try { out.push(JSON.parse(buf.slice(0, i))); } catch {}
+      }
+    });
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+    const fakeEntries = () => {
+      try { return fs.readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+    };
+    const until = async (pred, label, ms = 12_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.fail(`S12-V12A: timed out waiting for ${label}\nfake=${JSON.stringify(fakeEntries()).slice(-1000)}\nstderr=${stderr.slice(-1000)}`);
+    };
+    try {
+      send({ type: 'ui_ready' });
+      await until(() => out.some((o) => o.type === 'menu' && o.items?.some((i) => String(i.label).includes('Test Chat Slow'))), 'fake Devin model registration');
+      const asksBefore = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length;
+      send({ type: 'write_tap' });
+      await until(() => out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length > asksBefore, 'ask bar');
+      const ask = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').at(-1).msg;
+      send({ type: 'answer', id: ask.id, text: 'Continue the release checklist.' });
+      await until(() => fakeEntries().some((e) => e.prompt), 'live handoff prompt sent by sidekick.mjs');
+      const promptText = fakeEntries().find((e) => e.prompt).prompt;
+      assert.ok(promptText.includes('# Jarvis Handoff Packet'), 'S12-V12A: real sidekick.mjs makeAgent MUST inject # Jarvis Handoff Packet on cross-provider switch');
+      assert.ok(promptText.includes('Never merge without green verification.'), 'S12-V12A: live handoff packet includes canonical rule');
+      assert.ok(promptText.includes('Confirm release tag v2.4'), 'S12-V12A: live handoff packet includes open working-set item');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
+    }
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S12-V12A pass: real sidekick.mjs makeAgent injects canonical # Jarvis Handoff Packet on cross-provider switch');
+}
+
 try {
   await testT17CrossModelHandoffAndStaleBriefAlert();
   await testT23CodemapStalenessGuardAndCanonPointer();
   await testS12W1LiveParityWiresCodemapPointerZeroChildProcs();
   await testS12W2ProductionMakeAgentHandoffPacket();
+  await testS12V12ALiveSidekickMakeAgentHandoffPacket();
   console.log('ctx-handoff tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });

@@ -146,6 +146,31 @@ try {
   assert.equal(ambigStaged.tag, 'PROPOSAL (model, non-deterministic)', 'C03: Pass B explicitly tagged PROPOSAL (model, non-deterministic)');
   assert.ok(ambigStaged.rationale && ambigStaged.override !== undefined, 'C03/D5: carries rationale and per-item override slot');
 
+  // 3b. S10-V10A: runMigrationStaging strictly refuses outDir equal to or inside dataDir or skillsDir
+  //     and writes zero files/directories into source dirs when refused.
+  {
+    const badDataOut = path.join(srcData, 'nested-staging');
+    const badSkillsOut = path.join(srcSkills, 'nested-staging');
+    await assert.rejects(
+      () => migrate.runMigrationStaging({ dataDir: srcData, skillsDir: srcSkills, outDir: badDataOut, runTime: now }),
+      /Refusing to write staging output inside source dataDir/i,
+      'S10-V10A: refuses staging outDir nested inside source dataDir',
+    );
+    await assert.rejects(
+      () => migrate.runMigrationStaging({ dataDir: srcData, skillsDir: srcSkills, outDir: srcData, runTime: now }),
+      /Refusing to write staging output inside source dataDir/i,
+      'S10-V10A: refuses staging outDir equal to source dataDir',
+    );
+    await assert.rejects(
+      () => migrate.runMigrationStaging({ dataDir: srcData, skillsDir: srcSkills, outDir: badSkillsOut, runTime: now }),
+      /Refusing to write staging output inside source skillsDir/i,
+      'S10-V10A: refuses staging outDir nested inside source skillsDir',
+    );
+    assert.equal(fs.existsSync(badDataOut), false, 'S10-V10A: zero files created inside source dataDir on refusal');
+    assert.equal(fs.existsSync(badSkillsOut), false, 'S10-V10A: zero files created inside source skillsDir on refusal');
+    console.log('S10-V10A pass: runMigrationStaging refuses outDir inside dataDir/skillsDir with zero writes');
+  }
+
   // 4. S10-W1 (Devin F2): Production sidekick.mjs wires loadMigrationBatches(stagingDir) -> enqueues one batch
   //    at a time into reviewQueue as confirm cards with ZERO writes to live memory.json until operator confirms.
   {

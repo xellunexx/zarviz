@@ -15,6 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sidecarDir = path.resolve(__dirname, '..');
 const modUrl = (name, qs = '') => `${pathToFileURL(path.join(sidecarDir, name)).href}${qs}`;
 const SIDEKICK = path.join(sidecarDir, 'sidekick.mjs');
+const FAKE_DEVIN = path.join(__dirname, 'fakedevin.mjs');
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s11-'));
 process.env.HOME = tmpHome;
@@ -231,11 +232,97 @@ async function testS11W1FreshConfigDefaultsOffInLiveSidekick() {
   console.log('S11-W1 pass: fresh sidekick config defaults memorySinks=[], ctxDeep.secondBrain=false, mcpLiveToolIndex=false');
 }
 
+// 5. S11-V11A: Spawns REAL sidekick.mjs with ctxLayers:'on' and verifies livePrompt() invokes assembleCore()
+//    and delivers "Core memory (always current):" + pinned rule/identity into the real prompt sent to the model.
+async function testS11V11ALiveSidekickCtxLayersCorePrompt() {
+  const skHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-s11-v11a-')));
+  try {
+    const skDataRoot = path.join(skHome, 'data');
+    const skDataDir = path.join(skDataRoot, 'Jarvis', 'Data');
+    const fakeLog = path.join(skHome, 'fake-devin.ndjson');
+    fs.mkdirSync(skDataDir, { recursive: true });
+    fs.writeFileSync(path.join(skDataDir, 'settings.json'), JSON.stringify({
+      onboarded: true,
+      setupVersion: 2,
+      introDone: true,
+      allowActions: true,
+      provider: 'devin',
+      model: 'devin/swe-chatslow',
+      replies: 'text',
+      ctxLayers: 'on',
+    }), 'utf8');
+    fs.writeFileSync(path.join(skDataDir, 'memory.json'), JSON.stringify({
+      version: 1,
+      commitments: [],
+      facts: [
+        { id: 'f_rule_v11a', text: 'Always cite exact commit hashes in verification notes.', rule: true, createdAt: Date.now() - 10_000 },
+        { id: 'f_id_v11a', text: 'Operator prefers to be called Xel.', identity: true, createdAt: Date.now() - 10_000 },
+      ],
+    }, null, 2), 'utf8');
+
+    const env = {
+      ...process.env,
+      HOME: skHome,
+      USERPROFILE: skHome,
+      JARVIS_DATA_DIR: skDataRoot,
+      JARVIS_NO_UPDATE_CHECK: '1',
+      JARVIS_DEVIN: FAKE_DEVIN,
+      FAKE_DEVIN_LOG: fakeLog,
+      FAKE_DEVIN_TEST_MODELS: '1',
+    };
+    for (const k of Object.keys(env)) if (/_API_KEY$|^JARVIS_HANDS$|^JARVIS_AGENT$|^AGENTOPS_/.test(k)) delete env[k];
+    const child = spawn(process.execPath, [SIDEKICK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    let buf = '', stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+        try { out.push(JSON.parse(buf.slice(0, i))); } catch {}
+      }
+    });
+    const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+    const fakeEntries = () => {
+      try { return fs.readFileSync(fakeLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+    };
+    const until = async (pred, label, ms = 12_000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.fail(`S11-V11A: timed out waiting for ${label}\nfake=${JSON.stringify(fakeEntries()).slice(-1000)}\nstderr=${stderr.slice(-1000)}`);
+    };
+    try {
+      send({ type: 'ui_ready' });
+      await until(() => out.some((o) => o.type === 'menu' && o.items?.some((i) => String(i.label).includes('Test Chat Slow'))), 'fake Devin model registration');
+      const asksBefore = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length;
+      send({ type: 'write_tap' });
+      await until(() => out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').length > asksBefore, 'ask bar');
+      const ask = out.filter((o) => o.type === 'ui' && o.msg?.kind === 'ask').at(-1).msg;
+      send({ type: 'answer', id: ask.id, text: 'Give me a quick status check.' });
+      await until(() => fakeEntries().some((e) => e.prompt), 'live prompt sent by sidekick.mjs');
+      const promptText = fakeEntries().find((e) => e.prompt).prompt;
+      assert.ok(promptText.includes('Core memory (always current):'), `S11-V11A: real sidekick.mjs livePrompt with ctxLayers=on MUST inject Core memory section via assembleCore()`);
+      assert.ok(promptText.includes('Always cite exact commit hashes in verification notes.'), 'S11-V11A: Core memory carries pinned rule through livePrompt');
+      assert.ok(promptText.includes('Operator prefers to be called Xel.'), 'S11-V11A: Core memory carries identity fact through livePrompt');
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await new Promise((r) => (child.exitCode != null ? r() : child.once('exit', r)));
+    }
+  } finally {
+    fs.rmSync(skHome, { recursive: true, force: true, maxRetries: 5 });
+  }
+  console.log('S11-V11A pass: real sidekick.mjs livePrompt injects assembleCore() Core memory section when ctxLayers=on');
+}
+
 try {
   await testP4ToolDescriptionDiet();
   await testT11McpNoDumpAndExternalMemoryCleanupD1();
   await testL3DeepRecallCanonAndReadOnlyExternal();
   await testS11W1FreshConfigDefaultsOffInLiveSidekick();
+  await testS11V11ALiveSidekickCtxLayersCorePrompt();
   console.log('ctx-deep tests: all passed');
 } finally {
   fs.rmSync(tmpHome, { recursive: true, force: true });
