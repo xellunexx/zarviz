@@ -24,6 +24,7 @@ import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, screenSkill, skillFiles } from './skills.mjs';
 import { reviewQueue } from './reviewqueue.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry } from './knowledge.mjs';
+import { routeCapture } from './memunify.mjs';
 import { dataPaths } from './datadir.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
@@ -1906,7 +1907,10 @@ Options: title, say (short caption), style ("cinematic"|"hologram"|"xray"|"wiref
       description: `Queue how to do something as a skill for confirmation before you can follow it: when ${userName} says "remember how to do this" or "save that as a skill". name: 2 to 5 words; the same name queues a rewrite of that skill. description: one line saying when to use it. keywords: at least one subject keyword. paths: files/folders/projects it applies to. project: project or subject name. howToSummary: one short how-to sentence. context: full context for when/why it applies. steps: short numbered steps that worked, with the exact app, menu, site or command names, and no passwords, keys or personal details. Recurring work ("every time", "every day", "repo hygiene") is never a skill: use schedule_job when it has a time, or remember_fact as a rule when it is a standing instruction.`,
       parameters: z.object({ name: z.string().min(1).max(60), description: z.string().min(1).max(200), keywords: z.array(z.string().min(1).max(60)).min(1).max(8), paths: z.array(z.string().min(1).max(400)).min(1).max(12), project: z.string().min(1).max(120), howToSummary: z.string().min(3).max(300), context: z.string().min(3).max(400), steps: z.string().min(1).max(6000) }),
       execute: async (args) => {
+        const routed = routeCapture({ kind: 'skill', candidate: args, jobs: listJobs(), skills: listSkills() });
+        if (routed.action === 'reject_existing_job') return routed.reason;
         const q = await reviewQueue.queue('skill', args, { why: 'explicit', source: operatorDirect()?.byVoice ? 'voice' : 'typed' });
+        if (q.status === 'duplicate_job') return q.reason;
         if (q.status === 'duplicate') return `Already in Skills or waiting for confirmation: ${q.duplicate.name}`;
         return `Queued for ${userName}'s confirmation: ${q.item.name}. Nothing is learned until confirmed.`;
       },

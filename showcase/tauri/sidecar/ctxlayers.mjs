@@ -45,7 +45,8 @@ const clip = (text, n) => {
  *  commitment rows (60 then 32 chars) but may never omit identity, a rule, or a commitment id. Callers may pass
  *  the existing fully rendered commitment rows so P0 does not lose due dates, repeat labels or reminder detail. */
 export function assembleCore({ facts = [], commitments = [], commitmentRows = null, budgetTokens = 2400, now = Date.now() } = {}) {
-  const marked = markIdentityFacts(facts);
+  const activeFacts = (facts ?? []).filter((f) => !(f?.expiresAt != null && Number(f.expiresAt) <= now) && f?.confidence !== 'replaced');
+  const marked = markIdentityFacts(activeFacts);
   const identity = marked.filter((f) => f.identity === true);
   const identityIdSet = new Set(identity.map((f) => f.id));
   const rules = marked.filter((f) => f.rule === true);

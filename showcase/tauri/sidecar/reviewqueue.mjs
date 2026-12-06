@@ -8,6 +8,7 @@ import { DIR, readJson, writeJson } from './store.mjs';
 import { listSkills, readSkill, saveSkill, slugOf } from './skills.mjs';
 import { addFact, forgetFact, listFacts } from './store.mjs';
 import { removeKnowledgeEntry, upsertKnowledgeEntry, validateEntry } from './knowledge.mjs';
+import { routeCapture } from './memunify.mjs';
 import { normalizeWordsText, unicodeWords } from './textnorm.mjs';
 
 export const PENDING_DIR = path.join(DIR, 'pending');
@@ -84,6 +85,8 @@ export function createReviewQueue({
   dir = PENDING_DIR,
   existingSkills = listSkills,
   existingFacts = listFacts,
+  existingJobs = () => [],
+  routeCaptureEnabled = () => true,
   readExistingSkill = readSkill,
   confirmSkill = saveSkill,
   confirmFact = addFact,
@@ -149,7 +152,20 @@ export function createReviewQueue({
       : { text: clamp(candidate.text, 240), keywords,
           ...(candidate.memoryType ? { memoryType: candidate.memoryType } : {}), ...(candidate.context ? { context: clamp(candidate.context, 400) } : {}),
           ...(candidate.confidence ? { confidence: candidate.confidence } : {}),
+          ...(candidate.expiresAt != null ? { expiresAt: Number(candidate.expiresAt) } : {}),
           ...(typeof candidate.replaces === 'string' ? { replaces: candidate.replaces } : {}), ...(candidate.rule === true ? { rule: true } : {}) };
+    const routed = routeCapture({
+      kind,
+      candidate: clean,
+      jobs: existingJobs(),
+      skills: existingSkills(),
+      facts: existingFacts(),
+      enabled: routeCaptureEnabled(),
+    });
+    if (routed.action === 'reject_existing_job') {
+      log('review_duplicate_job', { kind, name: labelOf(clean), jobId: routed.existingJob?.id, at: new Date(now()).toISOString() });
+      return { status: 'duplicate_job', reason: routed.reason, existingJob: routed.existingJob };
+    }
     let validationError = null;
     try { validateEntry(kind, clean); } catch (e) {
       if (meta.allowIncomplete !== true) throw e;
@@ -193,6 +209,7 @@ export function createReviewQueue({
         ...(item.memoryType ? { memoryType: item.memoryType } : {}),
         ...(Array.isArray(item.keywords) && item.keywords.length ? { keywords: item.keywords } : {}),
         ...(item.context ? { context: item.context } : {}),
+        ...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {}),
       });
     }
     const knowledgeId = item.kind === 'skill' ? (saved?.slug ?? slugOf(item.name)) : saved?.id;

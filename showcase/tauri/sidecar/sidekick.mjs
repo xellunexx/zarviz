@@ -40,7 +40,7 @@ import {
 } from './store.mjs';
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
 import { assembleKnowledge, loadKnowledgeIndex, removeKnowledgeEntry } from './knowledge.mjs';
-import { createConfigReloader, isResyncAsk, prepareTurnParity, runResync, setAutoReloadEnabled } from './memunify.mjs';
+import { createConfigReloader, isResyncAsk, prepareTurnParity, resolveCaptureSwitches, runResync, setAutoReloadEnabled } from './memunify.mjs';
 import { assembleCore, assembleWorking, markIdentityFacts } from './ctxlayers.mjs';
 import { ingestOpenItems, listWorkingItems, reloadWorkingSet } from './workingset.mjs';
 import { foldInput, foldPrompt, memoryChunks, memoryFacts, messageMark, oneAtATime, oneShot, parseBrain, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript, unreadFrom } from './brain.mjs';
@@ -158,7 +158,7 @@ const DEFAULT_KEYS = process.platform === 'win32'
 // The look a fresh install starts with (sidekick LOOKS below).
 const DEFAULT_LOOK = 'jarvis';
 const DEFAULTS = {
-  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on',
+  provider: null, model: null, sound: true, allowActions: false, skipAllow: false, allowSelfEdit: false, voice: true, ctxLayers: 'off', ctxWorkingSet: 'on', ctxReconcile: 'on', learnSkills: false, learnFacts: true, memCaptureRouter: true,
   secondBrain: null, // the user's second brain (secondbrain.mjs): { root, raw, context, research, projects, agents }, '' = found in root; null = off
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
   hybrid: false, // the master switch for hybrid models (a model per kind of job, or named in a request)
@@ -1736,7 +1736,7 @@ function maybeCompact() {
       const { text, model } = await oneShot({ ...(await sideRoute()), system: foldPrompt(userName), text: foldInput({ facts, summary: plan.summary, turns: transcript(folded, userName, stripNote), name: userName }) });
       const out = parseBrain(text, { knownIds: facts.map((f) => f.id), wantSummary: true });
       if (out.open?.length) await ingestOpenItems(out.open, { source: 'fold' }).catch(() => {});
-      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: config.learnSkills !== false });
+      const learned = await learnFacts(out.facts, { source: sourceForMessages(s, folded), why: 'fold', on: resolveCaptureSwitches(config).learnFacts });
       if (s !== session) { logLine('compact_dropped', { session: s.id, why: 'new conversation' }); return; }
       pendingFold = { session: s, plan, summary: out.summary, model, ms: Date.now() - t0, facts: learned.length };
       // A request that started meanwhile only appends turns: the fold lands when it's saved.
@@ -1817,7 +1817,7 @@ async function memoryPassNow(s, why) {
       sideRouted ??= await sideRoute();
       const out = messages.length ? await memoryFacts({ messages, name: userName, facts: listFacts(), clean: stripNote, ask: (o) => oneShot({ ...sideRouted, ...o }) }) : null;
       if (out?.open?.length) await ingestOpenItems(out.open, { source: `memory:${why}` }).catch(() => {});
-      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: config.learnSkills !== false }) : [];
+      const got = out ? await learnFacts(out.facts, { source: sourceForMessages(s, messages), why, on: resolveCaptureSwitches(config).learnFacts }) : [];
       learned.push(...got);
       if (out) logLine('memory', { why, session: s.id, model: out.model, ms: Date.now() - t0, read: messages.length, facts: got.length, replaced: out.facts.filter((f) => f.replaces).length });
     } catch (e) {
@@ -1877,7 +1877,7 @@ function offerReviewQueue() {
 let pendingLearn = null;
 function queueLearn(messages, used, meta = {}) {
   dropLearn();
-  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: config.learnSkills !== false })) {
+  if (!mayQueueSource({ byVoice: !!meta.byVoice, text: meta.text ?? '', on: resolveCaptureSwitches(config).learnSkills })) {
     logLine('skill_learn', { skipped: 'source' });
     return;
   }
@@ -1893,7 +1893,7 @@ function nextMessageLearn(words) {
 }
 async function runLearn(why) {
   const p = pendingLearn; dropLearn();
-  if (!p || !config.model || config.learnSkills === false) return;
+  if (!p || !config.model || !resolveCaptureSwitches(config).learnSkills) return;
   const t0 = Date.now();
   try {
     const used = p.used.map((n) => readSkill(n)).filter(Boolean);
@@ -2307,7 +2307,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     autoTurn = listen ? turn : null;
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: voice?.id ?? null } : { type: 'done', speech: voice?.id ?? null, ...(listen ? { listen } : {}) } });
     logUsage({ ...use, ms: Date.now() - use.t });
-    learnAfter = !config.lite && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
+    learnAfter = !config.lite && shouldLearn({ on: resolveCaptureSwitches(config).learnSkills, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
     if (!stalled && !controller.signal.aborted) { activityStream.done(turn, Date.now() - use.t, use.calls); activityClosed = true; }
     logLine('request_done', { turn, ms: Date.now() - use.t, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
     await noteClaudeSigninWorked();
@@ -2849,7 +2849,7 @@ async function syncPass() {
     if (r.changed) {
       // Before every change from elsewhere, a copy of memory as it was, to go back to if ever needed.
       await fs.copyFile(path.join(STORE_DIR, 'memory.json'), path.join(STORE_DIR, 'memory.before-sync.json')).catch(() => {});
-      if (!(await applySynced(r, snap.basis))) { syncSoon(); return; } // changed here meanwhile: merge again shortly
+      if (!(await applySynced(r, snap.basis, { mergeOnConflict: true }))) { syncSoon(); return; } // changed here meanwhile: merge again shortly
       logLine('sync', { applied: true, commitments: r.commitments.length, facts: r.facts.length });
       menu(); scheduleReminders();
     }
@@ -3088,7 +3088,7 @@ function panelState() {
     jobs: listJobs().map(jobRow),
     connections: mcp.status(),
     memorySinks: sinks.status(),
-    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: config.learnSkills !== false, ctxLayers: config.ctxLayers === 'on',
+    skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: resolveCaptureSwitches(config).learnSkills, learnFacts: resolveCaptureSwitches(config).learnFacts, ctxLayers: config.ctxLayers === 'on',
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
@@ -3504,7 +3504,7 @@ async function onMenu(id, via) {
     if (what === 'on') sinks.soon(0);
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
-  else if (id === 'learnskills') { config.learnSkills = config.learnSkills === false; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
+  else if (id === 'learnskills') { config.learnSkills = !resolveCaptureSwitches(config).learnSkills; saveConfig(); if (!config.learnSkills) dropLearn(); menu(); }
   else if (id === 'ctxlayers') { config.ctxLayers = config.ctxLayers === 'on' ? 'off' : 'on'; liveBlocks.clear(); saveConfig(); menu(); panel(); }
   else if (id === 'morningbrief') { config.morningBrief = !config.morningBrief; saveConfig(); menu(); }
   else if (id === 'brieftodoist' && HANDS_OK) { config.briefTodoist = !config.briefTodoist; saveConfig(); menu(); }

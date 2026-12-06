@@ -541,12 +541,42 @@ export function syncSnapshot() {
   return { ...JSON.parse(basis), basis, trusted: memoryTrusted, readOnly: memoryReadOnly };
 }
 
-/** Replaces commitments and facts with a merged copy, unless memory changed since the snapshot (then false: the next
- *  pass merges again) or this file belongs to a newer app. */
-export async function applySynced({ commitments, facts }, basis) {
+/** Replaces commitments and facts with a merged copy, unless memory changed since the snapshot (then false,
+ *  or when mergeOnConflict is true: merges local + incoming facts/commitments without losing either and saves
+ *  a memory.before-merge.json backup before writing). */
+export async function applySynced({ commitments, facts }, basis, { mergeOnConflict = false } = {}) {
   const m = loadMemory();
-  if (memoryReadOnly || JSON.stringify({ commitments: m.commitments, facts: m.facts }) !== basis) return false;
-  m.commitments = commitments; m.facts = facts;
+  if (memoryReadOnly) return false;
+  const currentBasis = JSON.stringify({ commitments: m.commitments, facts: m.facts });
+  if (currentBasis !== basis) {
+    if (!mergeOnConflict) return false;
+    // Backup pre-merge local memory so concurrent local + remote merge is always reversible (T22).
+    try {
+      await fs.copyFile(MEMORY, path.join(DIR, `memory.${Date.now()}.before-merge.json`));
+    } catch {}
+    const byId = (arr) => {
+      const map = new Map();
+      for (const item of Array.isArray(arr) ? arr : []) if (item?.id) map.set(item.id, item);
+      return map;
+    };
+    const mergedFacts = byId(m.facts);
+    for (const f of Array.isArray(facts) ? facts : []) {
+      if (!f?.id) continue;
+      const cur = mergedFacts.get(f.id);
+      if (!cur || (f.updatedAt ?? f.createdAt ?? 0) > (cur.updatedAt ?? cur.createdAt ?? 0)) mergedFacts.set(f.id, f);
+    }
+    const mergedCommitments = byId(m.commitments);
+    for (const c of Array.isArray(commitments) ? commitments : []) {
+      if (!c?.id) continue;
+      const cur = mergedCommitments.get(c.id);
+      if (!cur || (c.doneAt ?? c.createdAt ?? 0) > (cur.doneAt ?? cur.createdAt ?? 0)) mergedCommitments.set(c.id, c);
+    }
+    m.facts = [...mergedFacts.values()];
+    m.commitments = [...mergedCommitments.values()];
+  } else {
+    m.commitments = commitments;
+    m.facts = facts;
+  }
   await saveMemory();
   syncFactsBatchToIndex(m.facts);
   syncCommitmentsBatchToIndex(m.commitments);
@@ -555,7 +585,10 @@ export async function applySynced({ commitments, facts }, basis) {
 
 // ---------- facts (long-term memory about the user) ----------
 
+export const isFactExpired = (f, now = Date.now()) => f?.expiresAt != null && Number.isFinite(Number(f.expiresAt)) && Number(f.expiresAt) <= now;
 export const listFacts = () => loadMemory().facts.slice();
+export const listActiveFacts = (now = Date.now()) => loadMemory().facts.filter((f) => !isFactExpired(f, now) && f.confidence !== 'replaced');
+export const listExpiredFacts = (now = Date.now()) => loadMemory().facts.filter((f) => isFactExpired(f, now));
 
 const MEMORY_TYPES = new Set(['history', 'goal', 'idea', 'preference', 'rule']);
 const cleanMemoryType = (v) => { const t = String(v ?? '').trim().toLowerCase(); return MEMORY_TYPES.has(t) ? t : null; };
@@ -564,21 +597,24 @@ const cleanContext = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0,
 
 /** Saves a fact; a near-duplicate of an existing one replaces it instead of piling up.
  *  rule: pinned operator rule, sent on every turn rather than competing for relevance. */
-export async function addFact(text, { rule = false, memoryType, keywords, context } = {}) {
+export async function addFact(text, { rule = false, memoryType, keywords, context, expiresAt = null, confidence = null } = {}) {
   const t = String(text).trim().replace(/\s+/g, ' ').slice(0, 240);
   const type = cleanMemoryType(memoryType);
   const kw = cleanKeywords(keywords);
   const ctx = cleanContext(context);
   const isRule = rule === true || type === 'rule';
+  const expMs = expiresAt != null && Number.isFinite(Number(expiresAt)) ? Number(expiresAt) : null;
   const key = canonicalTextKey(t);
   const facts = loadMemory().facts;
-  const same = facts.find((f) => canonicalTextKey(f.text) === key);
+  const same = facts.find((f) => canonicalTextKey(f.text) === key && f.confidence !== 'replaced');
   if (same) {
     same.updatedAt = Date.now();
     if (isRule) same.rule = true;
     if (type) same.memoryType = type;
     if (kw.length) same.keywords = kw;
     if (ctx) same.context = ctx;
+    if (expMs != null) same.expiresAt = expMs;
+    if (confidence) same.confidence = String(confidence);
     await saveMemory();
     syncFactToIndex(same);
     return same;
@@ -591,6 +627,8 @@ export async function addFact(text, { rule = false, memoryType, keywords, contex
     ...(type ? { memoryType: type } : {}),
     ...(kw.length ? { keywords: kw } : {}),
     ...(ctx ? { context: ctx } : {}),
+    ...(expMs != null ? { expiresAt: expMs } : {}),
+    ...(confidence ? { confidence: String(confidence) } : {}),
   };
   facts.push(f);
   await saveMemory();
@@ -644,8 +682,9 @@ const STOP = new Set('the a an and or but to of in on at for with is are was wer
 const words = (t) => unicodeWords(t, { stop: STOP });
 // The canonical base memory selection. Kept as a pure helper so keyword assembly uses the exact same algorithm
 // rather than a reimplementation; pickFacts remains the store-backed public form.
-export function selectFacts(facts, context = '', limit = 40) {
-  const rules = facts.filter((f) => f.rule === true), ordinary = facts.filter((f) => f.rule !== true);
+export function selectFacts(facts, context = '', limit = 40, now = Date.now()) {
+  const active = facts.filter((f) => !isFactExpired(f, now) && f.confidence !== 'replaced');
+  const rules = active.filter((f) => f.rule === true), ordinary = active.filter((f) => f.rule !== true);
   if (ordinary.length <= limit) return [...rules, ...ordinary];
   const ctx = words(context), byNew = ordinary.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
   const chosen = new Set(byNew.slice(0, 8).map((f) => f.id));

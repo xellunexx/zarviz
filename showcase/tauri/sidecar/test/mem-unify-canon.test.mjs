@@ -158,6 +158,9 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
       ref: 'lane-canon-ws',
       keywords: ['workingset'],
     });
+    // 7. Canon entry (S07) — synced unconditionally even with memCaptureRouter: false
+    const canonEntries = [{ id: 'canon-ac4', text: 'All memory stores sync canonically.', keywords: ['canon'], context: 'Unconditional canon entry' }];
+    memunify.syncCanonEntriesToIndex(canonEntries, INDEX_FILE);
     await store.flushWrites();
 
     const idx = knowledge.loadKnowledgeIndex(INDEX_FILE);
@@ -178,11 +181,13 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
     assert.equal(idx.entries[`job:${job.id}`].runs, 1, 'AC4b(job): markRun synced into index');
     assertCanonFields(idx.entries[`commitment:${commitment.id}`], 'commitment');
     assertCanonFields(idx.entries[`working:${workingItem.id}`], 'working');
+    assertCanonFields(idx.entries['canon:canon-ac4'], 'canon');
 
-    // Delete commitment, working item, and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild all.
+    // Delete commitment, working item, canon entry, and fact entries from index, then run prepareTurnParity with autoReload:false -> MUST rebuild all.
     delete idx.entries[`fact:${fact.id}`];
     delete idx.entries[`commitment:${commitment.id}`];
     delete idx.entries[`working:${workingItem.id}`];
+    delete idx.entries['canon:canon-ac4'];
     fs.writeFileSync(INDEX_FILE, JSON.stringify(idx, null, 2), 'utf8');
 
     const parity = memunify.prepareTurnParity({
@@ -192,14 +197,16 @@ async function testAC4bUnconditionalParityWithAllOffSwitchesOff() {
       listJobs: () => jobs.listJobs(),
       listCommitments: () => store.listCommitments(),
       listWorkingItems: () => workingset.listWorkingItems(),
+      listCanonEntries: () => canonEntries,
       indexFile: INDEX_FILE,
     });
-    assert.ok(parity.rebuilt >= 3, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
+    assert.ok(parity.rebuilt >= 4, `AC4b: pre-prompt parity with all off-switches OFF must rebuild deleted entries (rebuilt=${parity.rebuilt})`);
 
     const repaired = knowledge.loadKnowledgeIndex(INDEX_FILE);
     assert.ok(repaired.entries[`fact:${fact.id}`], 'AC4b: deleted fact rebuilt unconditionally');
     assert.ok(repaired.entries[`commitment:${commitment.id}`], 'AC4b: deleted commitment rebuilt unconditionally');
     assert.ok(repaired.entries[`working:${workingItem.id}`], 'AC4b: deleted working item rebuilt unconditionally');
+    assert.ok(repaired.entries['canon:canon-ac4'], 'AC4b: deleted canon entry rebuilt unconditionally');
 
     console.log('AC4b pass: all canonical kinds synced with keywords/context/source/confidence with every off-switch OFF');
   } finally {

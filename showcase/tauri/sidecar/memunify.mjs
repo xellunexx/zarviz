@@ -448,6 +448,103 @@ export function syncWorkingBatchToIndex(items = [], indexFile = defaultIndexFile
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
 }
 
+// ---------- S07: Capture Router, D3 learnSkills/learnFacts split, and S6 Canon Staging ----------
+
+/** D3 locked defaults: learnSkills defaults false (operator-only), learnFacts defaults true. */
+export function resolveCaptureSwitches(config = {}) {
+  return {
+    learnSkills: config?.learnSkills === true,
+    learnFacts: config?.learnFacts !== false,
+    memCaptureRouter: config?.memCaptureRouter !== false,
+  };
+}
+
+const RECURRING_CUE_RE = /\b(?:every\s+\d*\s*(?:min|minute|minutes|hour|hours|day|days|week|weeks|weekday|weekdays|month|months|morning|evening|night)|daily|weekly|monthly|weekdays|on\s+(?:mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?))\b/i;
+
+function tokenOverlap(aText, bText) {
+  const A = new Set([...unicodeWords(String(aText ?? ''), { stop: STOP })]);
+  const B = new Set([...unicodeWords(String(bText ?? ''), { stop: STOP })]);
+  if (!A.size || !B.size) return { shared: 0, overlap: 0, jaccard: 0 };
+  let shared = 0;
+  for (const w of A) if (B.has(w)) shared++;
+  const union = A.size + B.size - shared;
+  return {
+    shared,
+    overlap: shared / Math.min(A.size, B.size),
+    jaccard: union ? shared / union : 0,
+  };
+}
+
+/**
+ * S07 Cross-Kind Capture Router: checks whether a candidate duplicates an item of another kind
+ * (especially a recurring job being duplicated as a skill -> T09).
+ */
+export function routeCapture({ kind, candidate = {}, jobs = [], skills = [], facts = [], enabled = true } = {}) {
+  if (!enabled) return { action: 'allow' };
+  if (kind === 'skill') {
+    const text = `${candidate.name ?? ''} ${candidate.description ?? ''} ${candidate.steps ?? ''}`;
+    const kw = new Set((Array.isArray(candidate.keywords) ? candidate.keywords : []).map(normalizeKeyword).filter(Boolean));
+    for (const j of Array.isArray(jobs) ? jobs : []) {
+      const jobText = `${j.title ?? ''} ${j.brief ?? ''}`;
+      const sim = tokenOverlap(text, jobText);
+      const jobKw = new Set(deriveKeywords(jobText, j.keywords, 'routine'));
+      let kwShared = 0;
+      for (const k of kw) if (jobKw.has(k)) kwShared++;
+      const recurring = Boolean(j.repeat) || RECURRING_CUE_RE.test(text);
+      if (recurring && ((sim.shared >= 2 && sim.overlap >= 0.45) || (kwShared >= 1 && sim.shared >= 1))) {
+        return {
+          action: 'reject_existing_job',
+          reason: `Matches existing scheduled job ${j.id} ("${j.title}"). Update the job instead of duplicating it as a skill.`,
+          existingJob: j,
+        };
+      }
+    }
+  }
+  return { action: 'allow' };
+}
+
+export function buildCanonIndexEntry(entry, existing = null) {
+  const id = String(entry.id);
+  const text = String(entry.text ?? '').trim();
+  const keywords = deriveKeywords(text, entry.keywords?.length ? entry.keywords : existing?.keywords, 'canon');
+  return {
+    kind: 'canon',
+    id,
+    text,
+    keywords,
+    context: String(entry.context || existing?.context || text).trim().slice(0, 400),
+    source: String(entry.source || existing?.source || 'canon-staging'),
+    confidence: String(entry.confidence || existing?.confidence || 'verified'),
+  };
+}
+
+export function loadCanonStaging(file) {
+  if (!file || !existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.entries) ? parsed.entries : []);
+    return list.filter((e) => e && typeof e.id === 'string' && typeof e.text === 'string' && e.text.trim());
+  } catch {
+    return [];
+  }
+}
+
+export function syncCanonEntriesToIndex(entries = [], indexFile = defaultIndexFile()) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  const { index } = readIndexSync(indexFile);
+  const synced = [];
+  for (const raw of entries) {
+    if (!raw?.id) continue;
+    const key = `canon:${raw.id}`;
+    const entry = buildCanonIndexEntry(raw, index.entries[key]);
+    index.entries[key] = entry;
+    ensureSubjects(index, entry.keywords);
+    synced.push(entry);
+  }
+  if (synced.length) writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return synced;
+}
+
 /** Sole canonical index writer helpers delegated to by knowledge.mjs. */
 export function writeIndexOverlay(index, indexFile = defaultIndexFile()) {
   writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
