@@ -4,7 +4,8 @@
 import { dataPaths, jarvisDir } from './datadir.mjs';
 import {
   clearFactsFromIndex, isAutoReloadEnabled, removeFactFromIndex,
-  stampChanged, statStamp, syncFactsBatchToIndex, syncFactToIndex,
+  stampChanged, statStamp, syncCommitmentsBatchToIndex, syncCommitmentToIndex,
+  syncFactsBatchToIndex, syncFactToIndex,
 } from './memunify.mjs';
 import { canonicalTextKey, unicodeWords } from './textnorm.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -450,6 +451,7 @@ export function nextDue() {
 }
 
 export const openCommitments = () => loadMemory().commitments.filter((c) => c.status === 'open');
+export const listCommitments = () => loadMemory().commitments.slice();
 
 /** One commitment by id, whatever its status (a copy), or null. */
 export const getCommitment = (id) => { const c = loadMemory().commitments.find((x) => x.id === id); return c ? { ...c } : null; };
@@ -477,6 +479,7 @@ export async function clearFinished(now = Date.now()) {
   m.commitments = m.commitments.filter((c) => c.status === 'open' || (c.doneAt ?? c.createdAt) >= today);
   if (m.commitments.length === before) return 0;
   await saveMemory();
+  syncCommitmentsBatchToIndex(m.commitments);
   return before - m.commitments.length;
 }
 
@@ -496,11 +499,15 @@ export async function addCommitment(text, dueMs, kind = 'commitment', repeat = n
   loadMemory().commitments.push(c);
   // Cap the file: the oldest finished entries go first; open ones are never dropped.
   const done = memory.commitments.filter((x) => x.status !== 'open');
+  let capped = false;
   if (memory.commitments.length > 200) {
     const drop = new Set(done.sort((a, b) => (a.doneAt ?? a.createdAt) - (b.doneAt ?? b.createdAt)).slice(0, memory.commitments.length - 200).map((x) => x.id));
     memory.commitments = memory.commitments.filter((x) => !drop.has(x.id));
+    capped = true;
   }
   await saveMemory();
+  if (capped) syncCommitmentsBatchToIndex(memory.commitments);
+  else syncCommitmentToIndex(c);
   return c;
 }
 
@@ -522,6 +529,7 @@ export async function updateCommitment(id, { status, dueMs, repeat, keepSeries =
   if (advanced) { c.lastDoneAt = now; c.timesDone = (c.timesDone ?? 0) + 1; }
   if (status && !advanced) { c.status = status; if (status !== 'open') c.doneAt = now; else delete c.doneAt; }
   await saveMemory();
+  syncCommitmentToIndex(c);
   return { ...c, advanced };
 }
 
@@ -541,6 +549,7 @@ export async function applySynced({ commitments, facts }, basis) {
   m.commitments = commitments; m.facts = facts;
   await saveMemory();
   syncFactsBatchToIndex(m.facts);
+  syncCommitmentsBatchToIndex(m.commitments);
   return true;
 }
 
@@ -698,5 +707,6 @@ export async function takeDueReminders(now = Date.now()) {
     if (c.kind === 'reminder') { c.status = 'done'; c.doneAt = now; }
   }
   await saveMemory();
+  syncCommitmentsBatchToIndex(loadMemory().commitments);
   return fired.map((c, i) => ({ ...c, missed: missed.has(c.id), next: due[i].repeat && due[i].status === 'open' && due[i].due !== c.due ? due[i].due : null }));
 }

@@ -341,7 +341,9 @@ try {
 
     // R3: even a genuine young orphan is leftover work once the recorded PIDs are gone;
     // an empty then full process table must not flip the verdict or multiply notifications.
-    const firstPollClock = Date.now();
+    // F5 (TEST-BROKEN fix): inject deterministic clock and explicit post-launch stdout mtime so Windows NTFS
+    // mtime granularity (~15.6 ms) cannot race against launchAt and randomly suppress the notification.
+    let firstPollClock = 1_700_000_000_000;
     const firstPollRoot = path.join(tmp, 'firstpoll');
     const firstPollRuns = path.join(firstPollRoot, 'runs');
     fs.mkdirSync(firstPollRuns, { recursive: true });
@@ -365,11 +367,17 @@ try {
       runsDir: firstPollRuns,
       onNotification: (e) => firstPollEvents.push(e),
       isPidAlive: () => false,
+      now: () => firstPollClock,
+      processStarts: async () => new Map([[process.pid, firstPollClock - 20_000]]),
     });
-    fs.appendFileSync(path.join(firstPollDir, 'stdout.log'), 'still compiling\n');
+    firstPollClock += 5_000;
+    const firstPollStdout = path.join(firstPollDir, 'stdout.log');
+    fs.appendFileSync(firstPollStdout, 'still compiling\n');
+    fs.utimesSync(firstPollStdout, firstPollClock / 1000, firstPollClock / 1000);
     const firstPollNow = firstPollMonitor.poll();
     assert.equal(firstPollNow.agents.find((a) => a.id === 'live-orphan-no-flip').state, 'failed');
-    await new Promise((resolve) => setTimeout(resolve, 1600));
+    firstPollClock += 2_000;
+    await new Promise((resolve) => setTimeout(resolve, 25));
     const firstPollLater = firstPollMonitor.poll();
     assert.equal(firstPollLater.agents.find((a) => a.id === 'live-orphan-no-flip').state, 'failed', 'process-table arrival must not flip failed back to running');
     assert.equal(firstPollEvents.filter((e) => e.agentId === 'live-orphan-no-flip' && e.kind === 'failed').length, 1, 'one failed notification only');

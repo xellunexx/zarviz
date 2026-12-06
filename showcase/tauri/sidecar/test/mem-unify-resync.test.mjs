@@ -396,6 +396,125 @@ async function testU3ResyncBudgetAndReadOnlyStores() {
   console.log(`U3 pass: Phase-1 resync completed in ${elapsedMs.toFixed(1)}ms (<=150ms) with 0 store writes and non-blocking Phase-2`);
 }
 
+// X1: jobs.takeDueJobs() writes jobs.json and MUST sync updated schedule to knowledge-index.json in the same call.
+async function testX1TakeDueJobsSameCallParity() {
+  const now = Date.now() + 600_000;
+  const dueAt = now - 60_000;
+  const j = await jobs.addJob({
+    title: 'TakeDue parity check',
+    brief: 'Verify takeDueJobs updates knowledge-index.json in the same call.',
+    type: 'researcher',
+    due: dueAt,
+    repeat: 'daily',
+  }, dueAt - 10_000);
+  await store.flushWrites();
+
+  const beforeIdx = knowledge.loadKnowledgeIndex(INDEX_FILE);
+  const beforeWhen = beforeIdx.entries[`job:${j.id}`]?.when;
+  assert.ok(beforeWhen, 'X1: baseline job entry exists');
+
+  const fired = await jobs.takeDueJobs(now);
+  assert.ok(fired.some((x) => x.id === j.id), 'X1: takeDueJobs fired the due job');
+  const updatedJob = jobs.getJob(j.id);
+  assert.ok(updatedJob.due > now, 'X1: repeating job moved to next due time');
+
+  const afterIdx = knowledge.loadKnowledgeIndex(INDEX_FILE);
+  const afterEntry = afterIdx.entries[`job:${j.id}`];
+  assert.ok(afterEntry, 'X1: job entry still exists after takeDueJobs');
+  assert.equal(afterEntry.when, new Date(updatedJob.due).toISOString(), 'X1: takeDueJobs must update job.when in knowledge-index.json in the same call');
+  assert.notEqual(afterEntry.when, beforeWhen, 'X1: job.when in index must advance immediately');
+  console.log('X1 pass: takeDueJobs updates knowledge-index.json in the same call');
+}
+
+// X2: jobs.markRun() writes jobs.json and MUST sync run metadata to knowledge-index.json in the same call.
+async function testX2MarkRunSameCallParity() {
+  const now = Date.now() + 1_200_000;
+  const j = await jobs.addJob({
+    title: 'MarkRun parity check',
+    brief: 'Verify markRun updates knowledge-index.json in the same call.',
+    type: 'researcher',
+    due: now + 3_600_000,
+  }, now - 5_000);
+  await store.flushWrites();
+
+  const ran = await jobs.markRun(j.id, { agentId: 'ag-x2', error: 'probe-timeout' }, now);
+  assert.equal(ran.runs, 1);
+
+  const afterIdx = knowledge.loadKnowledgeIndex(INDEX_FILE);
+  const afterEntry = afterIdx.entries[`job:${j.id}`];
+  assert.ok(afterEntry, 'X2: job entry exists after markRun');
+  assert.equal(afterEntry.runs, 1, 'X2: markRun must sync runs count into knowledge-index.json in the same call');
+  assert.equal(afterEntry.lastRunAt, new Date(now).toISOString(), 'X2: markRun must sync lastRunAt into knowledge-index.json in the same call');
+  assert.equal(afterEntry.lastError, 'probe-timeout', 'X2: markRun must sync lastError into knowledge-index.json in the same call');
+  console.log('X2 pass: markRun updates knowledge-index.json in the same call');
+}
+
+// F4: stampChanged kills rmu2 (size change at equal mtime) AND detects equal-size content edits with mtime restored.
+async function testF4StampChangedSizeAndEqualSizeRestoredMtime() {
+  const memunify = await importMemUnify();
+  // Directly kill rmu2 (dropping prev.size !== next.size even when mtimeMs and hash match/are omitted).
+  assert.equal(
+    memunify.stampChanged(
+      { exists: true, mtimeMs: 1_700_000_000_000, size: 100 },
+      { exists: true, mtimeMs: 1_700_000_000_000, size: 108 },
+    ),
+    true,
+    'F4(rmu2): stampChanged must return true when size changes at identical mtimeMs',
+  );
+  assert.equal(
+    memunify.stampChanged(
+      { exists: true, mtimeMs: 1_700_000_000_000, size: 100, hash: 'same' },
+      { exists: true, mtimeMs: 1_700_000_000_000, size: 108, hash: 'same' },
+    ),
+    true,
+    'F4(rmu2-hash): stampChanged must still check size even if hashes match',
+  );
+
+  // Equal-size content edit on disk with mtime restored verbatim: reload & parity MUST still detect it.
+  const seeded = await store.addFact('Equal-size probe token AAAA-1111 for F4.', {
+    memoryType: 'history',
+    keywords: ['f4probe'],
+    context: 'F4 equal-size check',
+  });
+  await store.flushWrites();
+  const fixedSec = Math.floor(Date.now() / 1000) - 60;
+  fs.utimesSync(MEMORY_FILE, fixedSec, fixedSec);
+  memunify.setAutoReloadEnabled(true);
+  store.reloadMemory({ force: true });
+
+  const rawBefore = fs.readFileSync(MEMORY_FILE, 'utf8');
+  const statBefore = fs.statSync(MEMORY_FILE);
+  const rawAfter = rawBefore.replace('AAAA-1111', 'BBBB-2222');
+  assert.equal(Buffer.byteLength(rawAfter, 'utf8'), Buffer.byteLength(rawBefore, 'utf8'), 'F4 setup: replacement must be exact same byte size');
+  fs.writeFileSync(MEMORY_FILE, rawAfter, 'utf8');
+  fs.utimesSync(MEMORY_FILE, fixedSec, fixedSec);
+
+  const statAfter = fs.statSync(MEMORY_FILE);
+  assert.equal(statAfter.size, statBefore.size, 'F4 setup: disk size identical');
+  assert.equal(statAfter.mtimeMs, statBefore.mtimeMs, 'F4 setup: disk mtime restored');
+
+  const reloaded = store.reloadMemory();
+  assert.equal(reloaded, true, 'F4: reloadMemory MUST detect equal-size content change with restored mtime');
+  assert.ok(
+    store.listFacts().some((f) => f.id === seeded.id && f.text.includes('BBBB-2222')),
+    'F4: reloaded fact contains the equal-size edited text',
+  );
+
+  const parity = memunify.prepareTurnParity({
+    autoReload: true,
+    reloadMemory: () => store.reloadMemory(),
+    reloadJobs: () => jobs.reloadJobs(),
+    listFacts: () => store.listFacts(),
+    listSkills: () => skills.listSkills(),
+    listJobs: () => jobs.listJobs(),
+    indexFile: INDEX_FILE,
+  });
+  assert.ok(parity.updated >= 1 || parity.rebuilt >= 1, 'F4: prepareTurnParity updates knowledge-index.json for equal-size edit');
+  const idx = knowledge.loadKnowledgeIndex(INDEX_FILE);
+  assert.ok(idx.entries[`fact:${seeded.id}`]?.text?.includes('BBBB-2222'), 'F4: knowledge-index.json carries updated equal-size text');
+  console.log('F4 pass: stampChanged detects size changes at equal mtime and equal-size edits with restored mtime');
+}
+
 const tests = [
   ['U1', testU1WriteTimeCanonicalParity],
   ['T18', testT18ExternalEditsObservedAndNotClobbered],
@@ -404,6 +523,9 @@ const tests = [
   ['T20', testT20SwitchboardVisibilityOnResync],
   ['T25', testT25IndexParityExactCountsAndAliasPreservation],
   ['U3', testU3ResyncBudgetAndReadOnlyStores],
+  ['X1', testX1TakeDueJobsSameCallParity],
+  ['X2', testX2MarkRunSameCallParity],
+  ['F4', testF4StampChangedSizeAndEqualSizeRestoredMtime],
 ];
 const failures = [];
 try {

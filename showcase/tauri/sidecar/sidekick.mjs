@@ -35,7 +35,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
+  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, getMemoryRecoveryInfo, hydrateFactsFromKnowledge, reloadMemory, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listCommitments, listItems, listFacts, listRules, nextDue, pickFacts, pinRule, planFold,
   ruleStatus, touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, unpinRule, updateCommitment, writeJson,
 } from './store.mjs';
 import { filterReviewableTurns, isShowQueueAsk, mayQueueSource, reviewQueue } from './reviewqueue.mjs';
@@ -1226,6 +1226,7 @@ const livePrompt = (context = '', { live = false } = {}) => {
     listFacts,
     listSkills,
     listJobs,
+    listCommitments,
     logLine,
   });
   const allFacts = listFacts(), knowledgeIndex = loadKnowledgeIndex();
@@ -1551,6 +1552,7 @@ async function handleResyncAsk({ byVoice = false } = {}) {
     listFacts,
     listSkills,
     listJobs,
+    listCommitments,
     clearLiveBlocks: () => liveBlocks.clear(),
     config,
     logLine,

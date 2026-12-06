@@ -5,7 +5,7 @@
 // Invariant: synchronization between facts, rules, skills, routines (jobs) and knowledge-index.json is
 // canonical, unconditional, and unavoidable. No setting may disable write-time or pre-prompt index parity;
 // memAutoReload: false disables ONLY automatic reload of outside edits on store files.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { dataPaths } from './datadir.mjs';
@@ -55,13 +55,19 @@ function deriveKeywords(text, explicit = [], fallback = 'general') {
   return uniq.length ? uniq : [fallback];
 }
 
-/** Returns { exists, mtimeMs, size } for cheap external-edit detection; never throws. */
+const MAX_HASH_BYTES = 2 * 1024 * 1024;
+
+/** Returns { exists, mtimeMs, size, hash } for cheap external-edit detection; never throws. */
 export function statStamp(file) {
   try {
     const st = statSync(file);
-    return { exists: true, mtimeMs: st.mtimeMs, size: st.size };
+    let hash = null;
+    if (st.size <= MAX_HASH_BYTES) {
+      hash = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 16);
+    }
+    return { exists: true, mtimeMs: st.mtimeMs, size: st.size, hash };
   } catch {
-    return { exists: false, mtimeMs: 0, size: 0 };
+    return { exists: false, mtimeMs: 0, size: 0, hash: null };
   }
 }
 
@@ -69,7 +75,9 @@ export function stampChanged(prev, next) {
   if (!prev) return true;
   if (prev.exists !== next.exists) return true;
   if (!next.exists) return false;
-  return prev.mtimeMs !== next.mtimeMs || prev.size !== next.size;
+  if (prev.mtimeMs !== next.mtimeMs || prev.size !== next.size) return true;
+  if (prev.hash != null && next.hash != null && prev.hash !== next.hash) return true;
+  return false;
 }
 
 function emptyIndex() {
@@ -138,6 +146,8 @@ export function buildFactIndexEntry(fact, existing = null) {
   const memoryType = isRule ? 'rule' : (fact.memoryType || existing?.memoryType || 'history');
   const keywords = deriveKeywords(fact.text, fact.keywords?.length ? fact.keywords : existing?.keywords, isRule ? 'rule' : 'memory');
   const context = String(fact.context || existing?.context || fact.text || '').trim().slice(0, 400);
+  const source = String(fact.source || existing?.source || 'memory.json');
+  const confidence = String(fact.confidence || existing?.confidence || 'verified');
   return {
     kind: 'fact',
     id,
@@ -146,6 +156,10 @@ export function buildFactIndexEntry(fact, existing = null) {
     text: String(fact.text ?? ''),
     keywords,
     context,
+    source,
+    confidence,
+    ...(fact.replacedBy ? { replacedBy: String(fact.replacedBy) } : {}),
+    ...(fact.expiresAt != null ? { expiresAt: fact.expiresAt } : {}),
   };
 }
 
@@ -162,6 +176,8 @@ export function buildSkillIndexEntry(skill, existing = null) {
     name: String(skill.name || slug),
     keywords: keywords.length ? keywords : [normalizeKeyword(slug) || 'skill'],
     context: String(skill.context || existing?.context || desc).trim().slice(0, 400),
+    source: String(skill.source || existing?.source || `Skills/${slug}/SKILL.md`),
+    confidence: String(skill.confidence || existing?.confidence || 'verified'),
     paths: Array.isArray(skill.paths) && skill.paths.length ? skill.paths : (skill.path ? [skill.path] : (existing?.paths ?? [slug])),
     project: String(skill.project || existing?.project || 'Jarvis skills'),
     howToSummary: desc.slice(0, 240),
@@ -179,12 +195,37 @@ export function buildJobIndexEntry(job, existing = null) {
     title,
     keywords,
     context: brief.slice(0, 400),
+    source: String(job.source || existing?.source || 'jobs.json'),
+    confidence: String(job.confidence || existing?.confidence || 'verified'),
     why: title,
     when: job.due != null ? new Date(job.due).toISOString() : 'manual',
     frequency: String(job.repeat || 'once'),
     service: String(job.type || 'researcher'),
     access: job.paused ? 'paused' : 'active',
     accounts: Array.isArray(existing?.accounts) && existing.accounts.length ? existing.accounts : ['local'],
+    runs: Number(job.runs ?? 0),
+    lastRunAt: job.lastRunAt != null ? new Date(job.lastRunAt).toISOString() : null,
+    lastAgentId: job.lastAgentId ?? null,
+    lastError: job.lastError ?? null,
+  };
+}
+
+export function buildCommitmentIndexEntry(commitment, existing = null) {
+  const id = String(commitment.id);
+  const text = String(commitment.text ?? '').trim();
+  const keywords = deriveKeywords(text, commitment.keywords?.length ? commitment.keywords : existing?.keywords, commitment.kind === 'reminder' ? 'reminder' : 'commitment');
+  const defaultConfidence = commitment.status === 'done' && commitment.doneBy === 'model' ? 'inferred' : 'verified';
+  return {
+    kind: 'commitment',
+    id,
+    text,
+    status: String(commitment.status || 'open'),
+    commitmentKind: String(commitment.kind || 'commitment'),
+    due: commitment.due != null ? new Date(commitment.due).toISOString() : null,
+    keywords,
+    context: String(commitment.context || existing?.context || text).trim().slice(0, 400),
+    source: String(commitment.source || existing?.source || 'memory.json'),
+    confidence: String(commitment.confidence || existing?.confidence || defaultConfidence),
   };
 }
 
@@ -296,6 +337,93 @@ export function removeJobFromIndex(id, indexFile = defaultIndexFile()) {
   return true;
 }
 
+export function syncJobsBatchToIndex(jobs = [], indexFile = defaultIndexFile()) {
+  if (!Array.isArray(jobs) || !jobs.length) return [];
+  const { index } = readIndexSync(indexFile);
+  const out = [];
+  for (const job of jobs) {
+    if (!job?.id) continue;
+    const key = `job:${job.id}`;
+    const entry = buildJobIndexEntry(job, index.entries[key] ?? index.entries[`routine:${job.id}`]);
+    delete index.entries[`routine:${job.id}`];
+    index.entries[key] = entry;
+    ensureSubjects(index, entry.keywords);
+    out.push(entry);
+  }
+  if (out.length) writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return out;
+}
+
+export function syncCommitmentToIndex(commitment, indexFile = defaultIndexFile()) {
+  if (!commitment?.id) return null;
+  const { index } = readIndexSync(indexFile);
+  const key = `commitment:${commitment.id}`;
+  const entry = buildCommitmentIndexEntry(commitment, index.entries[key]);
+  index.entries[key] = entry;
+  ensureSubjects(index, entry.keywords);
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return entry;
+}
+
+export function removeCommitmentFromIndex(id, indexFile = defaultIndexFile()) {
+  if (!id) return false;
+  const { index } = readIndexSync(indexFile);
+  const key = `commitment:${id}`;
+  if (!(key in index.entries)) return false;
+  delete index.entries[key];
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return true;
+}
+
+export function syncCommitmentsBatchToIndex(commitments = [], indexFile = defaultIndexFile()) {
+  const { index } = readIndexSync(indexFile);
+  const liveIds = new Set();
+  for (const c of commitments) {
+    if (!c?.id) continue;
+    liveIds.add(String(c.id));
+    const key = `commitment:${c.id}`;
+    const entry = buildCommitmentIndexEntry(c, index.entries[key]);
+    index.entries[key] = entry;
+    ensureSubjects(index, entry.keywords);
+  }
+  for (const k of Object.keys(index.entries)) {
+    if (k.startsWith('commitment:') && !liveIds.has(k.slice(11))) delete index.entries[k];
+  }
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+}
+
+/** Sole canonical index writer helpers delegated to by knowledge.mjs. */
+export function writeIndexOverlay(index, indexFile = defaultIndexFile()) {
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+}
+
+export function upsertIndexEntry(kind, entry, indexFile = defaultIndexFile()) {
+  const { index } = readIndexSync(indexFile);
+  const id = String(entry.id ?? `${kind}:${Date.now()}`);
+  const keywords = (Array.isArray(entry.keywords) ? entry.keywords : []).map(normalizeKeyword).filter(Boolean);
+  const next = {
+    kind,
+    ...entry,
+    id,
+    keywords: keywords.length ? keywords : [kind],
+    source: String(entry.source || 'knowledge-overlay'),
+    confidence: String(entry.confidence || 'verified'),
+  };
+  index.entries[`${kind}:${id}`] = next;
+  ensureSubjects(index, next.keywords);
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return next;
+}
+
+export function removeIndexEntry(kind, id, indexFile = defaultIndexFile()) {
+  const { index } = readIndexSync(indexFile);
+  const key = `${kind}:${id}`;
+  if (!(key in index.entries)) return false;
+  delete index.entries[key];
+  writeJsonAtomicSync(indexFile, { ...emptyIndex(), ...index, version: 1 }, { backup: true });
+  return true;
+}
+
 // ---------- Unconditional full parity reconciliation (no off-switch) ----------
 
 /**
@@ -305,9 +433,20 @@ export function removeJobFromIndex(id, indexFile = defaultIndexFile()) {
  * - Preserves operator subject aliases[].
  * - Writes knowledge-index.json ONLY when drift or missing/corrupt index is detected (0 writes when clean).
  */
-export function ensureIndexParity({ facts = [], skills = [], jobs = [], indexFile = defaultIndexFile(), logLine = null } = {}) {
+export function ensureIndexParity({
+  facts = [],
+  skills = [],
+  jobs = [],
+  commitments = null,
+  workingItems = null,
+  canonEntries = null,
+  codemapPointer = null,
+  indexFile = defaultIndexFile(),
+  logLine = null,
+} = {}) {
   const { index, missingOrCorrupt } = readIndexSync(indexFile);
   const expected = new Map();
+  const managedPrefixes = ['fact:', 'memory:', 'skill:', 'job:', 'routine:'];
 
   for (const f of facts) {
     if (!f?.id) continue;
@@ -323,6 +462,66 @@ export function ensureIndexParity({ facts = [], skills = [], jobs = [], indexFil
     if (!j?.id) continue;
     const key = `job:${j.id}`;
     expected.set(key, buildJobIndexEntry(j, index.entries[key] ?? index.entries[`routine:${j.id}`]));
+  }
+  if (Array.isArray(commitments)) {
+    managedPrefixes.push('commitment:');
+    for (const c of commitments) {
+      if (!c?.id) continue;
+      const key = `commitment:${c.id}`;
+      expected.set(key, buildCommitmentIndexEntry(c, index.entries[key]));
+    }
+  }
+  if (Array.isArray(workingItems)) {
+    managedPrefixes.push('working:');
+    for (const w of workingItems) {
+      if (!w?.id) continue;
+      const key = `working:${w.id}`;
+      expected.set(key, {
+        kind: 'working',
+        id: String(w.id),
+        workingKind: String(w.kind || 'open'),
+        text: String(w.text ?? ''),
+        ref: w.ref ?? null,
+        status: String(w.status || 'open'),
+        keywords: deriveKeywords(w.text, w.keywords?.length ? w.keywords : index.entries[key]?.keywords, 'working'),
+        context: String(w.context || w.text || '').trim().slice(0, 400),
+        source: String(w.source || 'working-set.json'),
+        confidence: String(w.confidence || 'verified'),
+      });
+    }
+  }
+  if (Array.isArray(canonEntries)) {
+    managedPrefixes.push('canon:');
+    for (const ce of canonEntries) {
+      if (!ce?.id) continue;
+      const key = `canon:${ce.id}`;
+      expected.set(key, {
+        kind: 'canon',
+        id: String(ce.id),
+        text: String(ce.text ?? ''),
+        keywords: deriveKeywords(ce.text, ce.keywords?.length ? ce.keywords : index.entries[key]?.keywords, 'canon'),
+        context: String(ce.context || ce.text || '').trim().slice(0, 400),
+        source: String(ce.source || 'canon'),
+        confidence: String(ce.confidence || 'verified'),
+      });
+    }
+  }
+  if (codemapPointer && typeof codemapPointer === 'object') {
+    managedPrefixes.push('codemap:');
+    const id = String(codemapPointer.id || 'repo');
+    const key = `codemap:${id}`;
+    expected.set(key, {
+      kind: 'codemap',
+      id,
+      commit: String(codemapPointer.commit || ''),
+      head: String(codemapPointer.head || ''),
+      stale: Boolean(codemapPointer.stale),
+      dir: String(codemapPointer.dir || ''),
+      keywords: deriveKeywords(`codemap ${codemapPointer.repo || 'jarvis'}`, codemapPointer.keywords, 'codemap'),
+      context: String(codemapPointer.context || `Codemap @${codemapPointer.commit || 'unknown'}`).trim().slice(0, 400),
+      source: String(codemapPointer.source || 'codemap/latest.json'),
+      confidence: codemapPointer.stale ? 'disputed' : 'verified',
+    });
   }
 
   let rebuilt = 0;
@@ -353,7 +552,7 @@ export function ensureIndexParity({ facts = [], skills = [], jobs = [], indexFil
 
   // Prune orphaned entries for managed store prefixes (preserve operator subjects & aliases[]).
   for (const key of Object.keys(index.entries)) {
-    const managed = key.startsWith('fact:') || key.startsWith('memory:') || key.startsWith('skill:') || key.startsWith('job:') || key.startsWith('routine:');
+    const managed = managedPrefixes.some((p) => key.startsWith(p));
     if (managed && !expected.has(key)) {
       delete index.entries[key];
       pruned++;
@@ -386,9 +585,14 @@ export function prepareTurnParity({
   reloadConfig = null,
   reloadMemory = null,
   reloadJobs = null,
+  reloadWorkingSet = null,
   listFacts = () => [],
   listSkills = () => [],
   listJobs = () => [],
+  listCommitments = null,
+  listWorkingItems = null,
+  listCanonEntries = null,
+  getCodemapPointer = null,
   indexFile = defaultIndexFile(),
   logLine = null,
 } = {}) {
@@ -397,12 +601,17 @@ export function prepareTurnParity({
     if (reloadConfig?.()) reloaded.push('settings');
     if (reloadMemory?.()) reloaded.push('memory');
     if (reloadJobs?.()) reloaded.push('jobs');
+    if (reloadWorkingSet?.()) reloaded.push('working-set');
   }
   // Unconditional & unavoidable: index parity ALWAYS runs regardless of autoReload or any setting.
   const parity = ensureIndexParity({
     facts: listFacts(),
     skills: listSkills(),
     jobs: listJobs(),
+    commitments: typeof listCommitments === 'function' ? listCommitments() : null,
+    workingItems: typeof listWorkingItems === 'function' ? listWorkingItems() : null,
+    canonEntries: typeof listCanonEntries === 'function' ? listCanonEntries() : null,
+    codemapPointer: typeof getCodemapPointer === 'function' ? getCodemapPointer() : null,
     indexFile,
     logLine,
   });
@@ -461,10 +670,15 @@ export async function runResync({
   reloadConfig = null,
   reloadMemory = null,
   reloadJobs = null,
+  reloadWorkingSet = null,
   getRecoveryInfo = null,
   listFacts = () => [],
   listSkills = () => [],
   listJobs = () => [],
+  listCommitments = null,
+  listWorkingItems = null,
+  listCanonEntries = null,
+  getCodemapPointer = null,
   clearLiveBlocks = null,
   config = {},
   indexFile = defaultIndexFile(),
@@ -487,6 +701,7 @@ export async function runResync({
   if (reloadConfig?.({ force: true })) reloaded.push('settings.json');
   if (reloadMemory?.({ force: true })) reloaded.push('memory.json');
   if (reloadJobs?.({ force: true })) reloaded.push('jobs.json');
+  if (reloadWorkingSet?.({ force: true })) reloaded.push('working-set.json');
 
   const factsNow = listFacts();
   const skillsNow = listSkills();
@@ -502,6 +717,10 @@ export async function runResync({
     facts: factsNow,
     skills: skillsNow,
     jobs: jobsNow,
+    commitments: typeof listCommitments === 'function' ? listCommitments() : null,
+    workingItems: typeof listWorkingItems === 'function' ? listWorkingItems() : null,
+    canonEntries: typeof listCanonEntries === 'function' ? listCanonEntries() : null,
+    codemapPointer: typeof getCodemapPointer === 'function' ? getCodemapPointer() : null,
     indexFile,
     logLine,
   });

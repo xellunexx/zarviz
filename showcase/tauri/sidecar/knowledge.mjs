@@ -4,7 +4,8 @@
 // canonical store selection first; keyword cards are appended after it and deduplicated.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DIR, readJson, selectFacts, writeJson } from './store.mjs';
+import { DIR, readJson, selectFacts } from './store.mjs';
+import { removeIndexEntry, upsertIndexEntry, writeIndexOverlay } from './memunify.mjs';
 
 export const KNOWLEDGE_FILE = path.join(DIR, 'knowledge-index.json');
 export const ACTIVE_WINDOW_MS = 30 * 60_000;
@@ -95,22 +96,16 @@ export function loadKnowledgeIndex(file = KNOWLEDGE_FILE) {
   return j?.version === 1 && j.subjects && j.entries ? j : emptyKnowledgeIndex();
 }
 export async function saveKnowledgeIndex(index, file = KNOWLEDGE_FILE) {
-  await writeJson(file, { ...emptyKnowledgeIndex(), ...index, version: 1 }, { backup: true });
+  writeIndexOverlay({ ...emptyKnowledgeIndex(), ...index, version: 1 }, file);
 }
 export async function upsertKnowledgeEntry(kind, entry, file = KNOWLEDGE_FILE) {
   validateEntry(kind, entry);
-  const index = loadKnowledgeIndex(file);
   const id = String(entry.id ?? `${kind}:${Date.now()}`);
   const keywords = entry.keywords.map(normalizeKeywordText).filter(Boolean);
-  index.entries[`${kind}:${id}`] = { kind, ...entry, id, keywords };
-  for (const k of keywords) index.subjects[k] ??= { label: k, aliases: [k] };
-  await saveKnowledgeIndex(index, file);
-  return index.entries[`${kind}:${id}`];
+  return upsertIndexEntry(kind, { ...entry, id, keywords }, file);
 }
 export async function removeKnowledgeEntry(kind, id, file = KNOWLEDGE_FILE) {
-  const index = loadKnowledgeIndex(file);
-  delete index.entries[`${kind}:${id}`];
-  await saveKnowledgeIndex(index, file);
+  removeIndexEntry(kind, id, file);
 }
 
 const entryHit = (entry, active) => (entry.keywords ?? []).some((k) => active.includes(k));

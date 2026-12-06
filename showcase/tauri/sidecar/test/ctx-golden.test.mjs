@@ -198,24 +198,95 @@ run('T06', () => {
 });
 
 run('T10', () => {
-  const sidekickSrc = fs.readFileSync(path.join(sidecarDir, 'sidekick.mjs'), 'utf8');
-  const panelSrc = fs.readFileSync(path.join(repoRoot, 'showcase', 'panel', 'panel.js'), 'utf8');
-  assert.match(sidekickSrc, /ctxLayers:\s*'off'/, 'T10: sidekick DEFAULTS must keep ctxLayers default off');
-  assert.match(sidekickSrc, /ctxLayers:\s*config\.ctxLayers\s*===\s*'on'/, 'T10: panel() state must expose ctxLayers boolean');
-  assert.match(sidekickSrc, /id\s*===\s*'ctxlayers'/, 'T10: sidekick must handle ctxlayers toggle action');
-  assert.match(sidekickSrc, /hydrateFactsFromKnowledge/, 'T10: livePrompt must hydrate legacy facts when ctxLayers is on');
-  assert.match(panelSrc, /act\('ctxlayers'\)/, 'T10: panel.js must expose Context layers toggle wired to ctxlayers');
-  // Verify off path produces byte-identical legacy composition (no Core memory block).
+  // F3: Behavioral assertions only (zero source-text regex matching):
+  // 1. Spawn real sidekick.mjs with isolated home, open panel, assert ctxLayers starts off, toggle ctxlayers
+  //    through the public settings/menu path (off -> on -> off), and assert panel state + settings.json update.
+  // 2. Verify prompt assembly behaviorally when ctxLayers is on (Identity + Rules pinned in Core, legacy hydrated)
+  //    vs off (byte-identical legacy path without Core memory).
+  const sidekickPath = path.join(sidecarDir, 'sidekick.mjs');
   const out = runIsolated(`
     import assert from 'node:assert/strict';
+    import { spawn } from 'node:child_process';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { createInterface } from 'node:readline';
+    import { assembleCore, markIdentityFacts } from ${JSON.stringify(modUrl('ctxlayers.mjs'))};
     import { assembleKnowledge } from ${JSON.stringify(modUrl('knowledge.mjs'))};
-    const facts = [{ id: 'f1', text: 'Call him Xel, never sir.', createdAt: 1 }, { id: 'f2', text: 'Always verify outputs.', memoryType: 'rule', createdAt: 2 }];
-    const offA = assembleKnowledge({ text: 'hello', facts, skills: [], jobs: [] });
-    const offB = assembleKnowledge({ text: 'hello', facts, skills: [], jobs: [] });
+    import * as store from ${JSON.stringify(modUrl('store.mjs'))};
+
+    const dataDir = store.DIR;
+    fs.mkdirSync(dataDir, { recursive: true });
+    const settingsFile = path.join(dataDir, 'settings.json');
+    fs.writeFileSync(settingsFile, JSON.stringify({ onboarded: true, setupVersion: 2, introDone: true }), 'utf8');
+
+    const child = spawn(process.execPath, [${JSON.stringify(sidekickPath)}], {
+      cwd: ${JSON.stringify(sidecarDir)},
+      env: { ...process.env, JARVIS_NO_UPDATE_CHECK: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const panelStates = [];
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      try {
+        const msg = JSON.parse(line);
+        if (msg?.type === 'panel' && msg?.msg?.kind === 'state' && msg.msg.state) {
+          panelStates.push(msg.msg.state);
+        }
+      } catch {}
+    });
+
+    const send = (obj) => child.stdin.write(JSON.stringify(obj) + '\\n');
+    const waitFor = async (pred, label, timeoutMs = 12000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error('T10 timeout waiting for ' + label + ' (states=' + panelStates.length + ')');
+    };
+
+    try {
+      send({ type: 'panel_open' });
+      await waitFor(() => panelStates.length >= 1, 'initial panel state');
+      assert.equal(panelStates.at(-1).ctxLayers, false, 'T10: ctxLayers defaults to false in panel state');
+
+      const n1 = panelStates.length;
+      send({ type: 'menu', id: 'ctxlayers' });
+      await waitFor(() => panelStates.length > n1 && panelStates.at(-1).ctxLayers === true, 'ctxLayers toggle on');
+      assert.equal(panelStates.at(-1).ctxLayers, true, 'T10: panel state reflects ctxLayers on after public toggle');
+      await waitFor(() => {
+        try { return JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ctxLayers === 'on'; } catch { return false; }
+      }, 'settings.json ctxLayers=on');
+
+      const n2 = panelStates.length;
+      send({ type: 'menu', id: 'ctxlayers' });
+      await waitFor(() => panelStates.length > n2 && panelStates.at(-1).ctxLayers === false, 'ctxLayers toggle off');
+      assert.equal(panelStates.at(-1).ctxLayers, false, 'T10: panel state reflects ctxLayers off after second toggle');
+      await waitFor(() => {
+        try { return JSON.parse(fs.readFileSync(settingsFile, 'utf8')).ctxLayers === 'off'; } catch { return false; }
+      }, 'settings.json ctxLayers=off');
+    } finally {
+      try { child.kill(); } catch {}
+    }
+
+    // Behavioral prompt comparison: on vs off with legacy hydration.
+    const legacyFacts = [
+      { id: 'f1', text: 'Call him Xel, never sir.', createdAt: 1 },
+      { id: 'f2', text: 'Always verify outputs.', createdAt: 2 },
+    ];
+    const entries = { 'fact:f2': { kind: 'fact', id: 'f2', memoryType: 'rule', keywords: ['verify'], context: 'Always verify' } };
+    const hydrated = markIdentityFacts(store.hydrateFactsFromKnowledge(legacyFacts, entries));
+    const coreOn = assembleCore({ facts: hydrated, commitments: [] });
+    assert.ok(coreOn.text.includes('Call him Xel, never sir.'), 'T10: ctxLayers on pins identity in Core');
+    assert.ok(coreOn.text.includes('Always verify outputs.'), 'T10: ctxLayers on hydrates legacy rule into Core');
+
+    const offA = assembleKnowledge({ text: 'hello', facts: legacyFacts, skills: [], jobs: [] });
+    const offB = assembleKnowledge({ text: 'hello', facts: legacyFacts, skills: [], jobs: [] });
     assert.equal(offA.text, offB.text, 'T10: ctxLayers off path is deterministic and byte-identical');
     assert.ok(!offA.text.includes('Core memory (always current):'), 'T10: ctxLayers off path omits Core memory');
     console.log('T10_OK');
   `);
   assert.ok(out.includes('T10_OK'));
-  console.log('T10 pass: ctxLayers toggle wired in sidekick and panel with default off and byte-identical off path');
+  console.log('T10 pass: behavioral ctxLayers toggle via sidekick panel state, settings persistence, and on/off prompt check');
 });

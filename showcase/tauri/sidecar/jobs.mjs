@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { AGENT_TYPES, RETURNS } from './agents.mjs';
-import { isAutoReloadEnabled, removeJobFromIndex, stampChanged, statStamp, syncJobToIndex } from './memunify.mjs';
+import { isAutoReloadEnabled, removeJobFromIndex, stampChanged, statStamp, syncJobsBatchToIndex, syncJobToIndex } from './memunify.mjs';
 import { DIR, nextOccurrence, parseDue, parseRepeat, readJson, repeatLabel, writeJson } from './store.mjs';
 
 const FILE = path.join(DIR, 'jobs.json');
@@ -142,6 +142,7 @@ export async function takeDueJobs(now = Date.now()) {
     j.due = r ? nextOccurrence(r.rule, j.repeatFrom ?? j.due, now) : null;
   }
   await save();
+  syncJobsBatchToIndex(due);
   return fired;
 }
 
@@ -153,6 +154,7 @@ export async function markRun(id, { agentId = null, error = null } = {}, now = D
   if (agentId) j.lastAgentId = agentId;
   j.lastError = error ? String(error).slice(0, 200) : null;
   await save();
+  syncJobToIndex(j);
   return copy(j);
 }
 
