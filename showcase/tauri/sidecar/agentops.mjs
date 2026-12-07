@@ -423,6 +423,8 @@ export function appendBriefLedger(entry, { ledgerPath = defaultBriefLedgerFile()
     normSha256: String(entry.normSha256 || entry.sha256 || ''),
     briefPath: String(entry.briefPath || ''),
     filedPath: String(entry.filedPath || ''),
+    ...(entry.delivery ? { delivery: String(entry.delivery) } : {}),
+    ...(entry.promptFile ? { promptFile: String(entry.promptFile) } : {}),
     agent: String(entry.agent || ''),
     issue: String(entry.issue || ''),
     turn: entry.turn ?? null,
@@ -622,8 +624,207 @@ export function isProtectedBriefPath(targetPath, { cwd = process.cwd(), desktopD
   return sameOrInsidePath(resolved, nodePath.join(desktop, 'PROMPTS'));
 }
 
+const SIMPLE_READ_ONLY_VERBS = new Set([
+  'select-string',
+  'get-content',
+  'get-childitem',
+  'get-item',
+  'test-path',
+  'findstr',
+  'type',
+  'dir',
+  'where',
+]);
+const SAFE_GIT_READ_SUBCOMMANDS = new Set([
+  'status',
+  'log',
+  'show',
+  'diff',
+  'blame',
+  'rev-parse',
+  'ls-files',
+  // 'grep' removed: git grep -O<cmd> / --open-files-in-pager runs a program (rg covers searching).
+]);
+
+// run_command runs in cmd.exe: only double quotes quote there. Single quotes and \" are literal characters,
+// so a > | & inside '...' is live in cmd and must count as unquoted (Jarvis review of T3, 2026-12-07).
+function hasUnquotedRedirection(raw) {
+  let inDq = false;
+  for (const ch of raw) {
+    if (ch === '"') { inDq = !inDq; continue; }
+    if (!inDq && (ch === '>' || ch === '<')) return true;
+  }
+  return false;
+}
+
+function splitUnquotedSegments(raw) {
+  const segments = [];
+  let tokens = [];
+  let cur = '';
+  let inToken = false;
+  let curQuoted = false;
+  let quote = null;
+
+  const pushToken = () => {
+    if (!inToken) return;
+    tokens.push({ value: cur, quoted: curQuoted });
+    cur = '';
+    inToken = false;
+    curQuoted = false;
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (!tokens.length) return false;
+    segments.push(tokens);
+    tokens = [];
+    return true;
+  };
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"') {
+      quote = ch;
+      inToken = true;
+      curQuoted = true;
+      continue;
+    }
+    // Parens and braces (subexpressions, scriptblocks, delay-bind -Path { ... }) are never read-only.
+    if (ch === '(' || ch === ')' || ch === '{' || ch === '}') return null;
+    if (ch === ';') {
+      if (!pushSegment()) return null;
+      continue;
+    }
+    if (ch === '|') {
+      if (raw[i + 1] === '|') i++;
+      if (!pushSegment()) return null;
+      continue;
+    }
+    if (ch === '&') {
+      if (raw[i + 1] === '&') {
+        i++;
+        if (!pushSegment()) return null;
+        continue;
+      }
+      return null;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (quote !== null) return null;
+  if (!pushSegment()) return null;
+  return segments;
+}
+
+function isAllowedReadOnlySegment(tokens) {
+  if (!Array.isArray(tokens) || !tokens.length) return false;
+  const first = tokens[0];
+  if (first.quoted) return false;
+  const verb = first.value.toLowerCase().replace(/\.exe$/i, '');
+  if (!verb) return false;
+
+  // A quoted flag is still a flag to the program (PowerShell strips the quotes): judge flags with quotes removed.
+  const flagOf = (t) => String(t.value).replace(/^['"]+/, '').toLowerCase();
+
+  if (verb === 'rg') {
+    for (let i = 1; i < tokens.length; i++) {
+      if (flagOf(tokens[i]).startsWith('--pre')) return false;
+    }
+    return true;
+  }
+
+  if (SIMPLE_READ_ONLY_VERBS.has(verb)) {
+    return true;
+  }
+
+  if (verb === 'node') {
+    if (tokens.length === 2 && !tokens[1].quoted && (tokens[1].value === '--version' || tokens[1].value === '-v')) {
+      return true;
+    }
+    if (
+      tokens.length === 3
+      && !tokens[1].quoted
+      && tokens[1].value === '--check'
+      && tokens[2].value
+      && !tokens[2].value.startsWith('-')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (verb === 'git') {
+    let idx = 1;
+    while (idx < tokens.length) {
+      const t = tokens[idx];
+      const v = t.value;
+      if (!t.quoted && (v === '--no-pager' || v === '--paginate' || v === '-P' || v === '--bare')) {
+        idx++;
+        continue;
+      }
+      if (!t.quoted && v === '-C') {
+        if (idx + 1 >= tokens.length || !tokens[idx + 1].value) return false;
+        idx += 2;
+        continue;
+      }
+      if (flagOf(t).startsWith('-')) return false;
+      break;
+    }
+    if (idx >= tokens.length) return false;
+    const sub = tokens[idx].value.toLowerCase();
+    const rest = tokens.slice(idx + 1);
+    if (sub === 'branch') {
+      return rest.length === 1 && !rest[0].quoted && rest[0].value === '--show-current';
+    }
+    if (!SAFE_GIT_READ_SUBCOMMANDS.has(sub)) return false;
+    // git accepts unique prefixes of long options: --ou... = --output (writes a file); --ext... runs an external diff.
+    for (const arg of rest) {
+      const f = flagOf(arg);
+      if (f.startsWith('--ou') || f.startsWith('--ext')) return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * R-READ (T3): Fail-closed read-only command proof for delegation LAW gates.
+ * Returns true ONLY when every unquoted segment uses a closed allowlisted read-only verb/form,
+ * with zero redirections, zero encoded/-File payloads, zero backticks, and zero $(...) subexpressions.
+ */
+export function isProvenReadOnlyCommand(command, { cwd = process.cwd(), readFileSync = fs.readFileSync } = {}) {
+  const raw = String(command ?? '');
+  if (!raw.trim()) return false;
+  if (/[\r\n]/.test(raw)) return false;
+  if (raw.includes('`') || raw.includes('$(') || raw.includes('${')) return false;
+  // cmd.exe escapes and expansions (^ flips quoting, %VAR% / !VAR! expand before parsing) are never proven read-only.
+  if (/[\^%!]/.test(raw)) return false;
+  if (hasUnquotedRedirection(raw)) return false;
+  if (new RegExp(PS_FILE_ARG_RE.source, 'i').test(raw)) return false;
+
+  const { hadEncoded, malformedEncoded, unreadableFilePaths } = decodeCommandPayloadTexts(raw, { cwd, readFileSync });
+  if (hadEncoded || malformedEncoded || unreadableFilePaths.length > 0) return false;
+
+  const segments = splitUnquotedSegments(raw);
+  if (!segments || !segments.length) return false;
+  for (const seg of segments) {
+    if (!isAllowedReadOnlySegment(seg)) return false;
+  }
+  return true;
+}
+
 /** Detects direct, encoded, or -File-script clipboard writes in run_command. */
 export function isClipboardWriteCommand(command, { cwd = process.cwd(), readFileSync = fs.readFileSync } = {}) {
+  if (isProvenReadOnlyCommand(command, { cwd, readFileSync })) return false;
   const { texts } = decodeCommandPayloadTexts(command, { cwd, readFileSync });
   return texts.some((t) => CLIPBOARD_WRITE_RE.test(t));
 }
@@ -640,6 +841,7 @@ function hasFileRedirection(text) {
  * folders that happen to be named prompts stay writable.
  */
 export function isProtectedFileWriteCommand(command, { cwd = process.cwd(), readFileSync = fs.readFileSync, activeIntents = [], desktopDir = '' } = {}) {
+  if (isProvenReadOnlyCommand(command, { cwd, readFileSync })) return false;
   const delegationActive = Array.isArray(activeIntents) && activeIntents.includes('delegation_prompt');
   const { texts, malformedEncoded, unreadableFilePaths } = decodeCommandPayloadTexts(command, { cwd, readFileSync });
   const normalizedTexts = texts.map((t) => normalizeCommandText(t));
@@ -865,6 +1067,7 @@ export function shipBrief({
   agent,
   issue,
   turn = 1,
+  delivery = 'clipboard',
   checkerPath = process.env.JARVIS_BRIEF_CHECKER || DEFAULT_BRIEF_CHECKER,
   desktopDir = '',
   ledgerPath = defaultBriefLedgerFile(),
@@ -873,6 +1076,10 @@ export function shipBrief({
   execFn = execFileSync,
   now = new Date(),
 } = {}) {
+  const deliveryMode = String(delivery ?? 'clipboard').trim().toLowerCase();
+  if (deliveryMode !== 'clipboard' && deliveryMode !== 'prompt-file') {
+    throw new Error(`Blocked by AgentOps LAW gate: unsupported shipBrief delivery "${delivery}" (expected "clipboard" or "prompt-file").`);
+  }
   if (!briefPath || !fs.existsSync(briefPath)) {
     throw new Error(`Blocked by AgentOps LAW gate: brief file not found: ${briefPath || '(empty)'}`);
   }
@@ -888,13 +1095,15 @@ export function shipBrief({
   }
   const workerText = check.workerText;
 
-  const writer = typeof copyToClipboard === 'function' ? copyToClipboard : (t) => defaultCopyClipboard(t, execFn);
-  const reader = typeof readClipboard === 'function' ? readClipboard : () => defaultReadClipboard(execFn);
-  writer(workerText);
-  const roundTrip = String(reader() ?? '');
-  const roundTripEqual = roundTrip.replace(/\r\n/g, '\n') === workerText.replace(/\r\n/g, '\n');
-  if (!roundTripEqual) {
-    throw new Error('Blocked by AgentOps LAW gate: clipboard UTF-8 round-trip verification failed (ROUNDTRIP_EQUAL=False).');
+  if (deliveryMode === 'clipboard') {
+    const writer = typeof copyToClipboard === 'function' ? copyToClipboard : (t) => defaultCopyClipboard(t, execFn);
+    const reader = typeof readClipboard === 'function' ? readClipboard : () => defaultReadClipboard(execFn);
+    writer(workerText);
+    const roundTrip = String(reader() ?? '');
+    const roundTripEqual = roundTrip.replace(/\r\n/g, '\n') === workerText.replace(/\r\n/g, '\n');
+    if (!roundTripEqual) {
+      throw new Error('Blocked by AgentOps LAW gate: clipboard UTF-8 round-trip verification failed (ROUNDTRIP_EQUAL=False).');
+    }
   }
 
   const desktop = resolveDesktopDir({ desktopDir, execFn });
@@ -906,16 +1115,31 @@ export function shipBrief({
 
   const sha256 = briefSha256(workerText);
   const normSha256 = briefNormSha256(workerText);
+  const isPromptFile = deliveryMode === 'prompt-file';
+  const promptFile = isPromptFile ? check.workerPath : undefined;
   appendBriefLedger({
     sha256,
     normSha256,
     briefPath: nodePath.resolve(briefPath),
     filedPath,
+    ...(isPromptFile ? { delivery: 'prompt-file', promptFile } : {}),
     agent: safeAgent,
     issue: safeIssue,
     turn: turnNum,
     ts: now.toISOString(),
   }, { ledgerPath });
+
+  if (isPromptFile) {
+    return {
+      ok: true,
+      delivery: 'prompt-file',
+      promptFile,
+      sha256,
+      workerPath: check.workerPath,
+      filedPath,
+      chars: workerText.length,
+    };
+  }
 
   return {
     ok: true,
