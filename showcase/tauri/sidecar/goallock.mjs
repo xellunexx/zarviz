@@ -51,6 +51,16 @@ export const CARD_KINDS = Object.freeze([
 ]);
 const CARD_KIND_SET = new Set(CARD_KINDS);
 
+// Additive T4 observation events (never mutate card-only or FSM state via recordEvent).
+export const SWEEP_OBSERVATION_EVENTS = Object.freeze([
+  'sweep.recorded',
+  'sweep.missed',
+  'turn.adopted',
+  'turn.unadopted',
+  'turn.collision',
+]);
+const SWEEP_OBSERVATION_SET = new Set(SWEEP_OBSERVATION_EVENTS);
+
 // Non-card transitions held as data (v2 State machine). Card-only states (oracle_locked,
 // closed, abandoned, paused) and oracle.changed are never reachable through transition().
 export const TRANSITIONS = Object.freeze({
@@ -222,6 +232,13 @@ function initialJobState(ev) {
       cardId: null,
       operatorTrusted: false,
     },
+    activeTurn: null,
+    latestSweep: null,
+    lastMissedSweep: null,
+    latestUnadopted: null,
+    autoDispatchHalted: false,
+    autoDispatchHaltReason: null,
+    collision: null,
     quarantinedCount: 0,
     corrupt: false,
     corruptStatus: null,
@@ -294,6 +311,65 @@ function applyJournalEvent(state, ev) {
     state.acceptance.lastExitCode = d.exitCode ?? 1;
     state.acceptance.matchedExpected = false;
     if (d.toState && STATE_SET.has(d.toState)) state.state = d.toState;
+    return state;
+  }
+  if (ev.type === 'turn.dispatched') {
+    state.activeTurn = {
+      turnId: d.turnId ?? null,
+      origin: d.origin ?? null,
+      laneDir: d.laneDir ?? null,
+      runDir: d.runDir ?? null,
+      pid: Number.isInteger(Number(d.pid)) && Number(d.pid) > 0 ? Number(d.pid) : null,
+      pidStartMs: Number.isFinite(d.pidStartMs) ? d.pidStartMs : null,
+      pidStartTicks: d.pidStartTicks ?? null,
+      startedAt: Number.isFinite(d.dispatchedAt) ? d.dispatchedAt : ev.at,
+      adopted: false,
+      adoptedAt: null,
+      nativeSessionId: null,
+      unadopted: false,
+    };
+    if (d.toState && STATE_SET.has(d.toState)) state.state = d.toState;
+    return state;
+  }
+  if (ev.type === 'turn.adopted') {
+    state.activeTurn = {
+      ...(state.activeTurn ?? {}),
+      turnId: d.turnId ?? state.activeTurn?.turnId ?? null,
+      laneDir: d.laneDir ?? state.activeTurn?.laneDir ?? null,
+      adopted: true,
+      adoptedAt: ev.at,
+      nativeSessionId: d.nativeSessionId ?? d.native ?? state.activeTurn?.nativeSessionId ?? null,
+      unadopted: false,
+    };
+    if (d.toState && STATE_SET.has(d.toState)) state.state = d.toState;
+    return state;
+  }
+  if (ev.type === 'turn.unadopted') {
+    if (state.activeTurn) state.activeTurn.unadopted = true;
+    state.latestUnadopted = { turnId: d.turnId ?? state.activeTurn?.turnId ?? null, reason: d.reason ?? 'unadopted', at: ev.at };
+    return state;
+  }
+  if (ev.type === 'turn.collision') {
+    state.autoDispatchHalted = true;
+    state.autoDispatchHaltReason = 'turn.collision';
+    state.collision = {
+      turnId: d.turnId ?? state.activeTurn?.turnId ?? null,
+      lanes: Array.isArray(d.lanes) ? d.lanes.slice() : [],
+      at: ev.at,
+    };
+    return state;
+  }
+  if (ev.type === 'sweep.recorded') {
+    state.latestSweep = d.row && typeof d.row === 'object' ? { ...d.row } : null;
+    return state;
+  }
+  if (ev.type === 'sweep.missed') {
+    state.lastMissedSweep = {
+      missedCount: Number(d.missedCount) || 0,
+      fromAt: d.fromAt ?? null,
+      toAt: d.toAt ?? ev.at,
+      at: ev.at,
+    };
     return state;
   }
   if (d.toState && STATE_SET.has(d.toState)) {
@@ -713,12 +789,25 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
     throw new Error(`Unhandled card kind "${card.kind}".`);
   }
 
+  function recordEvent(jobId, { type, actor = 'jarvis', data = {} } = {}) {
+    const job = requireLiveJob(jobId);
+    if (!SWEEP_OBSERVATION_SET.has(type)) {
+      throw new Error(`recordEvent only allows sweep/R-ID observation events, got "${type}".`);
+    }
+    if (data && typeof data === 'object' && 'toState' in data) {
+      throw new Error('recordEvent cannot supply toState; use transition() or card resolution.');
+    }
+    const next = appendEvent(job.id, { type, actor, data: data && typeof data === 'object' ? data : {} });
+    return cloneState(next);
+  }
+
   return {
     dataDir: rootDir,
     createJob,
     getJob: (jobId) => cloneState(jobs.get(String(jobId ?? '')) ?? null),
     listJobs: () => [...jobs.values()].map(cloneState),
     transition,
+    recordEvent,
     issueCard,
     resolveCard,
     hasPendingCard,

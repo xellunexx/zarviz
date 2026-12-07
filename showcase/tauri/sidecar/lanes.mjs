@@ -194,7 +194,7 @@ export function createLanes({
   ledger, agentsManager = null, agentsDir = null, enabled = () => true, now = () => Date.now(), log = () => {}, userName = 'the user',
   home = os.homedir(), runsDir = path.join(home, 'agentops', 'runs'), extraRunsDirs = [], sessionsDir = path.join(home, '.claude', 'sessions'),
   isPidAlive = defaultIsPidAlive, processStarts = systemStarts, platform = process.platform, probes = {}, cycleBudgetMs = CYCLE_BUDGET_MS,
-  noTouch = null, onDeadLaneNotification = null, onStaleBriefAlert = null, onDelivered = null, statSync = fs.statSync, readFileSync = fs.readFileSync,
+  noTouch = null, onDeadLaneNotification = null, onStaleBriefAlert = null, onDelivered = null, goalLockSweep = null, statSync = fs.statSync, readFileSync = fs.readFileSync,
 } = {}) {
   const agentopsScanDirs = [...new Set([runsDir, ...(Array.isArray(extraRunsDirs) ? extraRunsDirs : [])].filter((d) => typeof d === 'string' && d.trim()))];
   const reportedDeadLanes = new Set();
@@ -568,6 +568,26 @@ export function createLanes({
         }
       }
       c.staleBriefAlerts = staleBriefAlerts;
+      // Goal Lock T4 hook: hand each reconciled lane owned by a Goal Lock job to goalLockSweep.onLaneEvent().
+      if (goalLockSweep && typeof goalLockSweep.onLaneEvent === 'function' && typeof goalLockSweep.ownsLane === 'function') {
+        const afterGl = read();
+        for (const l of Object.values(afterGl?.lanes ?? {})) {
+          let owned = false;
+          try { owned = !!goalLockSweep.ownsLane(l); } catch { owned = false; }
+          if (!owned) continue;
+          try {
+            goalLockSweep.onLaneEvent({
+              source: 'lanes.reconcile',
+              laneId: l.id,
+              laneDir: l.where?.dir ?? null,
+              state: l.state,
+              ended: !!l.ended,
+              pid: l.process?.pid ?? null,
+              lane: l,
+            });
+          } catch {}
+        }
+      }
     } else { c.failed = SOURCES.length; c.errors.push('the record could not be read'); }
     lastCycleAt = now();
     const staleBriefAlertsOut = Array.isArray(c.staleBriefAlerts) ? c.staleBriefAlerts : [];
