@@ -55,6 +55,7 @@ import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setV
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { cancelPendingAsks } from './goallock-confirm.mjs';
 import { createGoalLock } from './goallock.mjs';
+import { pruneAcceptOrphans } from './goallock-accept.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -934,6 +935,7 @@ const agentOps = createEmbeddedAgentOps({
 // Goal Lock (pending-job design T1): job journal + trusted single-use cards under ~/Jarvis/Data/goallock. Wired here so
 // the goal_lock tool can raise its cards and tools.mjs's click lock sees a waiting card. A broken store leaves it off.
 let goalLock = null;
+try { pruneAcceptOrphans(); } catch {} // acceptance worktrees left by a crash (goallock-accept.mjs)
 try { goalLock = createGoalLock({ dataDir: DATA_DIR }); } catch (e) { const error = String(e?.message ?? e); setTimeout(() => logLine('goallock_off', { error }), 0); } // logLine is defined further down
 
 // Unified running-agents monitor & notification lane: tracks internal Jarvis agents + embedded AgentOps runs

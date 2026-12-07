@@ -12,7 +12,9 @@ const goalLock = createGoalLock({ dataDir: tmp });
 const asks = [];
 let reply = null; // what the fake bubble answers next
 const ask = async (opts) => { asks.push(opts); return reply; };
-const { tools } = createTools({ allowActions: () => true, ui: () => {}, ask, openUrl: () => {}, onCommitments: () => {}, userName: 'Xel', goalLock, workdir: tmp, fileDir: tmp, readOnly: [] });
+let actionsOn = true;
+const toolOpts = { allowActions: () => actionsOn, ui: () => {}, ask, openUrl: () => {}, onCommitments: () => {}, userName: 'Xel', goalLock, workdir: tmp, fileDir: () => tmp, readOnly: () => [], selfDirs: () => [], allowSelfEdit: () => false };
+const { tools } = createTools(toolOpts);
 const tool = (name) => tools.find((t) => t.name === name);
 const goal = tool('goal_lock');
 assert.ok(goal, 'goal_lock tool is registered');
@@ -56,6 +58,51 @@ await assert.rejects(() => goal.execute({ action: 'card', job_id: jobId, kind: '
 // 5. Missing goal fields are refused before any job is made.
 await assert.rejects(() => goal.execute({ action: 'start', goal_sentence: 'x' }, {}), /needs command, expected, cwd, target_type/);
 assert.equal(goalLock.listJobs().length, 2);
+
+// ---- Closeout (design P7, Xel D1-D4): only a measured pass raises the closeout card; only a click closes. ----
+const node = JSON.stringify(process.execPath);
+const proof = (expected) => ({ goal_sentence: `Proof ${expected}`, command: `${node} -e "console.log('hello world')"`, expected, cwd: tmp, target_type: 'non-git' });
+const lockJob = async (p) => { reply = { text: 'confirm', trusted: true }; await goal.execute({ action: 'start', ...p }, {}); return goalLock.listJobs().find((j) => j.goal?.oracle?.goalSentence === p.goal_sentence).id; };
+
+// 6. Verify on a job whose goal is not locked is refused; with actions off it is refused.
+await assert.rejects(() => goal.execute({ action: 'verify', job_id: second.id }, {}), /no locked goal/);
+const okJob = await lockJob(proof('hello world'));
+actionsOn = false;
+await assert.rejects(() => goal.execute({ action: 'verify', job_id: okJob }, {}));
+actionsOn = true;
+
+// 7. Pass: the closeout card is raised by code; an untrusted answer closes nothing.
+reply = { text: 'confirm', trusted: false };
+const asksBefore = asks.length;
+const v1 = await goal.execute({ action: 'verify', job_id: okJob }, {});
+assert.match(v1, /Proof PASSED/);
+assert.match(asks.at(-1).placeholder, /Close the job\?/, 'the closeout card was raised');
+assert.equal(asks.length, asksBefore + 1);
+assert.match(v1, /still waiting/);
+assert.equal(goalLock.getJob(okJob).state, 'awaiting_closeout_card');
+assert.equal(goalLock.getJob(okJob).acceptance.passedForOracleSha, goalLock.getJob(okJob).goal.oracle.sha256);
+
+// 8. Restart (nonces are memory-only): a fresh store + tools re-issue the closeout card on show; Xel's click closes.
+const goalLock2 = createGoalLock({ dataDir: tmp });
+assert.equal(goalLock2.hasPendingCard(), false, 'card nonces do not survive a restart');
+const tools2 = createTools({ ...toolOpts, goalLock: goalLock2 }).tools;
+const goal2 = tools2.find((t) => t.name === 'goal_lock');
+assert.match(await goal2.execute({ action: 'status' }, {}), new RegExp(`${okJob}: awaiting_closeout_card`));
+reply = { text: 'confirm', trusted: true };
+assert.match(await goal2.execute({ action: 'show' }, {}), /Xel clicked "Close the job"/);
+assert.equal(goalLock2.getJob(okJob).state, 'closed', 'only the trusted click closed the job');
+await assert.rejects(() => goal2.execute({ action: 'verify', job_id: okJob }, {}), /closed/);
+
+// 9. Fail: no card, the job stays open with the reason; verify can run again after more work.
+const badJob = await lockJob(proof('goodbye'));
+const pending = asks.length;
+const v2 = await goal.execute({ action: 'verify', job_id: badJob }, {});
+assert.match(v2, /Proof FAILED[\s\S]*expected text was not in the output[\s\S]*hello world[\s\S]*Do not tell Xel it is done/);
+assert.equal(asks.length, pending, 'no card on a failed proof');
+assert.equal(goalLock.getJob(badJob).state, 'waiting_operator_notice');
+// (the first store still holds step 7's card for okJob: step 8 closed it through the "restarted" store)
+assert.doesNotMatch(await goal.execute({ action: 'status' }, {}), new RegExp(`closeout for ${badJob}`), 'no closeout card for the failed job');
+assert.match(await goal.execute({ action: 'verify', job_id: badJob }, {}), /Proof FAILED/, 'verify runs again from waiting');
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('goallock-card-wire ok');

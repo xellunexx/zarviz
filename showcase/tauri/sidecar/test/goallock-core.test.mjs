@@ -453,8 +453,9 @@ function driveToAwaitingCloseout(gl, jobId, oracle = SAMPLE_ORACLE) {
   if (goalTool) {
     assert.equal(goalTool.name, 'goal_lock', 'the only Goal Lock tool is goal_lock');
     const shape = goalTool.parameters.shape;
-    assert.deepEqual([...shape.action.options].sort(), ['show', 'start', 'status'], 'goal_lock can only start, show and status');
-    for (const k of ['kind', 'job_id', 'choice', 'nonce', 'card_id', 'trusted']) assert.equal(k in shape, false, `goal_lock takes no ${k}`);
+    // verify added 2026-12-07 (Xel D4): it runs the locked proof; only a measured pass raises the closeout card.
+    assert.deepEqual([...shape.action.options].sort(), ['show', 'start', 'status', 'verify'], 'goal_lock can only start, verify, show and status');
+    for (const k of ['kind', 'choice', 'nonce', 'card_id', 'trusted', 'passed', 'result']) assert.equal(k in shape, false, `goal_lock takes no ${k}`);
   }
 
   const actTool = tools.find((t) => t.name === 'act_in_app');

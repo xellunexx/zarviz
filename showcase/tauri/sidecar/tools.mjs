@@ -29,6 +29,7 @@ import { routeCapture } from './memunify.mjs';
 import { closeByRef, recordAgentLaunch, syncPlanSteps } from './workingset.mjs';
 import { dataPaths } from './datadir.mjs';
 import { confirmOutcomeError, resolveConfirm } from './goallock-confirm.mjs';
+import { runAcceptance } from './goallock-accept.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -525,6 +526,42 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       ? `${userName} clicked "${label}". Job ${next.id} is now ${next.state}.`
       : `${userName} declined the ${label} card. Job ${next.id} stays ${next.state}.`;
   }
+  // Acceptance (design P7): code runs the locked proof on a frozen copy and decides; the model only asks for the run.
+  // State path (Xel D1=A, no core change): oracle_locked -> waiting_operator_notice (accept.requested) -> accept_running
+  // -> awaiting_closeout_card (accept.passed, closeout card raised by code) | waiting_operator_notice (accept.failed).
+  const VERIFIABLE = new Set(['oracle_locked', 'waiting_operator_notice']);
+  async function verifyGoal(jobId, ctx) {
+    if (!jobId) throw new Error('goal_lock action "verify" needs job_id.');
+    if (!allowActions()) throw new Error(actionsOff);
+    let job = goalLock.getJob(jobId);
+    if (!job) throw new Error(`No Goal Lock job found with id "${jobId}".`);
+    if (job.state === 'awaiting_closeout_card') return goalLockTool({ action: 'show' }, ctx);
+    if (!job.goal?.oracle?.sha256) throw new Error(`Job ${jobId} has no locked goal yet (state ${job.state}); ${userName} must lock it on the goal card first.`);
+    if (!VERIFIABLE.has(job.state)) throw new Error(`Job ${jobId} is ${job.state}; it can be verified only when locked or waiting.`);
+    if (job.state === 'oracle_locked') job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.requested', data: { origin: 'attended' } });
+    job = goalLock.transition(jobId, 'accept_running', { type: 'accept.started' });
+    let res;
+    try {
+      res = await runAcceptance({
+        job,
+        shellFor,
+        classify: (command, cwd) => { const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly(), selfDirs: selfDirs(), selfEdit: allowSelfEdit(), tempDiag: true }); return { blocked: v.level === BLOCK, reason: v.reason }; },
+      });
+    } catch (e) {
+      res = { passed: false, exitCode: null, timedOut: false, matched: false, outputTail: '', error: String(e?.message ?? e) };
+    }
+    const o = job.goal.oracle;
+    if (!res.passed) {
+      goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.failed', data: { exitCode: res.exitCode, timedOut: !!res.timedOut, matched: !!res.matched, headSha: res.headSha ?? null, error: res.error ? String(res.error).slice(0, 500) : null } });
+      const why = res.error ? res.error : res.timedOut ? 'the proof command ran out of time (15 min)' : res.exitCode !== 0 ? `exit code ${res.exitCode}` : 'the expected text was not in the output';
+      return `Proof FAILED for ${jobId} (${why}). Expected exit 0 and output containing: ${o.expected}${o.targetType === 'git' ? `\nRan on a frozen copy of HEAD ${res.headSha ?? '?'}: uncommitted changes are not part of the proof.` : ''}\nOutput tail:\n${res.outputTail || '(no output)'}\nThe job stays open; do the missing work, then verify again. Do not tell ${userName} it is done.`;
+    }
+    goalLock.transition(jobId, 'awaiting_closeout_card', { type: 'accept.passed', data: { oracleSha: o.sha256, exitCode: 0, matchedExpected: true, headSha: res.headSha ?? null } });
+    const issued = goalLock.issueCard(jobId, 'closeout');
+    const card = { cardId: issued.cardId, nonce: issued.nonce, jobId, kind: 'closeout', oracle: null };
+    goalCards.set(card.cardId, card);
+    return `Proof PASSED for ${jobId} (exit 0, output contains the expected text${res.headSha ? `, HEAD ${res.headSha.slice(0, 8)}` : ''}).\n${await raiseGoalCard(card, ctx)}`;
+  }
   async function goalLockTool(a, ctx) {
     if (!goalLock) throw new Error('Goal Lock is off in this Jarvis (its store did not open); say so instead of guessing.');
     if (a.action === 'status') {
@@ -534,13 +571,20 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       return `${lines.length ? lines.join('\n') : 'No Goal Lock jobs.'}${waiting.length ? `\nCards waiting for ${userName}: ${waiting.join('; ')}` : ''}`;
     }
     if (a.action === 'show') {
+      // Card nonces live in memory only: after a restart a job that passed acceptance gets its closeout card again.
+      for (const j of goalLock.listJobs()) {
+        if (j.corrupt || j.state !== 'awaiting_closeout_card' || [...goalCards.values()].some((c) => c.jobId === j.id)) continue;
+        const issued = goalLock.issueCard(j.id, 'closeout');
+        goalCards.set(issued.cardId, { cardId: issued.cardId, nonce: issued.nonce, jobId: j.id, kind: 'closeout', oracle: null });
+      }
       if (!goalCards.size) return 'No Goal Lock card is waiting.';
       const out = [];
       for (const c of [...goalCards.values()]) out.push(await raiseGoalCard(c, ctx));
       return out.join('\n');
     }
+    if (a.action === 'verify') return verifyGoal(a.job_id, ctx);
     // Design P6: the model may only open a job and raise its goal-lock card; close, pause, abandon and goal change
-    // cards are never model-raised.
+    // cards are never model-raised (the closeout card is raised by verifyGoal's code on a measured pass only).
     if (a.action !== 'start') throw new Error(`Unknown goal_lock action "${a.action}".`);
     const oracle = oracleFrom(a);
     const job = goalLock.createJob({ slug: a.slug || oracle.goalSentence, projectRoot: oracle.cwd });
@@ -2081,9 +2125,10 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     },
     {
       name: 'goal_lock',
-      description: `Goal Lock: before project work ${userName} gives you, lock its goal with a card. action "start" opens a job and raises the goal card (needs goal_sentence, command, expected, cwd, target_type: the proof command and what it must print when the work is done); "show" raises again a card still waiting; "status" lists jobs and waiting cards. Only ${userName}'s own click decides a card; you never answer, click or type on it. You cannot close, pause, abandon or change a locked goal.`,
+      description: `Goal Lock: before project work ${userName} gives you, lock its goal with a card. action "start" opens a job and raises the goal card (needs goal_sentence, command, expected, cwd, target_type: the proof command and what it must print when the work is done); "verify" (job_id) runs the locked proof on a frozen copy of the work: only a measured pass raises the closeout card, a fail tells you what is missing; never say a locked job is done before verify passed; "show" raises again a card still waiting; "status" lists jobs and waiting cards. Only ${userName}'s own click decides a card; you never answer, click or type on it. You cannot close, pause, abandon or change a locked goal.`,
       parameters: z.object({
-        action: z.enum(['start', 'show', 'status']),
+        action: z.enum(['start', 'verify', 'show', 'status']),
+        job_id: z.string().optional(),
         slug: z.string().optional(),
         goal_sentence: z.string().optional(),
         command: z.string().optional(),
