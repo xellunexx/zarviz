@@ -97,7 +97,7 @@ const facts = [{ id: 'f1', text: 'Ken edits videos in Final Cut Pro', createdAt:
   assert.deepEqual(mcp.calls.filter((c) => c.tool !== 'create_entities').map((c) => `${c.server}:${JSON.stringify(c.args).includes('Lisbon')}`), ['hindsight:true', 'kg:true'], 'only the new fact, on both');
   assert.equal(asked.length, 2, 'the kept recipes are reused after a restart');
   const row = sinks.status().find((r) => r.name === 'hindsight');
-  assert.deepEqual(row, { name: 'hindsight', on: true, connected: true, learning: false, none: false, via: 'retain', sent: 3, total: 3, error: null });
+  assert.deepEqual(row, { name: 'hindsight', on: true, connected: true, learning: false, none: false, via: 'retain', sent: 3, total: 3, error: null, allowed: true, blockReason: null, savedBefore: null });
   assert.equal(sinks.status().find((r) => r.name === 'linear').on, false);
 
   // A forgotten fact drops out of what was sent; the server's copy stays (one way).

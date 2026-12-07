@@ -579,13 +579,14 @@
   }
   // Connections that get a copy of every fact I keep (a memory server like a knowledge graph). How to save there is
   // worked out once from the server's own tools; the line under each name says how it's going.
-  const sinkLine = (x) => (!x.on ? 'Off' : x.error ? `Not saving: ${x.error}` : x.none ? 'It has no way to keep a memory' : x.learning ? 'Working out how to save here…'
+  const sinkLine = (x) => (x.blockReason ? (x.savedBefore ? `${x.blockReason} — ${x.savedBefore}` : x.blockReason)
+    : !x.on ? 'Off' : x.error ? `Not saving: ${x.error}` : x.none ? 'It has no way to keep a memory' : x.learning ? 'Working out how to save here…'
     : !x.connected ? 'Waiting for it to connect' : x.via ? `${x.sent} of ${x.total} saved, with ${x.via}` : 'Starting…');
   function sinkList() {
     const list = state.memorySinks ?? [];
     const { box, nav } = paged('sinks', list, (x) => el('li', { className: 'acct' }, el('div', { className: 'setting' },
-      el('span', { id: `lbl-sink-${x.name}` }, el('span', { className: 'acct-name' }, x.name), el('small', { className: x.on && (x.error || x.none) ? 'late' : '', textContent: sinkLine(x) })),
-      el('span', { className: 'row-btns' }, el('button', { className: 'px switch', type: 'button', role: 'switch', 'aria-checked': String(!!x.on), 'aria-labelledby': `lbl-sink-${x.name}`, 'data-k': `memsink:sw:${x.name}`,
+      el('span', { id: `lbl-sink-${x.name}` }, el('span', { className: 'acct-name' }, x.name), el('small', { className: x.blockReason || (x.on && (x.error || x.none)) ? 'late' : '', textContent: sinkLine(x) })),
+      el('span', { className: 'row-btns' }, el('button', { className: 'px switch', type: 'button', role: 'switch', 'aria-checked': String(!!x.on), 'aria-labelledby': `lbl-sink-${x.name}`, 'data-k': `memsink:sw:${x.name}`, disabled: !!x.blockReason && !x.on,
         on: { click: () => act(`memsink:${x.on ? 'off' : 'on'}:${x.name}`) } })))),
     { label: 'Also save to', empty: 'No apps connected yet. Connect a memory server by asking me, and it shows here.' });
     return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-sinks' }, box),
