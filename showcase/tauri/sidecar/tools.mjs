@@ -495,6 +495,60 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"], trustedOnly: true }, ctx?.signal);
     return resolveConfirm(answer, { trustedOnly: true, aborted: !!ctx?.signal?.aborted, legacyNullAsNo: true, isYesFn: isYes, userName });
   }
+  // ---- Goal Lock cards ----
+  // Cards are issued by goallock.mjs (single-use nonce, kept here and never shown to the model) and raised as a
+  // trusted-only bubble; only Xel's real click (answer.trusted === true) resolves one. Anything else leaves it waiting.
+  const goalCards = new Map(); // cardId -> { cardId, nonce, jobId, kind, oracle }
+  const GOAL_CARD_LABEL = { goal_lock: 'Lock this goal', goal_change: 'Change the goal', closeout: 'Close the job', pause: 'Pause the job', resume: 'Resume the job', abandon: 'Abandon the job' };
+  const oracleText = (o) => o ? `Goal: ${o.goalSentence}\nProof: run \`${o.command}\` in ${o.cwd} and expect: ${o.expected} (${o.targetType})` : '';
+  function oracleFrom(a) {
+    const o = { goalSentence: a.goal_sentence, command: a.command, expected: a.expected, cwd: a.cwd, targetType: a.target_type };
+    const missing = Object.entries({ goal_sentence: o.goalSentence, command: o.command, expected: o.expected, cwd: o.cwd, target_type: o.targetType }).filter(([, v]) => typeof v !== 'string' || !v.trim()).map(([k]) => k);
+    if (missing.length) throw new Error(`Goal Lock needs ${missing.join(', ')} for the goal card.`);
+    return o;
+  }
+  async function raiseGoalCard(card, ctx) {
+    const job = goalLock.getJob(card.jobId);
+    const label = GOAL_CARD_LABEL[card.kind] ?? card.kind;
+    const body = card.oracle ? oracleText(card.oracle) : oracleText(job?.goal?.oracle);
+    const question = `Goal Lock ${job?.id ?? card.jobId} (${job?.state ?? '?'}): ${label}?${body ? `\n${body}` : ''}`;
+    const ans = await ask({ placeholder: question, choices: [label, "Don't"], choiceValues: ['confirm', 'cancel'], trustedOnly: true }, ctx?.signal);
+    const trusted = !!ans && typeof ans === 'object' && ans.trusted === true;
+    const choice = trusted && (ans.text === 'confirm' || ans.text === 'cancel') ? ans.text : null;
+    if (!choice) {
+      const why = ans && typeof ans === 'object' && ans.outcome ? ans.outcome : 'not a click by Xel';
+      return `The ${label} card was not answered (${why}). It is still waiting, and your clicks and typing stay blocked until Xel answers it; raise it again with goal_lock action "show". Never answer it yourself.`;
+    }
+    const next = goalLock.resolveCard({ cardId: card.cardId, nonce: card.nonce, choice, trusted });
+    goalCards.delete(card.cardId);
+    return choice === 'confirm'
+      ? `${userName} clicked "${label}". Job ${next.id} is now ${next.state}.`
+      : `${userName} declined the ${label} card. Job ${next.id} stays ${next.state}.`;
+  }
+  async function goalLockTool(a, ctx) {
+    if (!goalLock) throw new Error('Goal Lock is off in this Jarvis (its store did not open); say so instead of guessing.');
+    if (a.action === 'status') {
+      const jobs = goalLock.listJobs();
+      const lines = jobs.map((j) => `${j.id}: ${j.state}${j.corrupt ? ' (read-only: journal corrupt)' : ''}${j.goal?.oracle?.goalSentence ? ` | goal: ${j.goal.oracle.goalSentence}` : ''}`);
+      const waiting = [...goalCards.values()].map((c) => `${c.cardId} ${c.kind} for ${c.jobId}`);
+      return `${lines.length ? lines.join('\n') : 'No Goal Lock jobs.'}${waiting.length ? `\nCards waiting for ${userName}: ${waiting.join('; ')}` : ''}`;
+    }
+    if (a.action === 'show') {
+      if (!goalCards.size) return 'No Goal Lock card is waiting.';
+      const out = [];
+      for (const c of [...goalCards.values()]) out.push(await raiseGoalCard(c, ctx));
+      return out.join('\n');
+    }
+    // Design P6: the model may only open a job and raise its goal-lock card; close, pause, abandon and goal change
+    // cards are never model-raised.
+    if (a.action !== 'start') throw new Error(`Unknown goal_lock action "${a.action}".`);
+    const oracle = oracleFrom(a);
+    const job = goalLock.createJob({ slug: a.slug || oracle.goalSentence, projectRoot: oracle.cwd });
+    const issued = goalLock.issueCard(job.id, 'goal_lock', { payload: { oracle } });
+    const card = { cardId: issued.cardId, nonce: issued.nonce, jobId: job.id, kind: 'goal_lock', oracle };
+    goalCards.set(card.cardId, card);
+    return raiseGoalCard(card, ctx);
+  }
   const touchesSafetyCore = (v, fallbackPath = null) => v.policyFile === true
     || (fallbackPath && isSafetyPolicyPath(fallbackPath, HOME))
     || (Array.isArray(v.targetFiles) && v.targetFiles.some((f) => isSafetyPolicyPath(f, HOME)));
@@ -2024,6 +2078,20 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         onCommitments(u);
         return `Snoozed "${u.text}" until ${fmtWhen(ms)}.`;
       },
+    },
+    {
+      name: 'goal_lock',
+      description: `Goal Lock: before project work ${userName} gives you, lock its goal with a card. action "start" opens a job and raises the goal card (needs goal_sentence, command, expected, cwd, target_type: the proof command and what it must print when the work is done); "show" raises again a card still waiting; "status" lists jobs and waiting cards. Only ${userName}'s own click decides a card; you never answer, click or type on it. You cannot close, pause, abandon or change a locked goal.`,
+      parameters: z.object({
+        action: z.enum(['start', 'show', 'status']),
+        slug: z.string().optional(),
+        goal_sentence: z.string().optional(),
+        command: z.string().optional(),
+        expected: z.string().optional(),
+        cwd: z.string().optional(),
+        target_type: z.enum(['git', 'non-git']).optional(),
+      }),
+      execute: async (a, ctx) => goalLockTool(a, ctx),
     },
     {
       name: 'list_commitments', description: "List the open commitments you're keeping track of.",

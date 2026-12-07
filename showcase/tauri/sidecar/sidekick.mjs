@@ -54,6 +54,7 @@ import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
 import { cancelPendingAsks } from './goallock-confirm.mjs';
+import { createGoalLock } from './goallock.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -930,6 +931,10 @@ const agentOps = createEmbeddedAgentOps({
   policyStore: agentPolicies,
   log: (kind, data) => logLine(kind, data),
 });
+// Goal Lock (pending-job design T1): job journal + trusted single-use cards under ~/Jarvis/Data/goallock. Wired here so
+// the goal_lock tool can raise its cards and tools.mjs's click lock sees a waiting card. A broken store leaves it off.
+let goalLock = null;
+try { goalLock = createGoalLock({ dataDir: DATA_DIR }); } catch (e) { const error = String(e?.message ?? e); setTimeout(() => logLine('goallock_off', { error }), 0); } // logLine is defined further down
 
 // Unified running-agents monitor & notification lane: tracks internal Jarvis agents + embedded AgentOps runs
 // (~/Jarvis/Data/agentops/runs) + legacy read-only AgentOps runs (~/agentops/runs, deduped by runId).
@@ -1007,7 +1012,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, sourceDirs: () => SOURCE_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, operatorDirect: () => currentDirectApproval, onExternalContent: noteExternalContent,
-  agentPolicies, agentMonitor, agentOps, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, agentOps, goalLock, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },

@@ -441,10 +441,20 @@ function driveToAwaitingCloseout(gl, jobId, oracle = SAMPLE_ORACLE) {
     agentPolicies: { hasPending: () => policyPending, listPolicies: () => [], getPolicy: () => null },
   });
 
-  // Verify NO new model-callable tool was added for closing/pausing/abandoning/changing Goal Lock
+  // Verify NO model-callable tool can close/pause/abandon/change a Goal Lock job (design P6).
+  // Narrowed 2026-12-07 with Xel's approval: the goal_lock tool may exist, but only to open a job and raise its
+  // goal-lock card (start), raise a waiting card again (show) and list jobs (status); a card is decided only by a
+  // trusted click (goallock-card-wire.test.mjs proves an untrusted answer locks nothing).
   const names = tools.map((t) => t.name);
   for (const n of names) {
-    assert.equal(/goallock|goal_lock|close_job|abandon_job/i.test(n), false, `no model-callable Goal Lock tool allowed: ${n}`);
+    assert.equal(/close_job|abandon_job|pause_job|resume_job|change_goal|goallock_(close|abandon|pause|resume|change|resolve)/i.test(n), false, `no model-callable Goal Lock close/pause/abandon/change tool allowed: ${n}`);
+  }
+  const goalTool = tools.find((t) => /goal_?lock/i.test(t.name));
+  if (goalTool) {
+    assert.equal(goalTool.name, 'goal_lock', 'the only Goal Lock tool is goal_lock');
+    const shape = goalTool.parameters.shape;
+    assert.deepEqual([...shape.action.options].sort(), ['show', 'start', 'status'], 'goal_lock can only start, show and status');
+    for (const k of ['kind', 'job_id', 'choice', 'nonce', 'card_id', 'trusted']) assert.equal(k in shape, false, `goal_lock takes no ${k}`);
   }
 
   const actTool = tools.find((t) => t.name === 'act_in_app');

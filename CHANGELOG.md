@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Goal Lock card wired into Jarvis (2026-12-07)
+- **Bug:** Jarvis said he could not show the goal card. True: `goallock.mjs` (built in Gemini pending-job t3) was never instantiated outside tests, no tool could raise a card, and the click lock in `tools.mjs` always saw `goalLock` undefined. Design rows T5-T7 (route/wake, accept + final wiring, e2e) were never built.
+- **Fix:** `sidekick.mjs` creates the Goal Lock store under `~/Jarvis/Data/goallock` at boot (a broken store logs `goallock_off` and leaves it off) and passes it to `createTools`, so the click lock is live. New `goal_lock` tool: `start` opens a job and raises the goal-lock card in the existing trusted-only ask bubble (goal sentence + proof command/expected); `show` raises a waiting card again; `status` lists jobs and waiting cards. The card nonce never reaches the model; only an answer with `trusted === true` resolves a card, anything else leaves it waiting (and Jarvis's clicks blocked). Per design P6 the model cannot raise close/pause/abandon/change cards.
+- **Guard test narrowed (Xel approved 2026-12-07):** `goallock-core.test.mjs` refused any tool name containing `goal_lock`; it now refuses any close/pause/abandon/change tool and pins `goal_lock` to `start|show|status` with no kind/job/nonce/choice parameters.
+- **Measured:** `goallock-card-wire` (new), `goallock-core`, `goallock-sweep`, `goallock-agentops`, `goallock-honest` pass on Node 22.23.3. Full suite not run (Xel's order). Closing a job (closeout card) is not built yet.
+
 ### Claude Code seed uses callable tool names (2026-12-07)
 - **Bug:** after a Jarvis start, a compaction or a discarded resume, a fresh Claude Code session is seeded with the history as text (`renderTranscript`). Saved history keeps tool names without the MCP prefix, so the seed showed `Tool use: run_command {...}` while the session only has `mcp__gg__run_command`. The model copied the bare names and got `No such tool available` (41 of 41 such errors in the 12-05..12-07 logs came on the first turn after start/compaction/resume), then told the user its tools were gone. Present since af7465f; it surfaced when the main route moved from Devin (bare names) to Claude Code on 12-04.
 - **Fix:** `renderTranscript` and `messageEntries` take an optional `toolName` mapper (identity by default, so Devin's seed is unchanged). `claudeCodeLoop` passes the same rule the bridge uses for `allowedTools`: tools in this session's tool set are shown as `mcp__gg__<name>`; anything else stays as saved.
