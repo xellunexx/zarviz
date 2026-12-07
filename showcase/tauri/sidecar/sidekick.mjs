@@ -56,6 +56,7 @@ import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } fro
 import { cancelPendingAsks } from './goallock-confirm.mjs';
 import { createGoalLock } from './goallock.mjs';
 import { pruneAcceptOrphans } from './goallock-accept.mjs';
+import { goalJobRows } from './goallock-view.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -937,6 +938,12 @@ const agentOps = createEmbeddedAgentOps({
 let goalLock = null;
 try { pruneAcceptOrphans(); } catch {} // acceptance worktrees left by a crash (goallock-accept.mjs)
 try { goalLock = createGoalLock({ dataDir: DATA_DIR }); } catch (e) { const error = String(e?.message ?? e); setTimeout(() => logLine('goallock_off', { error }), 0); } // logLine is defined further down
+// Live "Locked projects" tab: every journal write (job made, state moved, card issued or decided) redraws the panel.
+const goalChanged = () => setImmediate(() => { try { panel(); } catch {} });
+if (goalLock) {
+  const raw = goalLock, MUTATORS = new Set(['createJob', 'transition', 'issueCard', 'resolveCard', 'recordEvent']);
+  goalLock = new Proxy(raw, { get: (t, k) => (MUTATORS.has(k) ? (...a) => { try { return t[k](...a); } finally { goalChanged(); } } : t[k]) });
+}
 
 // Unified running-agents monitor & notification lane: tracks internal Jarvis agents + embedded AgentOps runs
 // (~/Jarvis/Data/agentops/runs) + legacy read-only AgentOps runs (~/agentops/runs, deduped by runId).
@@ -978,7 +985,7 @@ let lastInlinedSkills = [];
 let turnGateResults = [];
 const recordGateResult = (r) => { if (r) turnGateResults.push({ ...r, at: Date.now() }); };
 const briefGate = { desktopDir: resolveDesktopDir() };
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn, toolInFlight } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn, toolInFlight, goalCards: goalCardsWaiting } = createTools({
   briefGate,
   getActiveIntents: () => currentTurnIntents,
   getRequiredSkills: () => [...turnRequiredSkills],
@@ -1014,7 +1021,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, sourceDirs: () => SOURCE_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, operatorDirect: () => currentDirectApproval, onExternalContent: noteExternalContent,
-  agentPolicies, agentMonitor, agentOps, goalLock, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, agentOps, goalLock, onGoalChange: goalChanged, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -3433,6 +3440,7 @@ function panelState() {
     memorySinks: sinks.status(),
     skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: resolveCaptureSwitches(config).learnSkills, learnFacts: resolveCaptureSwitches(config).learnFacts, ctxLayers: config.ctxLayers === 'on', keywordSplitHint: lastSplitHint,
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
+    goalJobs: goalLock ? goalJobRows(goalLock.listJobs(), { waiting: goalCardsWaiting(), fmtWhen }) : null,
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, voiceFx: voiceFxMode(), fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
@@ -3711,6 +3719,12 @@ async function onMenu(id, via) {
   else if (id === 'review_confirm_all') { const rs = await reviewQueue.confirmAll(); if (rs.some((r) => r.ok)) sinks.soon(); menu(); panel(); }
   else if (id === 'review_deny_all') { await reviewQueue.denyAll(); menu(); panel(); }
   else if (id === 'reviewqueue') openPanel('memory', 'review');
+  // Locked projects tab: raise the waiting Goal Lock card again (or re-issue a closeout card lost on restart).
+  // Raising is safe from a click; deciding the card still takes Xel's own click on the card itself.
+  else if (id === 'goal_show') {
+    const t = tools.find((x) => x.name === 'goal_lock');
+    if (t) t.execute({ action: 'show' }, {}).then((r) => { logLine('goal_card_show', { result: String(r).slice(0, 200) }); panel(); }).catch((e) => panelNote(String(e?.message ?? e), true));
+  }
   else if (id === 'panel') send({ type: 'panel_show' });
   else if (id === 'quit') send({ type: 'quit' });
   // The panel asks first in its own words, so this one doesn't ask again.

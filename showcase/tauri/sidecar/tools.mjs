@@ -359,7 +359,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false, goalLock = null } = {}) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, onGoalChange = () => {}, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false, goalLock = null } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -513,7 +513,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const label = GOAL_CARD_LABEL[card.kind] ?? card.kind;
     const body = card.oracle ? oracleText(card.oracle) : oracleText(job?.goal?.oracle);
     const question = `Goal Lock ${job?.id ?? card.jobId} (${job?.state ?? '?'}): ${label}?${body ? `\n${body}` : ''}`;
-    const ans = await ask({ placeholder: question, choices: [label, "Don't"], choiceValues: ['confirm', 'cancel'], trustedOnly: true }, ctx?.signal);
+    card.onScreen = true; // a second "show" (panel or model) never stacks the same card twice
+    try { onGoalChange(); } catch {}
+    let ans;
+    try { ans = await ask({ placeholder: question, choices: [label, "Don't"], choiceValues: ['confirm', 'cancel'], trustedOnly: true }, ctx?.signal); } finally { card.onScreen = false; try { onGoalChange(); } catch {} }
     const trusted = !!ans && typeof ans === 'object' && ans.trusted === true;
     const choice = trusted && (ans.text === 'confirm' || ans.text === 'cancel') ? ans.text : null;
     if (!choice) {
@@ -578,8 +581,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
         goalCards.set(issued.cardId, { cardId: issued.cardId, nonce: issued.nonce, jobId: j.id, kind: 'closeout', oracle: null });
       }
       if (!goalCards.size) return 'No Goal Lock card is waiting.';
+      const toRaise = [...goalCards.values()].filter((c) => !c.onScreen);
+      if (!toRaise.length) return `The Goal Lock card is already on screen, waiting for ${userName}.`;
       const out = [];
-      for (const c of [...goalCards.values()]) out.push(await raiseGoalCard(c, ctx));
+      for (const c of toRaise) out.push(await raiseGoalCard(c, ctx));
       return out.join('\n');
     }
     if (a.action === 'verify') return verifyGoal(a.job_id, ctx);
@@ -2286,5 +2291,7 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
   markExternalContentTools(tools, onExternalContent, externalContentFile, toolInFlight, operatorDirect);
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => (turn = toolInFlight.advanceTurn()), toolInFlight };
+  // goalCards: the waiting Goal Lock cards for the panel, without their nonces.
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => (turn = toolInFlight.advanceTurn()), toolInFlight,
+    goalCards: () => [...goalCards.values()].map(({ cardId, jobId, kind, onScreen }) => ({ cardId, jobId, kind, onScreen: !!onScreen })) };
 }

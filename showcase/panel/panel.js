@@ -469,15 +469,16 @@
   // ---------------------------------------------------------------- Memory
   // Two tabs, What I remember and Commitments, each a page at a time; Get to know me at the end of the tab row.
   function memory() {
-    const on = ['commits', 'sinks', 'rules', 'review'].includes(ui.mtab) ? ui.mtab : 'facts';
+    const on = ['commits', 'goals', 'sinks', 'rules', 'review'].includes(ui.mtab) ? ui.mtab : 'facts';
+    const goalWaiting = (state.goalJobs ?? []).filter((x) => x.card).length;
     return [
       el('div', { className: 'mhead' },
-        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['rules', 'Rules'], ['review', `Review${(state.reviewQueue ?? []).length ? ` (${(state.reviewQueue ?? []).length})` : ''}`], ['commits', 'Commitments'], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
+        tabRow('Memory', 'mem-panel', [['facts', 'What I remember'], ['rules', 'Rules'], ['review', `Review${(state.reviewQueue ?? []).length ? ` (${(state.reviewQueue ?? []).length})` : ''}`], ['commits', 'Commitments'], ['goals', `Locked projects${goalWaiting ? ` (${goalWaiting})` : ''}`], ['sinks', 'Also save to']], on, (id) => { ui.mtab = id; }),
         link('Get to know me', () => act('intro', true), { k: 'intro', disabled: state.intro })),
       state.keywordSplitHint
         ? el('div', { className: 'group', id: 'keyword-split-hint' }, el('p', { className: 'late', textContent: state.keywordSplitHint }))
         : null,
-      ...(on === 'commits' ? commitList() : on === 'sinks' ? sinkList() : on === 'rules' ? ruleList() : on === 'review' ? reviewList() : factList()),
+      ...(on === 'commits' ? commitList() : on === 'goals' ? goalList() : on === 'sinks' ? sinkList() : on === 'rules' ? ruleList() : on === 'review' ? reviewList() : factList()),
     ];
   }
   // Pinned rules: loaded on every turn. Unpin makes one an ordinary fact; Forget deletes it.
@@ -600,6 +601,22 @@
         iconArmed('x', 'Drop', `drop:${x.id}`, `drop:${x.id}`, `Drop: ${x.text}`))), { label: 'Commitments' });
     const n = state.commitments.length;
     return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-commits' }, box), foot(n ? el('p', { className: 'usage', textContent: `${n} open` }) : null, nav)];
+  }
+  // Locked projects (Goal Lock): each job with its goal, proof, last proof result and the card waiting for you. The
+  // sidecar sends new state on every journal write and card change, so this tab updates live while the panel is open.
+  function goalList() {
+    const list = state.goalJobs ?? [];
+    const { box, nav } = paged('goals', list, (x) => el('li', { className: `item mem${x.card ? ' disputed' : ''}` },
+      el('span', { className: 'text', dir: 'auto', title: x.goal || x.slug }, x.goal || x.slug,
+        el('small', { className: x.failed ? 'late' : '', textContent: `${x.label} · ${x.id}` }),
+        x.command ? el('small', { className: 'wrap', textContent: `Proof: ${x.command} → expects “${x.expected}”` }) : null,
+        x.accept ? el('small', { className: x.accept.passed ? '' : 'late', textContent: `Last proof: ${x.accept.passed ? 'passed' : 'failed'}${x.accept.exitCode != null ? ` (exit ${x.accept.exitCode})` : ''} · ${x.accept.when}` }) : null,
+        x.card ? el('small', { className: 'late', textContent: x.onScreen ? `Card on screen: ${x.cardLabel}` : `Card waiting for you: ${x.cardLabel}` }) : null),
+      el('span', { className: 'row-btns' },
+        x.canShow && !x.onScreen ? link('Show card', () => act('goal_show'), { k: `goal_show:${x.id}`, aria: `Show the card for ${x.goal || x.id}` }) : null)),
+    { label: 'Locked projects', empty: state.goalJobs == null ? 'Goal Lock is off in this Jarvis.' : 'No locked projects yet. Give me project work and I will ask you to lock its goal.' });
+    const open = list.filter((x) => !x.terminal).length;
+    return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-goals' }, box), foot(list.length ? el('p', { className: 'usage', textContent: `${open} open · ${list.length - open} closed` }) : null, nav)];
   }
   // A page arrow: the search field (if it has focus) is kept by redrawing only the list.
   const refresh = (focusKey) => (tab === 'memory' && ui.mtab === 'facts' && document.activeElement?.id === 'find-facts' ? refreshFacts() : render(focusKey));
