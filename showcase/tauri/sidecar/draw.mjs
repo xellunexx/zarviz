@@ -38,6 +38,8 @@ const Mark = z.object({
   size: num.optional(), points: z.array(pair).max(LIMITS.points).optional(),
   card_size: z.enum(['small', 'normal', 'large', 'full']).optional(),
   name: z.string().max(20).optional(), url: z.string().max(2000).optional(), query: z.string().min(1).max(100).optional(),
+  // A picture file on this computer (a photo card), read under read_file's rules: never its bytes in the call.
+  path: z.string().min(1).max(1000).optional(),
   title: z.string().min(1).max(60).optional(), heading: z.string().min(1).max(80).optional(),
   items: z.array(z.string().min(1).max(120)).max(12).optional(),
   branches: z.array(z.object({ text: z.string().min(1).max(60), items: z.array(z.string().min(1).max(60)).max(6).optional(), tone: z.enum(TONES).optional() })).max(8).optional(),
@@ -139,7 +141,7 @@ export function checkDraw(args) {
       if (m.kind === 'list') need(m.items?.length, 'items');
       if (m.kind === 'clip') need(m.title && m.text, 'title and text');
       if (m.kind === 'sources') need(m.sources?.length, 'sources');
-      if (m.kind === 'photo') need(m.query || m.url, 'query (a thing with a Wikipedia page) or url');
+      if (m.kind === 'photo') need(m.query || m.url || m.path, 'query (a thing with a Wikipedia page), url, or path (a picture file on this computer)');
       if (m.kind === 'scroll' && m.dir === 'right') out.push(`${where}: dir for scroll is up or down.`);
       // The kinds with a structure of their own: each says what is wrong in words the model can fix.
       const more = CHECKS[m.kind] ?? (m.kind === 'photo' && m.labels ? CHECKS.labels : null);
@@ -475,8 +477,213 @@ async function imageData(url, opts) {
   if (!IMAGE.test(type)) throw new Error("That link isn't a picture.");
   return `data:${type};base64,${buf.toString('base64')}`;
 }
-/** A named thing's picture: its Wikipedia summary thumbnail (query), or a picture URL the model already found. */
-export async function photoFor({ query, url }, { fetchImpl = fetch } = {}) {
+/** What a picture's first bytes say it is (not what its name says), or null. */
+export function sniffPicture(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp';
+  return null;
+}
+// ---- a picture's metadata. EXIF, XMP, IPTC, C2PA and a phone's extra images can say where a photo was taken (GPS),
+// the camera's serial, captions. None of it is handed on (to the overlay or, through see_photo, to the model). Kept by
+// an allow list, not dropped by a deny list: only what draws the picture stays, plus a JPEG's rotation (alone) so it
+// still shows upright. Plain byte walking, the same on every computer.
+const ORIENTATION = 0x0112;
+const EXIF_HEAD = 'Exif\0\0';
+// The rotation in a TIFF block (EXIF's own format) at b[t..end): 1 as stored, 2-8 mirrored and/or turned.
+function tiffOrientation(b, t, end) {
+  const le = b.toString('latin1', t, t + 2) === 'II';
+  const u16 = (o) => (o >= t && o + 2 <= end ? (le ? b.readUInt16LE(o) : b.readUInt16BE(o)) : 0);
+  const u32 = (o) => (o >= t && o + 4 <= end ? (le ? b.readUInt32LE(o) : b.readUInt32BE(o)) : 0);
+  const ifd = t + u32(t + 4), n = u16(ifd);
+  for (let k = 0; k < n; k++) {
+    const e = ifd + 2 + k * 12;
+    if (e + 12 > end) break;
+    if (u16(e) === ORIENTATION) { const v = u16(e + 8); return v >= 1 && v <= 8 ? v : 1; }
+  }
+  return 1;
+}
+/** A PNG's EXIF rotation (its eXIf chunk, before the picture data); 1 for anything else or no EXIF. */
+export function pngOrientation(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
+  if (sniffPicture(b) !== 'image/png') return 1;
+  for (let i = 8; i + 12 <= b.length;) {
+    const len = b.readUInt32BE(i), type = b.toString('latin1', i + 4, i + 8), end = i + 8 + len;
+    if (end + 4 > b.length) return 1;
+    if (type === 'eXIf') return tiffOrientation(b, i + 8, end);
+    if (type === 'IDAT' || type === 'IEND') return 1; // after the picture data it counts for nothing
+    i = end + 4;
+  }
+  return 1;
+}
+/** A picture's EXIF rotation, JPEG or PNG; 1 for any other kind. */
+export const pictureOrientation = (buf, type) => (type === 'image/jpeg' ? jpegOrientation(buf) : type === 'image/png' ? pngOrientation(buf) : 1);
+/** A JPEG's EXIF rotation (1 as stored, 2-8 mirrored and/or turned); 1 for anything else or no EXIF. */
+export function jpegOrientation(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
+  if (!(b[0] === 0xff && b[1] === 0xd8)) return 1;
+  for (let i = 2; i + 4 <= b.length;) {
+    if (b[i] !== 0xff) return 1;
+    const mk = b[i + 1];
+    if (mk === 0xff) { i++; continue; }
+    if (mk === 0xda || mk === 0xd9) return 1;
+    if ((mk >= 0xd0 && mk <= 0xd7) || mk === 0x01) { i += 2; continue; }
+    const len = b.readUInt16BE(i + 2), end = Math.min(b.length, i + 2 + len); // cut off: only what is there
+    if (mk === 0xe1 && len >= 16 && b.toString('latin1', i + 4, i + 10) === EXIF_HEAD) return tiffOrientation(b, i + 10, end);
+    i = end;
+  }
+  return 1;
+}
+// A TIFF block holding only a rotation (little-endian, one IFD entry), and a JPEG's EXIF segment of it.
+const rotationTiff = (v) => {
+  const t = Buffer.alloc(26);
+  t.write('II*', 0, 'latin1'); t.writeUInt32LE(8, 4); t.writeUInt16LE(1, 8);
+  t.writeUInt16LE(ORIENTATION, 10); t.writeUInt16LE(3, 12); t.writeUInt32LE(1, 14); t.writeUInt16LE(v, 18);
+  return t;
+};
+const rotationOnly = (v) => {
+  const body = Buffer.concat([Buffer.from(EXIF_HEAD, 'latin1'), rotationTiff(v)]);
+  return Buffer.concat([Buffer.from([0xff, 0xe1, (body.length + 2) >> 8, (body.length + 2) & 0xff]), body]);
+};
+// JPEG: what draws it. APP0 (JFIF), APP2 only as a colour profile, APP14 (Adobe's colour flag), and the tables, frame
+// and scans; a progressive JPEG's later scans too. It ends at its own end marker: what a phone appends after it (MPF
+// previews, a gain map, a motion photo's video, each with EXIF of its own) goes, with every other APPn and comments.
+// The markers a JPEG picture holds: frames and tables (C0-CF but C8, which is reserved), scans, restarts, DNL/DRI/DHP/EXP,
+// APPn and comments. Any other code where a marker must be means the file is damaged.
+const JPEG_MARKER = (mk) => (mk >= 0xc0 && mk <= 0xcf && mk !== 0xc8) || (mk >= 0xda && mk <= 0xdf) || (mk >= 0xe0 && mk <= 0xef) || mk === 0xfe;
+const JPEG_KEEP_APP = (mk, b, i) => (mk === 0xe0 && b.toString('latin1', i + 4, i + 9) === 'JFIF\0')
+  || (mk === 0xee && b.toString('latin1', i + 4, i + 9) === 'Adobe')
+  || (mk === 0xe2 && b.toString('latin1', i + 4, i + 16) === 'ICC_PROFILE\0');
+// Without its rotation: stripMetadata adds that back after the last check.
+function stripJpeg(b) {
+  if (!(b[0] === 0xff && b[1] === 0xd8)) return b;
+  const out = [b.subarray(0, 2)];
+  let i = 2;
+  while (i + 2 <= b.length) {
+    if (b[i] !== 0xff) return null; // not a marker where one must be: its structure can't be walked
+    const mk = b[i + 1];
+    if (mk === 0xff) { i++; continue; }
+    if (mk === 0xd9) { out.push(b.subarray(i, i + 2)); return Buffer.concat(out); }
+    if ((mk >= 0xd0 && mk <= 0xd7) || mk === 0x01) { out.push(b.subarray(i, i + 2)); i += 2; continue; }
+    if (!JPEG_MARKER(mk) || i + 4 > b.length) return null; // no marker a picture holds, or cut off inside one: damaged
+    const len = b.readUInt16BE(i + 2), end = i + 2 + len;
+    if (len < 2 || end > b.length) return null;
+    // A scan header is exactly 6 bytes plus 2 per component (1 to 4): a damaged byte in the coded data that reads as
+    // one is caught here instead of being taken as a scan that swallows what follows.
+    if (mk === 0xda && !(b[i + 4] >= 1 && b[i + 4] <= 4 && len === 6 + 2 * b[i + 4])) return null;
+    const app = mk >= 0xe0 && mk <= 0xef;
+    if ((!app && mk !== 0xfe) || (app && JPEG_KEEP_APP(mk, b, i))) out.push(b.subarray(i, end));
+    i = end;
+    if (mk === 0xda) {
+      // The scan's coded data, up to the next marker that isn't a stuffed byte (FF 00) or a restart (FF D0-D7).
+      let j = i;
+      while (j + 1 < b.length && !(b[j] === 0xff && b[j + 1] !== 0x00 && !(b[j + 1] >= 0xd0 && b[j + 1] <= 0xd7))) j++;
+      out.push(b.subarray(i, j));
+      i = j;
+    }
+  }
+  out.push(b.subarray(i)); // cut short inside its picture data: what there is
+  return Buffer.concat(out);
+}
+// PNG: the picture's own chunks and the ones that change how it looks (palette, transparency, colour, animation).
+const PNG_KEEP = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'sBIT', 'cICP', 'mDCV', 'cLLI', 'bKGD', 'pHYs', 'acTL', 'fcTL', 'fdAT']);
+// PNG's chunk checksum (CRC-32, the zlib one).
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (buf) => { let c = 0xffffffff; for (const x of buf) c = CRC_TABLE[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const pngChunk = (type, data) => {
+  const head = Buffer.alloc(8), tail = Buffer.alloc(4), td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  head.writeUInt32BE(data.length, 0); head.write(type, 4, 'latin1'); tail.writeUInt32BE(crc32(td), 0);
+  return Buffer.concat([head, data, tail]);
+};
+function stripPng(b, rotation) {
+  // Every chunk's CRC must check out, the header (13 bytes) first and the end chunk reached: a damaged length can't
+  // then carry one chunk inside another. A turned PNG keeps its rotation alone, right after its header (eXIf must come
+  // before the picture data).
+  const turn = rotation ? pngOrientation(b) : 1, out = [b.subarray(0, 8)];
+  for (let i = 8; ;) {
+    if (i + 12 > b.length) return null; // ends before its end chunk: damaged
+    const len = b.readUInt32BE(i), type = b.toString('latin1', i + 4, i + 8), end = i + 12 + len;
+    if (end > b.length || b.readUInt32BE(end - 4) !== crc32(b.subarray(i + 4, end - 4))) return null;
+    if (i === 8 && (type !== 'IHDR' || len !== 13)) return null;
+    if (PNG_KEEP.has(type)) out.push(b.subarray(i, end));
+    if (type === 'IHDR' && turn > 1) out.push(pngChunk('eXIf', rotationTiff(turn)));
+    if (type === 'IEND') return Buffer.concat(out); // nothing after the end
+    i = end;
+  }
+}
+// WebP: the picture (VP8, VP8L, alpha), its animation and colour profile; the EXIF and XMP flags off.
+const WEBP_KEEP = new Set(['VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF', 'ICCP']);
+function stripWebp(b) {
+  const out = [];
+  for (let i = 12; i + 8 <= b.length;) {
+    const type = b.toString('latin1', i, i + 4), len = b.readUInt32LE(i + 4), end = Math.min(b.length, i + 8 + len + (len % 2));
+    if (i + 8 + len > b.length) return null; // runs past the end: damaged (a missing last pad byte is all right)
+    if (type === 'VP8X' && len >= 1) { const c = Buffer.from(b.subarray(i, end)); c[8] &= ~0x0c; out.push(c); }
+    else if (WEBP_KEEP.has(type)) out.push(b.subarray(i, end));
+    i = end;
+  }
+  const body = Buffer.concat([b.subarray(8, 12), ...out]), head = Buffer.alloc(8);
+  head.write('RIFF', 0, 'latin1'); head.writeUInt32LE(body.length, 4);
+  return Buffer.concat([head, body]);
+}
+// GIF: the frames and their timing, and the looping block (NETSCAPE2.0 or ANIMEXTS1.0); comments, other applications'
+// blocks (XMP) and plain-text blocks go.
+function stripGif(b) {
+  const flags = b[10], gct = flags & 0x80 ? 3 * (1 << ((flags & 7) + 1)) : 0;
+  let i = 13 + gct;
+  if (i > b.length) return b;
+  const out = [b.subarray(0, i)];
+  const blocks = (j) => { while (j < b.length && b[j] !== 0) j += b[j] + 1; return Math.min(b.length, j + 1); }; // sub-blocks to their 0
+  while (i < b.length) {
+    const t = b[i];
+    if (t === 0x3b) { out.push(b.subarray(i, i + 1)); return Buffer.concat(out); }
+    if (t === 0x2c) {
+      const lct = b[i + 9] & 0x80 ? 3 * (1 << ((b[i + 9] & 7) + 1)) : 0, end = blocks(i + 10 + lct + 1);
+      out.push(b.subarray(i, end)); i = end; continue;
+    }
+    if (t === 0x21) {
+      const label = b[i + 1], end = blocks(i + 2);
+      const loop = label === 0xff && /^(NETSCAPE2\.0|ANIMEXTS1\.0)$/.test(b.toString('latin1', i + 3, i + 14));
+      if (label === 0xf9 || loop) out.push(b.subarray(i, end));
+      i = end; continue;
+    }
+    return null; // not a block where one must be: its structure can't be walked
+  }
+  return Buffer.concat(out);
+}
+// The last check on what goes out: nothing in it may still read as metadata (EXIF, XMP, IPTC, GPS, C2PA). A damaged
+// length the walk above can't see (a kept segment or chunk swallowing the next one) is caught here. Our own rotation
+// (a JPEG's EXIF segment) is added only after it.
+const META_MARKS = ['Exif\0\0', 'http://ns.adobe.com/', 'x:xmpmeta', 'Photoshop 3.0', 'GPSLatitude', 'c2pa.'].map((s) => Buffer.from(s, 'latin1'));
+const leftMetadata = (buf) => META_MARKS.some((m) => buf.includes(m));
+/** A picture's bytes without its metadata (see above); a kind it doesn't know (bmp) as it is; null when its structure
+ *  can't be walked or something of its metadata would still go through (damaged): then it isn't handed on as it is.
+ *  rotation: false for a copy already turned upright in its pixels (its rotation would turn it twice). */
+export function stripMetadata(buf, type, { rotation = true } = {}) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? []);
+  try {
+    let out = b;
+    if (type === 'image/jpeg') out = stripJpeg(b);
+    else if (type === 'image/png') out = stripPng(b, rotation);
+    else if (type === 'image/webp' && b.toString('latin1', 0, 4) === 'RIFF') out = stripWebp(b);
+    else if (type === 'image/gif' && b.length > 13) out = stripGif(b);
+    if (!out || leftMetadata(out)) return null;
+    const turn = type === 'image/jpeg' && rotation && out !== b ? jpegOrientation(b) : 1;
+    return turn > 1 ? Buffer.concat([out.subarray(0, 2), rotationOnly(turn), out.subarray(2)]) : out;
+  } catch { return null; }
+}
+/** A named thing's picture: its Wikipedia summary thumbnail (query), a picture URL the model already found, or a
+ *  picture file on this computer (path), read by loadLocal (the tools' own, under read_file's safety rules; it stays
+ *  on this computer). No loader, no local pictures. */
+export async function photoFor({ query, url, path }, { fetchImpl = fetch, loadLocal = null } = {}) {
+  if (path) {
+    if (typeof loadLocal !== 'function') throw new Error("Pictures on this computer can't be shown here.");
+    const got = await loadLocal(path);
+    return { src: got.src, title: got.title, credit: 'This computer' };
+  }
   if (url) return { src: await imageData(url, { fetchImpl, max: LIMITS.photoBytes }), credit: new URL(url).hostname.replace(/^www\./, '') };
   // Titles are case-sensitive after the first letter, which Wikipedia always capitalises.
   const title = String(query).trim().replace(/\s+/g, '_'), page = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title.charAt(0).toUpperCase() + title.slice(1))}`;
@@ -491,16 +698,16 @@ const LOOKABLE = /^image\/(png|jpe?g|gif|webp)$/;
 /** The pictures the model has looked at (the see_photo tool). Labels go on a picture by where its parts are, which
  *  the model can't know for a picture it hasn't seen: a labelled photo is refused until its picture has been looked
  *  at, and the card then shows that very picture. */
-export function createPhotos({ fetchImpl = fetch, max = 12 } = {}) {
+export function createPhotos({ fetchImpl = fetch, max = 12, loadLocal = null } = {}) {
   const seen = new Map();
-  const key = (m) => (m.url ? `url ${String(m.url).trim()}` : `query ${String(m.query ?? '').trim().toLowerCase().replace(/[\s_]+/g, ' ')}`);
+  const key = (m) => (m.path ? `path ${String(m.path).trim()}` : m.url ? `url ${String(m.url).trim()}` : `query ${String(m.query ?? '').trim().toLowerCase().replace(/[\s_]+/g, ' ')}`);
   return {
     /** Fetches the picture a photo mark would show and returns it for the model to look at: { title, mediaType, data }. */
-    async see({ query, url }) {
-      if (!query && !url) throw new Error('Give query (a thing with a Wikipedia page) or url (a link to a picture).');
-      const got = await photoFor({ query, url }, { fetchImpl }), m = /^data:([^;]+);base64,(.*)$/s.exec(got.src);
+    async see({ query, url, path }) {
+      if (!query && !url && !path) throw new Error('Give query (a thing with a Wikipedia page), url (a link to a picture) or path (a picture file on this computer).');
+      const got = await photoFor({ query, url, path }, { fetchImpl, loadLocal }), m = /^data:([^;]+);base64,(.*)$/s.exec(got.src);
       if (!m || !LOOKABLE.test(m[1])) throw new Error("That picture is a kind that can't be looked at here (a drawing file or an icon). Try another picture, or show this one without labels.");
-      const k = key({ query, url });
+      const k = key({ query, url, path });
       seen.delete(k); seen.set(k, got);
       while (seen.size > max) seen.delete(seen.keys().next().value);
       return { title: got.title ?? '', mediaType: m[1] === 'image/jpg' ? 'image/jpeg' : m[1], data: m[2] };
@@ -509,13 +716,13 @@ export function createPhotos({ fetchImpl = fetch, max = 12 } = {}) {
     unseen(beats) {
       for (const [i, b] of (beats ?? []).entries()) for (const [j, m] of b.marks.entries()) {
         if (m.kind !== 'photo' || !m.labels?.length || seen.has(key(m))) continue;
-        const how = JSON.stringify(m.url ? { url: m.url } : { query: m.query });
+        const how = JSON.stringify(m.path ? { path: m.path } : m.url ? { url: m.url } : { query: m.query });
         return `beat ${i + 1} mark ${j + 1} (photo): labels go on a picture you have looked at, or they land in the wrong places. First call see_photo with ${how}, then draw again with each label's x and y read off that picture. (A photo without labels needs no look.)`;
       }
       return null;
     },
     /** The picture for a photo mark: the one looked at, else fetched now. */
-    get: async (m) => seen.get(key(m)) ?? photoFor({ query: m.query, url: m.url }, { fetchImpl }),
+    get: async (m) => seen.get(key(m)) ?? photoFor({ query: m.query, url: m.url, path: m.path }, { fetchImpl, loadLocal }),
   };
 }
 const icons = new Map();

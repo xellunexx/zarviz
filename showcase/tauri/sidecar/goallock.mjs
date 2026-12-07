@@ -8,6 +8,10 @@ import { writeFileAtomic } from './agentops.mjs';
 
 export const JOURNAL_VERSION = 1;
 export const MAX_EVENT_BYTES = 16 * 1024;
+// What the derived state (state.json) holds: raise it whenever initialJobState/applyJournalEvent derive something new,
+// so a cache written by older code is replayed from the journal once instead of being trusted without the new fields.
+// 2: goal.proposed / goal.proposalDeclined.
+export const STATE_DERIVATION = 2;
 
 export const STATES = Object.freeze([
   'grilling',
@@ -96,6 +100,7 @@ export const TRANSITIONS = Object.freeze({
 });
 
 const ORACLE_FIELDS = ['goalSentence', 'command', 'expected', 'cwd', 'targetType'];
+export const ORACLE_MAX_BYTES = 7000;
 
 export function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -117,7 +122,17 @@ function normalizeOracle(raw) {
   if (!['git', 'non-git'].includes(out.targetType)) {
     throw new Error(`Oracle targetType must be "git" or "non-git", got "${out.targetType}".`);
   }
+  // Small enough that the goal fits its journal events (job.created keeps it as the proposal, oracle.locked as the
+  // locked goal) under MAX_EVENT_BYTES, whatever the script.
+  const bytes = Buffer.byteLength(canonicalJson(out), 'utf8');
+  if (bytes > ORACLE_MAX_BYTES) {
+    throw new Error(`The goal and its proof are too long (${bytes} bytes; at most ${ORACLE_MAX_BYTES}). Shorten the goal sentence or the proof command.`);
+  }
   return out;
+}
+// A proposal read back from a journal: kept only if it could be locked as it is.
+function lockableOracle(raw) {
+  try { return raw ? normalizeOracle(raw) : null; } catch { return null; }
 }
 
 export function oracleHash(oracle) {
@@ -219,6 +234,10 @@ function initialJobState(ev) {
       lockedAt: null,
       lockedCardId: null,
       history: [],
+      // The goal Jarvis proposed on the goal-lock card, kept so the card can be raised again after a restart (card
+      // nonces are memory-only); proposalDeclined once Xel said no to it, so it is never raised again.
+      proposed: lockableOracle(d.proposedOracle),
+      proposalDeclined: false,
     },
     acceptance: {
       lastRunAt: null,
@@ -275,6 +294,10 @@ function applyJournalEvent(state, ev) {
     state.acceptance.passedForOracleSha = null;
     state.acceptance.matchedExpected = false;
     if (d.toState && STATE_SET.has(d.toState)) state.state = d.toState;
+    return state;
+  }
+  if (ev.type === 'card.declined') {
+    if (d.kind === 'goal_lock' && state.goal) state.goal.proposalDeclined = true;
     return state;
   }
   if (ev.type === 'job.paused') {
@@ -420,6 +443,7 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
     const buf = fs.existsSync(jPath) ? fs.readFileSync(jPath) : Buffer.alloc(0);
     const cache = {
       v: JOURNAL_VERSION,
+      derive: STATE_DERIVATION,
       jobId,
       journalBytes: buf.length,
       journalSha256: sha256Buffer(buf),
@@ -466,21 +490,24 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
     const actualBytes = rawBuf.length;
     const actualSha = sha256Buffer(rawBuf);
 
-    // Fast path: trust state.json ONLY when both journalBytes and journalSha256 match.
+    // Fast path: trust state.json ONLY when both journalBytes and journalSha256 match, written by this derivation.
     const sPath = statePathOf(jobId);
     if (fs.existsSync(sPath)) {
       try {
         const cached = JSON.parse(fs.readFileSync(sPath, 'utf8'));
         if (
           cached?.v === JOURNAL_VERSION
+          && cached.derive === STATE_DERIVATION
           && cached.jobId === jobId
           && cached.journalBytes === actualBytes
           && cached.journalSha256 === actualSha
           && cached.state
           && typeof cached.state === 'object'
         ) {
-          jobs.set(jobId, cached.state);
-          return cached.state;
+          // A cached proposal passes the same check as a replayed one: kept only if it could be locked.
+          const state = cached.state.goal ? { ...cached.state, goal: { ...cached.state.goal, proposed: lockableOracle(cached.state.goal.proposed) } } : cached.state;
+          jobs.set(jobId, state);
+          return state;
         }
       } catch {
         // Corrupt state.json falls through to full journal replay.
@@ -590,9 +617,12 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
     skillsRequired = [],
     unattended = true,
     actor = 'jarvis',
+    proposedOracle = null,
   } = {}) {
     const existingIds = new Set(jobs.keys());
     const id = mintJobId(slug, { now: now(), existingIds });
+    // The proposed goal goes into the journal (never a nonce): checked here, so a bad one fails before any card.
+    const proposal = proposedOracle == null ? null : normalizeOracle(proposedOracle);
     const state = appendEvent(id, {
       type: 'job.created',
       actor,
@@ -603,6 +633,7 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
         baseSha: String(baseSha ?? ''),
         skillsRequired: Array.isArray(skillsRequired) ? skillsRequired.map(String) : [],
         unattended: unattended !== false,
+        ...(proposal ? { proposedOracle: proposal } : {}),
       },
     });
     return cloneState(state);
@@ -740,7 +771,7 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
       if (job.state !== 'awaiting_closeout_card') {
         throw new Error(`closeout requires state "awaiting_closeout_card", got "${job.state}".`);
       }
-      pendingCards.delete(card.cardId);
+      for (const [id, c] of pendingCards) if (c.jobId === job.id) pendingCards.delete(id); // a finished job keeps no card
       const next = appendEvent(job.id, {
         type: 'job.closed',
         actor: 'operator',
@@ -777,7 +808,9 @@ export function createGoalLock({ dataDir, now = () => Date.now() } = {}) {
       if (TERMINAL_SET.has(job.state)) {
         throw new Error(`Cannot abandon terminal job "${job.id}".`);
       }
-      pendingCards.delete(card.cardId);
+      // A finished job keeps no card: any other card still waiting for it (its goal card, say) goes too, so it can't
+      // keep Jarvis's clicks blocked or be decided later.
+      for (const [id, c] of pendingCards) if (c.jobId === job.id) pendingCards.delete(id);
       const next = appendEvent(job.id, {
         type: 'job.abandoned',
         actor: 'operator',

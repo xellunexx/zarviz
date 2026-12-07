@@ -21,7 +21,7 @@ import { createProjectMap } from './projectmap.mjs';
 import { buildCanon05Telemetry, buildPacket, prepareAgentHandoff, profileFor } from './handoff.mjs';
 import { createCodeTools, findClaudeCode } from './codetools.mjs';
 import { agentsRoot, assertLauncherRoute, cliRoute, createAgents, holdAfterLaunch, newsDesk, pickContinuationSpec, wantsAgent } from './agents.mjs';
-import { agentEvents, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
+import { agentEvents, longCallWatch, modelWatch, retryAfterSilentModel } from './agentstream.mjs';
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
   AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
@@ -985,7 +985,7 @@ let lastInlinedSkills = [];
 let turnGateResults = [];
 const recordGateResult = (r) => { if (r) turnGateResults.push({ ...r, at: Date.now() }); };
 const briefGate = { desktopDir: resolveDesktopDir() };
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn, toolInFlight, goalCards: goalCardsWaiting } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nextTurn, toolInFlight, goalCards: goalCardsWaiting, raisePanelCard, goalProofRunning } = createTools({
   briefGate,
   getActiveIntents: () => currentTurnIntents,
   getRequiredSkills: () => [...turnRequiredSkills],
@@ -1281,6 +1281,7 @@ When you write as ${userName} (an email, a message, a post, a form answer), soun
 Their facts are theirs: never invent ${userName}'s details (a name, address, account, date, link, number, or who someone is) or fill in dummy data where theirs belongs. Use what they told you, what you remember and what's on screen; if something only they know is still missing, do the part that doesn't need it, then ask one short, bundled question for the rest. On a small ambiguity, take the likeliest reading and go.
 Anything that goes to other people (an email, message, post, comment, invite) is a draft until ${userName} has seen that exact text and said yes, unless they dictated it word for word: write it, show it, then wait.
 You can really help: inspect the screen or one window, open apps/sites/files, read/search files, search the web (web_search) and read pages (web_fetch, with offset to read on), and when allowed write files, run commands${HANDS_OK ? ' and work other apps (read_window, then act_in_app)' : ''}; current permission is in <live-state>. You can also connect MCP apps (add_connection), install skills (install_skill) and schedule background work (schedule_job) when asked: offer these rather than saying you can't.
+Never write a file's bytes (base64) into a tool call; pass its path (a picture on this computer: draw's photo with path). Writing them out takes minutes.
 Show, don't just tell: use draw for app walkthroughs, marks, explanations, comparisons and teaching; say only the short version. Pick the fitting card: physical mechanism=model, process=flow, comparison=table, quantities=bars/graph, place=map, order/history=timeline, maths=math/geometry, object parts=see_photo + labels, quiz=quiz, compound=molecule. One or two cards, never repeated as "- " points. Don't draw quick facts, opinions/advice, small talk, yes/no, one-line answers, or when told not to. Before draw, answer anything else in one short line; after it, add one new short line or nothing.
 Trust your earlier answers: screenshots and window reads are trimmed from the conversation after a while to save space, so an earlier answer may rest on something you can no longer see. That doesn't make it wrong; never "correct" or take back an earlier answer for that reason.
 The screen keeps changing: ${userName} switches pages, tabs, apps and windows between messages. For every new request about the screen ("this page", "here", "where's X"), work from a fresh look (draw or click_text with text, read_window or a screenshot made now), never from what you saw for an earlier request. If they say you marked the wrong thing, look again before retrying.
@@ -2505,7 +2506,17 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     lastReply = ''; lastFailed = false; lastInput = null;
     let fresh = false, answered = false, thoughtSent = false, thinkingOpen = true; // the reply that matters is the last turn's text (after any tool calls)
     let writing = null; // the beat timer while a tool call is being written
-    const doneWriting = () => { clearTimeout(writing); writing = null; };
+    // A tool call that takes long to write (a file's bytes pasted into it hung a request for four minutes): its size
+    // on the activity line, then said once, so it's never a silent wait the user can't see into.
+    const longCall = longCallWatch({
+      onShow: (kb, ms) => { logLine('long_call', { turn, kb, ms }); activityStream.emit({ turn, phase: 'tool', state: 'running', text: `Writing a long command (${kb} KB)` }); },
+      onSpeak: () => {
+        if (!busy || turnVoice !== voice) return;
+        const line = 'This is taking long; say stop if you want me to stop.';
+        say(line, 'concerned'); voiceOnly(line, voice);
+      },
+    });
+    const doneWriting = () => { clearTimeout(writing); writing = null; longCall.reset(); };
     // Nothing back from the model for a long while (a hung connection, Claude Code retrying out of sight): give up
     // and say so, instead of waiting silently forever with every later request queued behind it.
     // An agent request's words wait until it's clear whether an agent launched: then they're dropped (the launch is
@@ -2602,6 +2613,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       // coming, so say it now rather than once the call has fully streamed (a drawing can take 15 s on some models).
       else if (e.type === 'toolcall_delta') {
         spoken?.flush();
+        longCall.delta(e.chars ?? 0);
         // Still writing a tool call after a second with nothing said (a drawing on a slow model): a short beat (never over an open mic).
         writing ??= setTimeout(() => { if (busy && !voiceBusy && turnVoice === voice) voice?.beat(); }, 1000); // not after the request ended
       }
@@ -3529,7 +3541,7 @@ function panelState() {
     memorySinks: sinks.status(),
     skills: listSkills().map((k) => ({ slug: k.slug, name: k.name, description: k.description, readonly: !!k.readonly })), learnSkills: resolveCaptureSwitches(config).learnSkills, learnFacts: resolveCaptureSwitches(config).learnFacts, ctxLayers: config.ctxLayers === 'on', keywordSplitHint: lastSplitHint,
     commitments: openCommitments().map((c) => ({ id: c.id, text: c.text, due: c.due ?? null, when: c.due ? `${fmtWhen(c.due)}${c.repeat ? ` · repeats ${repeatLabel(c.repeat)}` : ''}` : '', overdue: !!(c.due && c.due < Date.now()), repeat: c.repeat ?? null })),
-    goalJobs: goalLock ? goalJobRows(goalLock.listJobs(), { waiting: goalCardsWaiting(), fmtWhen }) : null,
+    goalJobs: goalLock ? goalJobRows(goalLock.listJobs(), { waiting: goalCardsWaiting(), fmtWhen, isProofRunning: goalProofRunning }) : null,
     look: config.look ?? DEFAULT_LOOK, looks: LOOKS.map(([id, label]) => [id, label]), name: lookName(),
     size: sizeNow(), sizes: SIZES,
     voiceMode: voiceModeOf(config), replies: VOICE_ON() ? 'voice' : 'text', tts: tts().id, voiceFx: voiceFxMode(), fishKey: hasVoiceKey('fish'), geminiKey: hasVoiceKey('gemini'),
@@ -3825,6 +3837,10 @@ async function onMenu(id, via) {
   else if (id === 'goal_show') {
     const t = tools.find((x) => x.name === 'goal_lock');
     if (t) t.execute({ action: 'show' }, {}).then((r) => { logLine('goal_card_show', { result: String(r).slice(0, 200) }); panel(); }).catch((e) => panelNote(String(e?.message ?? e), true));
+  }
+  // Locked projects tab: Abandon raises the trusted Abandon card for that job; only Xel's click on the card decides it.
+  else if (id.startsWith('goal_abandon:')) {
+    raisePanelCard(id.slice(13), 'abandon').then((r) => { logLine('goal_card_abandon', { result: String(r).slice(0, 200) }); panel(); }).catch((e) => panelNote(String(e?.message ?? e), true));
   }
   else if (id === 'panel') send({ type: 'panel_show' });
   else if (id === 'quit') send({ type: 'quit' });

@@ -611,9 +611,12 @@
         el('small', { className: x.failed ? 'late' : '', textContent: `${x.label} · ${x.id}` }),
         x.command ? el('small', { className: 'wrap', textContent: `Proof: ${x.command} → expects “${x.expected}”` }) : null,
         x.accept ? el('small', { className: x.accept.passed ? '' : 'late', textContent: `Last proof: ${x.accept.passed ? 'passed' : 'failed'}${x.accept.exitCode != null ? ` (exit ${x.accept.exitCode})` : ''} · ${x.accept.when}` }) : null,
-        x.card ? el('small', { className: 'late', textContent: x.onScreen ? `Card on screen: ${x.cardLabel}` : `Card waiting for you: ${x.cardLabel}` }) : null),
+        x.card ? el('small', { className: 'late', textContent: x.onScreen ? `Card on screen: ${x.cardLabel}` : `Card waiting for you: ${x.cardLabel}` }) : null,
+        !x.card && x.next && !x.terminal ? el('small', { className: 'wrap', textContent: `Next: ${x.next}` }) : null),
       el('span', { className: 'row-btns' },
-        x.canShow && !x.onScreen ? link('Show card', () => act('goal_show'), { k: `goal_show:${x.id}`, aria: `Show the card for ${x.goal || x.id}` }) : null)),
+        x.canShow && !x.onScreen ? link('Show card', () => act('goal_show'), { k: `goal_show:${x.id}`, aria: `Show the card for ${x.goal || x.id}` }) : null,
+        // Ends a job that can't move any more; it only raises the Abandon card, which takes your own click to decide.
+        x.canAbandon ? link('Abandon', () => act(`goal_abandon:${x.id}`), { k: `goal_abandon:${x.id}`, aria: `Abandon ${x.goal || x.slug || x.id}` }) : null)),
     { label: 'Locked projects', empty: state.goalJobs == null ? 'Goal Lock is off in this Jarvis.' : 'No locked projects yet. Give me project work and I will ask you to lock its goal.' });
     const open = list.filter((x) => !x.terminal).length;
     return [el('div', { className: 'group paged', role: 'tabpanel', id: 'mem-panel', 'aria-labelledby': 'tab-goals' }, box), foot(list.length ? el('p', { className: 'usage', textContent: `${open} open · ${list.length - open} closed` }) : null, nav)];

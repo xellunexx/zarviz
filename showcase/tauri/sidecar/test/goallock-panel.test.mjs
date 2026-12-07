@@ -55,7 +55,7 @@ const panelJs = read('../../../panel/panel.js'), side = read('../sidekick.mjs');
 assert.match(panelJs, /\['goals', `Locked projects/, 'a Locked projects tab next to Commitments');
 assert.match(panelJs, /function goalList\(\)/);
 assert.match(panelJs, /act\('goal_show'\)/);
-assert.match(side, /goalJobs: goalLock \? goalJobRows\(goalLock\.listJobs\(\), \{ waiting: goalCardsWaiting\(\), fmtWhen \}\) : null/);
+assert.match(side, /goalJobs: goalLock \? goalJobRows\(goalLock\.listJobs\(\), \{ waiting: goalCardsWaiting\(\), fmtWhen, isProofRunning: goalProofRunning \}\) : null/);
 assert.match(side, /id === 'goal_show'/);
 assert.match(side, /MUTATORS = new Set\(\['createJob', 'transition', 'issueCard', 'resolveCard', 'recordEvent'\]\)/, 'every journal write redraws the panel');
 

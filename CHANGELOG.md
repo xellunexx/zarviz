@@ -2,6 +2,152 @@
 
 ## Unreleased
 
+### Jarvis Goal Lock: no job hangs without a way out, and Jarvis says in words what each job waits for (2026-12-07)
+- **What the user saw:** asked whether Goal Lock's hooks fired on the last locked job, Jarvis said "no card, record and card diverged", and said the imaclown 06:33 and photo 07:02 locks hang.
+- **Measured in the day log and the live Goal Lock journals (read only):**
+  - `goal_lock status` returned only raw state names such as `waiting_operator_notice` and `grilling`. The model read them as "a card is missing". No card was missing:
+    - 06:33: the user had declined its goal card.
+    - 06:34: its proof failed (exit 1).
+    - 07:02 and Kompas: goal locked, work in progress.
+    - None of them expects a card.
+  - **The real illnesses:**
+    1. A goal card lives only in memory. The goal it proposed was not journaled, so a card lost when Jarvis restarted could never come back, and its job sat in `grilling` for good.
+    2. No job could be ended. The model may not abandon a job (design P6), and the panel had no Abandon either.
+    3. Status gave no words. Nothing said whether a card waits or what moves the job next.
+  - **"Hooks":** the Goal Lock lane check (sweep) was never wired into Jarvis. Its boot, tick and route steps (design T5/T6) were never built. So no lane check ever ran for any job, and nothing fired. This is not changed here (see "Not built").
+- **Fixes:**
+  - The proposed goal is journaled in `job.created`. `show` raises a lost goal card again with it. A card the user declined is never raised again (`card.declined` is replayed). Old state caches are replayed from the journal (`STATE_DERIVATION`).
+  - `status` gives, per job: the old fields first, then in words what it waits for and what moves it next. These are the panel's own words (`goalNextStep`), for example "no card is expected" or "only Xel can end it: Abandon on the Locked projects tab". When no lane check has run, it says "not measured".
+  - The Locked projects tab has a next-step line and an **Abandon** link for every open job. The sidecar raises the trusted Abandon card (`raisePanelCard`), and only the user's own click decides. The model still cannot abandon, and its `show` never raises the Abandon card.
+  - Abandoning or closing a job drops all of that job's cards, so no stale card keeps Jarvis's clicks blocked.
+- **Review** (2 lenses), each finding fixed with a test that failed first:
+  - `show` raised a list it read once, so a card whose job had just ended was still raised. Now each card is checked when its turn comes.
+  - The model's `show` could raise a waiting Abandon card. It no longer can.
+  - The panel looked only at a job's first card. It now sees every card: no Show or Abandon while one is on screen, and the row lists them all.
+  - A proposal read back from a journal is kept only if it could be locked as it is.
+  - A goal and proof over 7,000 bytes is refused by name. Before, it hit the 16 KB journal-event limit.
+  - A proof cut off by a restart said "running now" for good. It now says it was cut off. `verify` records the cut-off run as failed and runs it again.
+- **Check round** (2 lenses on the fixes above, each finding reproduced by script). Fixed, each with a test that failed first:
+  - **One card of a job on screen at a time.** The model's `show` raised a job's goal card while the panel's Abandon card for that job was on screen. Measured: the goal got locked behind the Abandon card. The reverse also happened: the panel's Abandon stacked on the model's goal card. After the job ended, the leftover card's click threw "Unknown … Goal Lock card".
+    - Now `raiseGoalCard` (used by `show`, the panel and `verify`) holds back a card while another card of its job is up, and says so.
+    - A card answered after its job ended elsewhere now says the answer decides nothing.
+  - **Show card and `show` now agree.** After a restart, a waiting Abandon card stopped `show` from bringing back the lost closeout card, while the panel still offered Show card. Now only a goal, closeout or other non-Abandon card stops that.
+  - An unanswered Abandon card now points to the Locked projects tab, not to `show` (which never raises it).
+  - A state cache's proposal now passes the same check as a replayed one. A crafted cache could put a goal that could not be locked on a card, and Xel's click on it threw.
+  - P6 was checked by both lenses: no path found for the model to raise or decide an Abandon or Closeout card, or to end a job.
+- **Measured** on a copy of the live Goal Lock data, with the new code:
+  - 06:33: "Goal card declined · nothing locked … only Xel can end it: Abandon".
+  - 06:34: "proof failed (exit 1); no card is expected".
+  - 07:02 and Kompas: "goal locked; no card is expected now".
+  - "Lane check … not measured".
+  - `show`: "No Goal Lock card is waiting".
+  - The panel offers Abandon on all four.
+- **Tests:** new `test/goallock-recover.test.mjs`, 13 blocks. Each review and check-round fix was reverted alone, and its block failed. The `goallock-panel` wiring regex now includes the proof-running check.
+- **Not built:**
+  - The lane-check wiring (design T5/T6). Until it is built, Goal Lock cannot see whether a job's work is moving.
+  - Job 06:34's locked proof expects the text "214/214". The suite has grown since, so it can never pass. That job can only be abandoned.
+
+### Jarvis: a picture on this computer goes on a photo card by its path, and a file's bytes in a tool call are refused (2026-12-07)
+- **The illness:** Jarvis had no way to show a picture file from this computer. Photo cards took only a Wikipedia name or a web link. So to show a local picture, the model pasted its bytes as base64 into a hologram's custom code: 36,192 characters, about 4 minutes of streaming. Each streamed piece counted as "the model is alive", so the stall watch never fired. Everything said meanwhile waited behind it.
+- **1. Root cause, the missing capability:**
+  - Draw's `photo` mark and `see_photo` now take `path`: a jpg, png, gif, webp or bmp file on this computer.
+  - It is read under read_file's own safety rules (`checkRead`: no secret or private folders) and checked by its bytes, not its name.
+  - Over 800 KB, or a bmp, it is shrunk on this computer to a JPEG under the limit: System.Drawing on Windows, sips on a Mac. The sides tried are 1568, then 1024, then 640 px.
+  - It reaches the overlay as a data URL. The overlay never gets the path.
+  - Where the picture goes:
+    - A card's picture stays on this computer.
+    - `see_photo` sends the picture to the model, like a screenshot. That is what looking means.
+    - Metadata is never handed on, on any computer: where a photo was taken (GPS), the camera's serial, captions, C2PA, a phone's extra images.
+    - Node strips it from the bytes by an allow list. Only what draws the picture stays:
+      - JPEG: JFIF, the ICC colour profile, Adobe's colour flag, tables and scans (progressive too). It ends at its own end marker, so appended previews and motion-photo video go.
+      - PNG: the picture's and rendering chunks, nothing after IEND.
+      - WebP: picture, alpha, animation and ICC.
+      - GIF: frames, timing and the loop block.
+    - A picture whose structure can't be walked is copied fresh and stripped, or refused. It is never passed on as it is.
+    - Only the rotation stays (JPEG and PNG), alone, so the picture shows upright.
+    - A turned JPEG or PNG is copied upright into its pixels, so the model and the card see the same picture.
+    - Mac is not measured: sips and WebKit there were not run.
+  - Hologram media mode does not take a path, on purpose: it may send to an outside 3D service.
+- **2. Guard:**
+  - The system prompt says: "Never write a file's bytes (base64) into a tool call; pass its path".
+  - The hologram tool says: "Never embed a file's bytes; local picture: draw photo path."
+  - The draw tool lists `path=local picture file`.
+  - The descriptions were trimmed to stay inside the 16,500-character tool-description budget (`ctx-deep.test.mjs`). It now measures 16,451.
+  - `guardTools` (loopguard.mjs) wraps every tool. It refuses any call whose arguments hold 4,000 or more characters of base64, before the tool runs, with "pass its path instead".
+  - That counts base64 on one line, wrapped, or split up as code at any indent: quoted chunks joined with `+`, `.` or `..`, arrays of lines, YAML blocks, `\n` escapes, Python `b"..."`, JSON's `\/`.
+  - A split-up run counts only when it looks like a file's bytes: mixed case and digits, and `+` or `/` in about 1 of 32 letters.
+  - So lists never count: words, ids, UUIDs, hex, padded digests, checksummed addresses, base58 keys, content ids, paths.
+  - Not caught, on purpose: base64 of plain text, and very long lists of unpadded base64 digests.
+  - The day log gets `tool_outcome` `reason: inline_bytes` with only the count.
+- **3. Seeing it:**
+  - When one tool call has been streaming for 20 s, the activity line shows "Writing a long command (N KB)".
+  - At 90 s Jarvis says once: "This is taking long; say stop if you want me to stop." The spoken Stop shipped earlier today.
+  - The day log gets `long_call`.
+- **Not edited:** the user's own skill "show local picture" in Jarvis's Data folder. Its claim that both display tools refuse file paths is now out of date. Only the user changes their skills.
+- **Tests:** new `test/local-photo.test.mjs` covers:
+  - schema, check and byte sniffing;
+  - the local loader and the looked-at cache by path;
+  - the real tools on a temp PNG: the data URL reaches the overlay, no path; see_photo returns the picture;
+  - refusals: not a picture, picture name on other bytes, `.ssh`, missing file;
+  - a 900 KB bmp really shrunk to a JPEG under 800 KB through System.Drawing;
+  - metadata stripping for JPEG (rotation kept, GPS, XMP and IPTC gone), PNG and WebP;
+  - the guard: a data URL in code, wrapped base64, nested args, a 36 KB hologram call refused and never run; short runs and long prose pass;
+  - the watch's 20 s and 90 s points and its reset;
+  - the request-loop wiring and the prompt rule.
+- **Independent review** (3 lenses, each finding checked by a refuter). Fixed, each with a test that failed first:
+  - **The guard refused plain lists:** it joined every line, so a list with one UUID, id or word per line over about 4 KB read as base64. Lines are now joined only when they look like wrapped base64: long lines of the same width, mixing upper case, lower case and digits. A list of UUIDs, ids, CRLF words, dashes or SHA-256 hashes now passes. Base64 wrapped at 64 or 76 is still caught.
+  - **Phone photos came out sideways when shrunk on Windows:** GDI+ drops the EXIF rotation. The rotation is now applied. Measured: a 640×480 JPEG carrying Orientation 6 and a GPS pointer came out 480×640, with no EXIF in it.
+  - **Round 2** (checked the round-1 fixes):
+    - Base64 written as code slipped past the guard: quoted `+` chunks, Python joins, arrays of lines, indented or YAML blocks, trailing spaces, `\n` escapes. Now caught, 8 shapes tested.
+    - Metadata still went out on a Mac (sips keeps it), on Linux, and for WebP, which GDI+ can't open. It is now stripped in Node for every kind.
+    - The shrink script ran on after an error. It now stops on the first one.
+    - The full suite then caught a real regression: the new descriptions took the tool budget to 16,602 characters, over the 16,500 limit. They were trimmed to 16,451.
+  - **Round 3:**
+    - `draw.mjs` held literal NUL bytes (from `'Exif\0\0'`), so grep treated it as binary. The source now uses escapes and has 0 NULs.
+    - The guard refused lists of long mixed-case ids (checksummed addresses, base58, content ids). It also missed base64 indented 12 or more spaces, Python `b"..."` lines, JSON `\/`, and PHP or Lua joins. Both are fixed by the bytes-like test and wider code glue.
+    - Stripping used a deny list, so MPF, C2PA, APP3/11/12, appended images, PNG private chunks, WebP C2PA and GIF comments or XMP got through. It is now an allow list.
+    - Measured: Windows `System.Drawing` opens the stripped JPEG at 640x480.
+  - **Round 4**, a convergence check: 6 claims refuted, 2 small ones real and fixed:
+    - A turned PNG lost its rotation. It now keeps an orientation-only `eXIf` chunk, like JPEG; every CRC was checked against zlib.
+    - One unbroken line of DNA, protein, digits or hex was refused. A single line now has to mix cases and digits, as bytes do; base64url is still caught.
+  - **Round 5**, final check on those two fixes. 4 measured defects, fixed with tests that failed first:
+    - A big turned PNG came out sideways, because GDI+ doesn't read a PNG's `eXIf`. The rotation is now worked out in Node for JPEG and PNG and handed to the copy: System.Drawing turns it, sips gets `-r`/`-f`. Every turned JPEG or PNG is copied upright, so the model sees what the card shows. Measured on Windows: a 640×480 PNG over 800 KB carrying Orientation 6 came out 480×640.
+    - A JPEG cut off inside its EXIF threw `ERR_OUT_OF_RANGE`. Its segments are now read only up to the file's end.
+    - Such a JPEG also passed its partial GPS on. It is now damaged: copied fresh or refused.
+    - An `eXIf` after the picture data (which browsers ignore) was moved to where it counts. It is now ignored too.
+    - Copies are stripped of their own rotation tag, so nothing is turned twice.
+  - **Round 6**: rotation checked in all 8 orientations, with no defects. Damaged files were swept one byte at a time, and some metadata got through:
+    - A damaged PNG length let one kept chunk carry the next one inside it. Every PNG chunk's CRC must now check out, the header (13 bytes) must come first and the end chunk must be reached.
+    - A JPEG kept reserved or invalid marker codes, which could hold EXIF. Only markers a picture holds are now walked.
+    - A damaged byte in a JPEG's coded data read as a scan header that swallowed a trailer's EXIF. A scan header must now be exactly 6 + 2 per component (1–4).
+    - A JFIF thumbnail (JFXX) was kept. It now goes.
+    - A WebP chunk running past the end was clipped and kept. It is now damaged.
+    - Last check on everything that goes out: nothing in it may still read as metadata (`Exif\0\0`, Adobe XMP namespace, `x:xmpmeta`, `Photoshop 3.0`, `GPSLatitude`, `c2pa.`). This catches a kept segment whose damaged length swallows the next one, which the walk can't see. A JPEG's own rotation segment is added only after this check.
+    - Anything that fails these checks is damaged: it is copied fresh or refused.
+    - **Measured, same single-byte damage sweep, before → after:** JPEG with EXIF, XMP, IPTC, a comment and a trailer: 49 leaks → 0. PNG with tEXt, eXIf, iTXt and zTXt: 4 leaks → 0. Healthy files still pass.
+    - **Real files on this computer** (Windows wallpapers, Program Files, the repo): 194 JPEG, 3,724 PNG, 62 GIF and 47 WebP. Before: 0 damaged. After: 3 damaged, Go's own deliberately broken test PNGs (`invalid-crc32`, `invalid-noend`, `invalid-trunc`). Slowest strip 33 ms.
+    - **Not covered:**
+      - A WebP whose EXIF chunk is raw TIFF (no `Exif` header), swallowed by a damaged length of the chunk before it.
+      - A GIF comment swallowed by a damaged sub-block size.
+      - Neither has a signature to catch, and both need a damaged file. A third party's crafted file carries only that party's metadata.
+    - **Round-6 review** (read only, by scripted byte damage). It found 8 more ways through, all from one cause. The strippers keep a segment or block by its code, without checking what is inside it, and the last check looks only for six strings. **Not fixed: patching stopped here, and the approach is for the user to choose.** The ways through:
+      - JPEG, one or two damaged bytes:
+        - A COM or APPn whose marker code is damaged into a table code is kept whole. Its comment, Ducky, binary EXIF GPS or raw IPTC goes with it.
+        - A kept segment's damaged length swallows the next COM or the trailer.
+        - A damaged EOI lets the scan walk copy the phone trailer.
+      - GIF:
+        - A damaged extension label or introducer keeps a comment as a GCE or an image.
+        - A damaged colour-table size can return the whole file unchanged.
+        - Extra sub-blocks after NETSCAPE or a GCE are kept (valid GIF).
+      - WebP: chunks inside an animation frame (ANMF) are kept unchanged, EXIF included (valid WebP).
+      - Not a leak, but one regression: a valid JPEG with FF fill bytes before a restart marker is treated as damaged. It is copied fresh or refused.
+  - **The file name replaced the model's title on the card:** a title the model gave is now kept.
+  - **Two pictures shrunk at once could share a temp file:** each copy now gets its own name.
+  - Refuted or kept on purpose:
+    - An MCP server that wants inline base64 is refused. That is the rule.
+    - A card shows the picture the model looked at, even if the file changed since. That is by design: the labels were placed on that picture.
+- **Measured:** before the fix the new test failed: `draw.mjs does not provide an export named 'sniffPicture'`. After it, every block passed, including "big picture shrunk". The review-fix tests first failed at "the title the model gave is kept" (`actual: 'cat.png'`). After the fixes, every block passed.
+
 ### Cleanup: the retired jbuz checkout removed, stale worktrees and merged branches gone (2026-12-07)
 - **Backup first:** `C:\Users\ochak\zarviz-backup-20261207\jbuz-final`. It holds every ref as a verified git bundle, every worktree's uncommitted changes as diffs plus copies of its untracked files (not `.devin`, not `node_modules`), and a SHA256 manifest.
 - **Deleted:** `C:\lab\jbuz` (18 GB) and the t6 worktree `imaclown/.claude/worktrees/mem-recall-fix-t6-bb822e`, both with the junction-safe deleter. It found 0 links inside, and the live `node_modules`, `dist/node_modules` and the DirectML copy were checked unchanged before and after. One file is left: `jbuz\...\bundle\msi\Jarvis_0.2.12_x64_en-US.msi` (67 MB). It is "access denied" even though the user has Modify rights and no process names jbuz, so something in the system holds it. It should go after a restart.

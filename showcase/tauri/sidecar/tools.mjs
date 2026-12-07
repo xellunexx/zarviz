@@ -3,7 +3,7 @@
 import { actionsOffLine } from './toggles.mjs';
 import { handsSpec } from './windows.mjs';
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -14,7 +14,7 @@ import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, sho
 import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isJarvisSourcePath, isRiskyClick, isSafetyPolicyPath, isYes, riskyKind } from './safety.mjs';
 import { PERMISSION_PROFILES, executePolicyLaunch, formatPolicyApprovalPrompt, policyApprovalChoices } from './agentpolicy.mjs';
 import { assertClipboardAllowed, classifyActInAppBrief, isBriefInLedger, isClipboardWriteCommand, isDelegationBriefTarget, shipBrief, verifyBriefCanon } from './agentops.mjs';
-import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
+import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, pictureOrientation, quizNote, resolveTargets, sniffPicture, stripMetadata, wholeLines } from './draw.mjs';
 import { HoloInspectArgs, HoloSpawnArgs, HoloUpdateArgs, createHolo } from './holo.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -30,6 +30,7 @@ import { closeByRef, recordAgentLaunch, syncPlanSteps } from './workingset.mjs';
 import { dataPaths } from './datadir.mjs';
 import { confirmOutcomeError, resolveConfirm } from './goallock-confirm.mjs';
 import { runAcceptance } from './goallock-accept.mjs';
+import { goalCardCanReturn, goalJobRows } from './goallock-view.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -194,6 +195,47 @@ export async function fitImage(file) {
   if (!s || Math.max(...s) <= 1568) return s;
   await run('sips', ['-Z', '1568', file]);
   return size();
+}
+// A picture file on this computer for a photo card: the kinds a card shows, the most read at all, and the sides tried
+// (long side, px) when it is over the card's limit or a bmp, smallest last.
+const PICTURE_EXT = /\.(jpe?g|png|gif|webp|bmp)$/i;
+const PICTURE_READ_MAX = 50 << 20;
+const SHRINK_SIDES = [1568, 1024, 640];
+// EXIF rotation 2-8 as turns and flips: System.Drawing's names, and sips' steps (rotate clockwise, then flip).
+const GDI_TURN = { 2: 'RotateNoneFlipX', 3: 'Rotate180FlipNone', 4: 'Rotate180FlipX', 5: 'Rotate90FlipX', 6: 'Rotate90FlipNone', 7: 'Rotate270FlipX', 8: 'Rotate270FlipNone' };
+const SIPS_TURN = { 2: ['-f', 'horizontal'], 3: ['-r', '180'], 4: ['-f', 'vertical'], 5: ['-r', '90', '-f', 'horizontal'], 6: ['-r', '90'], 7: ['-r', '270', '-f', 'horizontal'], 8: ['-r', '270'] };
+/** A picture file as JPEG bytes, its long side at most `side` px (never enlarged, transparency on white), turned
+ *  upright by `turn` (its EXIF rotation, read here in Node: GDI+ doesn't read a PNG's), or null where this computer
+ *  has nothing to do it with. Windows: System.Drawing; Mac: sips (not measured there). The copy's own metadata is
+ *  stripped by the caller. The paths go by environment variable, so odd characters in them can't break the script;
+ *  each copy has its own temp name. */
+async function shrinkPicture(file, side, turn = 1) {
+  const out = path.join(os.tmpdir(), `jarvis-pic-${randomUUID()}-${side}.jpg`);
+  try {
+    if (process.platform === 'win32') {
+      const ps = [
+        // Any error ends it with a failure (no half-made picture is read back).
+        "$ErrorActionPreference='Stop'",
+        'Add-Type -AssemblyName System.Drawing',
+        '$i=[System.Drawing.Image]::FromFile($env:JARVIS_PIC_IN)',
+        // EXIF Orientation (tag 274): 1 as stored; 2-8 mirrored and/or turned.
+        'if($env:JARVIS_PIC_TURN){$i.RotateFlip([System.Drawing.RotateFlipType]::($env:JARVIS_PIC_TURN))}',
+        '$s=[Math]::Min(1.0,[double]$env:JARVIS_PIC_SIDE/[Math]::Max($i.Width,$i.Height))',
+        '$o=New-Object System.Drawing.Bitmap ([Math]::Max(1,[int]($i.Width*$s))),([Math]::Max(1,[int]($i.Height*$s)))',
+        "$g=[System.Drawing.Graphics]::FromImage($o);$g.Clear([System.Drawing.Color]::White);$g.InterpolationMode='HighQualityBicubic';$g.DrawImage($i,0,0,$o.Width,$o.Height);$g.Dispose()",
+        "$c=[System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders()|Where-Object{$_.MimeType -eq 'image/jpeg'}",
+        '$p=New-Object System.Drawing.Imaging.EncoderParameters 1',
+        '$p.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality),([long]82)',
+        '$o.Save($env:JARVIS_PIC_OUT,$c,$p);$o.Dispose();$i.Dispose()',
+      ].join(';');
+      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { env: { ...process.env, JARVIS_PIC_IN: file, JARVIS_PIC_OUT: out, JARVIS_PIC_SIDE: String(side), JARVIS_PIC_TURN: GDI_TURN[turn] ?? '' } });
+      if (r.err) return null;
+    } else if (process.platform === 'darwin') {
+      const r = await run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '82', ...(SIPS_TURN[turn] ?? []), '-Z', String(side), file, '--out', out]);
+      if (r.err) return null;
+    } else return null;
+    return await fs.readFile(out);
+  } catch { return null; } finally { fs.unlink(out).catch(() => {}); }
 }
 export const imageBlock = async (file, mediaType) => {
   const data = (await fs.readFile(file)).toString('base64');
@@ -512,7 +554,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     return o;
   }
   async function raiseGoalCard(card, ctx) {
+    if (!goalCards.has(card.cardId)) return `That ${GOAL_CARD_LABEL[card.kind] ?? card.kind} card is no longer waiting (it was answered, or its job ended).`;
     const job = goalLock.getJob(card.jobId);
+    if (!job || job.state === 'closed' || job.state === 'abandoned') { goalCards.delete(card.cardId); return `Job ${card.jobId} has ended, so its ${GOAL_CARD_LABEL[card.kind] ?? card.kind} card is gone.`; }
+    const up = [...goalCards.values()].find((c) => c !== card && c.jobId === card.jobId && c.onScreen);
+    if (up) return `The ${GOAL_CARD_LABEL[up.kind] ?? up.kind} card of job ${card.jobId} is already on screen; ${userName} answers it first, and the ${GOAL_CARD_LABEL[card.kind] ?? card.kind} card keeps waiting.`;
     const label = GOAL_CARD_LABEL[card.kind] ?? card.kind;
     const body = card.oracle ? oracleText(card.oracle) : oracleText(job?.goal?.oracle);
     const question = `Goal Lock ${job?.id ?? card.jobId} (${job?.state ?? '?'}): ${label}?${body ? `\n${body}` : ''}`;
@@ -524,10 +570,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     const choice = trusted && (ans.text === 'confirm' || ans.text === 'cancel') ? ans.text : null;
     if (!choice) {
       const why = ans && typeof ans === 'object' && ans.outcome ? ans.outcome : 'not a click by Xel';
+      if (card.kind === 'abandon') return `The ${label} card was not answered (${why}). It is still waiting, and your clicks and typing stay blocked until ${userName} answers it; ${userName} raises it again from the Locked projects tab. Never answer it yourself.`;
       return `The ${label} card was not answered (${why}). It is still waiting, and your clicks and typing stay blocked until Xel answers it; raise it again with goal_lock action "show". Never answer it yourself.`;
     }
+    const now = goalLock.getJob(card.jobId);
+    if (!goalCards.has(card.cardId) || !now || now.state === 'closed' || now.state === 'abandoned') { goalCards.delete(card.cardId); return `Job ${card.jobId} has ended while its ${label} card was up, so that answer decides nothing.`; }
     const next = goalLock.resolveCard({ cardId: card.cardId, nonce: card.nonce, choice, trusted });
     goalCards.delete(card.cardId);
+    if (next.state === 'closed' || next.state === 'abandoned') for (const [id, c] of goalCards) if (c.jobId === next.id) goalCards.delete(id);
     return choice === 'confirm'
       ? `${userName} clicked "${label}". Job ${next.id} is now ${next.state}.`
       : `${userName} declined the ${label} card. Job ${next.id} stays ${next.state}.`;
@@ -536,6 +586,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   // State path (Xel D1=A, no core change): oracle_locked -> waiting_operator_notice (accept.requested) -> accept_running
   // -> awaiting_closeout_card (accept.passed, closeout card raised by code) | waiting_operator_notice (accept.failed).
   const VERIFIABLE = new Set(['oracle_locked', 'waiting_operator_notice']);
+  const proofsRunning = new Set(); // jobs whose proof runs in this Jarvis now; accept_running without one was cut off
   async function verifyGoal(jobId, ctx) {
     if (!jobId) throw new Error('goal_lock action "verify" needs job_id.');
     if (!allowActions()) throw new Error(actionsOff);
@@ -543,9 +594,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     if (!job) throw new Error(`No Goal Lock job found with id "${jobId}".`);
     if (job.state === 'awaiting_closeout_card') return goalLockTool({ action: 'show' }, ctx);
     if (!job.goal?.oracle?.sha256) throw new Error(`Job ${jobId} has no locked goal yet (state ${job.state}); ${userName} must lock it on the goal card first.`);
+    if (job.state === 'accept_running') {
+      if (proofsRunning.has(jobId)) throw new Error(`The proof for ${jobId} is running now; wait for its result.`);
+      // Left running by a Jarvis that stopped mid-proof: recorded as a failed run, then run again.
+      job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.failed', data: { exitCode: null, timedOut: false, matched: false, headSha: null, error: 'cut off: Jarvis restarted while the proof ran' } });
+    }
     if (!VERIFIABLE.has(job.state)) throw new Error(`Job ${jobId} is ${job.state}; it can be verified only when locked or waiting.`);
     if (job.state === 'oracle_locked') job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.requested', data: { origin: 'attended' } });
     job = goalLock.transition(jobId, 'accept_running', { type: 'accept.started' });
+    proofsRunning.add(jobId);
     let res;
     try {
       res = await runAcceptance({
@@ -555,7 +612,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       });
     } catch (e) {
       res = { passed: false, exitCode: null, timedOut: false, matched: false, outputTail: '', error: String(e?.message ?? e) };
-    }
+    } finally { proofsRunning.delete(jobId); }
     const o = job.goal.oracle;
     if (!res.passed) {
       goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.failed', data: { exitCode: res.exitCode, timedOut: !!res.timedOut, matched: !!res.matched, headSha: res.headSha ?? null, error: res.error ? String(res.error).slice(0, 500) : null } });
@@ -568,23 +625,56 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     goalCards.set(card.cardId, card);
     return `Proof PASSED for ${jobId} (exit 0, output contains the expected text${res.headSha ? `, HEAD ${res.headSha.slice(0, 8)}` : ''}).\n${await raiseGoalCard(card, ctx)}`;
   }
+  // The Locked projects tab's Abandon link (Xel's own panel, never a model tool, design P6): raises the trusted-only
+  // Abandon card for one open job; only Xel's real click on the card itself decides it.
+  async function raisePanelCard(jobId, kind) {
+    if (!goalLock) throw new Error('Goal Lock is off in this Jarvis.');
+    if (kind !== 'abandon') throw new Error('The Locked projects tab raises only the Abandon card.');
+    let card = [...goalCards.values()].find((c) => c.jobId === jobId && c.kind === 'abandon');
+    if (card?.onScreen) return `The Abandon the job card is already on screen, waiting for ${userName}.`;
+    if (!card) {
+      const issued = goalLock.issueCard(jobId, 'abandon');
+      card = { cardId: issued.cardId, nonce: issued.nonce, jobId, kind: 'abandon', oracle: null };
+      goalCards.set(card.cardId, card);
+    }
+    return raiseGoalCard(card, {});
+  }
   async function goalLockTool(a, ctx) {
     if (!goalLock) throw new Error('Goal Lock is off in this Jarvis (its store did not open); say so instead of guessing.');
     if (a.action === 'status') {
+      // Per job, the raw fields, then in words whether a card waits and what moves it next (the panel's own words),
+      // so a state name like waiting_operator_notice is never read as "a card is missing".
       const jobs = goalLock.listJobs();
-      const lines = jobs.map((j) => `${j.id}: ${j.state}${j.corrupt ? ' (read-only: journal corrupt)' : ''}${j.goal?.oracle?.goalSentence ? ` | goal: ${j.goal.oracle.goalSentence}` : ''}`);
-      const waiting = [...goalCards.values()].map((c) => `${c.cardId} ${c.kind} for ${c.jobId}`);
-      return `${lines.length ? lines.join('\n') : 'No Goal Lock jobs.'}${waiting.length ? `\nCards waiting for ${userName}: ${waiting.join('; ')}` : ''}`;
+      const waitingCards = [...goalCards.values()];
+      const lines = jobs.map((j) => {
+        const row = goalJobRows([j], { waiting: waitingCards.filter((c) => c.jobId === j.id), who: userName, isProofRunning: (id) => proofsRunning.has(id) })[0];
+        const sweep = j.latestSweep ? ` | last lane check: ${j.latestSweep.verdict ?? 'not measured'}` : '';
+        return `${j.id}: ${j.state}${j.corrupt ? ' (read-only: journal corrupt)' : ''}${j.goal?.oracle?.goalSentence ? ` | goal: ${j.goal.oracle.goalSentence}` : ''} | now: ${row.label}; ${row.next}${sweep}`;
+      });
+      const waiting = waitingCards.map((c) => `${c.cardId} ${c.kind} for ${c.jobId}`);
+      const open = jobs.filter((j) => !j.corrupt && !['closed', 'abandoned'].includes(j.state));
+      const unchecked = open.length && !open.some((j) => j.latestSweep)
+        ? '\nLane check: no Goal Lock lane check has run for any open job, so whether their work is moving is not measured.'
+        : '';
+      return `${lines.length ? lines.join('\n') : 'No Goal Lock jobs.'}${waiting.length ? `\nCards waiting for ${userName}: ${waiting.join('; ')}` : ''}${unchecked}`;
     }
     if (a.action === 'show') {
-      // Card nonces live in memory only: after a restart a job that passed acceptance gets its closeout card again.
+      // Card nonces live in memory only: after a restart a job that passed acceptance gets its closeout card again,
+      // and a job still waiting for its goal to be locked gets its goal card again (its proposed goal is journaled;
+      // one Xel declined is never raised again).
       for (const j of goalLock.listJobs()) {
-        if (j.corrupt || j.state !== 'awaiting_closeout_card' || [...goalCards.values()].some((c) => c.jobId === j.id)) continue;
-        const issued = goalLock.issueCard(j.id, 'closeout');
-        goalCards.set(issued.cardId, { cardId: issued.cardId, nonce: issued.nonce, jobId: j.id, kind: 'closeout', oracle: null });
+        if (j.corrupt || [...goalCards.values()].some((c) => c.jobId === j.id && c.kind !== 'abandon')) continue;
+        if (j.state === 'awaiting_closeout_card') {
+          const issued = goalLock.issueCard(j.id, 'closeout');
+          goalCards.set(issued.cardId, { cardId: issued.cardId, nonce: issued.nonce, jobId: j.id, kind: 'closeout', oracle: null });
+        } else if (goalCardCanReturn(j)) {
+          const issued = goalLock.issueCard(j.id, 'goal_lock', { payload: { oracle: j.goal.proposed } });
+          goalCards.set(issued.cardId, { cardId: issued.cardId, nonce: issued.nonce, jobId: j.id, kind: 'goal_lock', oracle: j.goal.proposed });
+        }
       }
-      if (!goalCards.size) return 'No Goal Lock card is waiting.';
-      const toRaise = [...goalCards.values()].filter((c) => !c.onScreen);
+      const raisable = [...goalCards.values()].filter((c) => c.kind !== 'abandon');
+      if (!raisable.length) return goalCards.size ? `Only an Abandon card is waiting; ${userName} raises it from the Locked projects tab.` : 'No Goal Lock card is waiting.';
+      const toRaise = raisable.filter((c) => !c.onScreen); // raiseGoalCard holds back a card whose job has another card up
       if (!toRaise.length) return `The Goal Lock card is already on screen, waiting for ${userName}.`;
       const out = [];
       for (const c of toRaise) out.push(await raiseGoalCard(c, ctx));
@@ -595,7 +685,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     // cards are never model-raised (the closeout card is raised by verifyGoal's code on a measured pass only).
     if (a.action !== 'start') throw new Error(`Unknown goal_lock action "${a.action}".`);
     const oracle = oracleFrom(a);
-    const job = goalLock.createJob({ slug: a.slug || oracle.goalSentence, projectRoot: oracle.cwd });
+    const job = goalLock.createJob({ slug: a.slug || oracle.goalSentence, projectRoot: oracle.cwd, proposedOracle: oracle });
     const issued = goalLock.issueCard(job.id, 'goal_lock', { payload: { oracle } });
     const card = { cardId: issued.cardId, nonce: issued.nonce, jobId: job.id, kind: 'goal_lock', oracle };
     goalCards.set(card.cardId, card);
@@ -791,8 +881,47 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   const parts = createParts();
   // Holographic 3D Stage (WebGL2 + Three.js + GLSL shaders + 3D Neuromap + Physics + 2.5D/GLB synthesis).
   const holo = createHolo({ ui, getKeys: holoKeys });
+  // A picture file on this computer, for a photo card or see_photo: read under read_file's own safety rules, checked
+  // by its bytes, shrunk here when it is over the card's limit (or a bmp), and handed over as a data URL. It never
+  // leaves this computer; the model passes the path, never the file's bytes.
+  async function localPicture(p) {
+    const f = allowed(checkRead(at(p), HOME, { selfDirs: selfDirs() }));
+    const name = path.basename(f);
+    if (!PICTURE_EXT.test(name)) throw new Error(`${name} isn't a picture (jpg, png, gif, webp or bmp).`);
+    let st;
+    try { st = await fs.stat(f); } catch { throw new Error(`There's no file ${name} there.`); }
+    if (!st.isFile()) throw new Error(`${name} isn't a file.`);
+    if (st.size > PICTURE_READ_MAX) throw new Error(`${name} is too big to show (over 50 MB).`);
+    let buf = await fs.readFile(f), type = sniffPicture(buf);
+    if (!type) throw new Error(`${name} isn't a picture (its contents aren't jpg, png, gif, webp or bmp).`);
+    // Copied over when over the limit or a bmp, and when a JPEG or PNG is stored turned (its EXIF rotation): the copy
+    // is upright in its pixels, so the model looking at it and the card see the same picture. Without a copy a turned
+    // one keeps its rotation tag alone (below) and shows upright on the card anyway.
+    const turn = pictureOrientation(buf, type);
+    const over = buf.length > LIMITS.photoBytes || type === 'image/bmp';
+    let copied = false;
+    if (over || turn > 1) {
+      let small = null;
+      for (const side of SHRINK_SIDES) { small = await shrinkPicture(f, side, turn); if (!small || small.length <= LIMITS.photoBytes) break; }
+      if (!small && !over) small = null;
+      else if (!small) throw new Error(`${name} is too big to show here (over ${Math.round(LIMITS.photoBytes / 1000)} KB${type === 'image/bmp' ? ', or a bmp' : ''}), and it couldn't be shrunk on this computer.`);
+      if (small && small.length > LIMITS.photoBytes) throw new Error(`${name} is still too big to show after shrinking it.`);
+      if (small) { buf = small; type = 'image/jpeg'; copied = true; }
+    }
+    // Never handed on: where it was taken, the camera's serial, captions (see_photo sends the picture to the model). One
+    // whose structure can't be walked is copied (a fresh picture) and stripped, or refused.
+    let clean = stripMetadata(buf, type, { rotation: !copied });
+    if (!clean) {
+      const copy = await shrinkPicture(f, SHRINK_SIDES[0], turn);
+      clean = copy && copy.length <= LIMITS.photoBytes ? stripMetadata(copy, 'image/jpeg', { rotation: false }) : null;
+      if (!clean) throw new Error(`${name} couldn't be read as a picture (it looks damaged).`);
+      type = 'image/jpeg';
+    }
+    buf = clean;
+    return { src: `data:${type};base64,${buf.toString('base64')}`, title: name };
+  }
   // Pictures looked at with see_photo: a photo's labels are only drawn on one of these.
-  const photos = createPhotos();
+  const photos = createPhotos({ loadLocal: localPicture });
   const buttons = new Map(); // part id → the button's action, for when it's clicked
   const quizzes = new Map(); // part id → the quiz drawn there, to score what was clicked
   const lists = createLists(); // part id → a drawn checklist, with what the user changed on it
@@ -1025,7 +1154,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     // Pictures and favicons are fetched all at once (each is a network round trip).
     await Promise.all(marks.map(async (m) => {
       if (m.kind === 'photo') {
-        try { Object.assign(m, await photos.get(m)); } catch (e) { m.missing = true; notes.push(`No photo for ${m.query ?? 'that link'} (${e.message}); drew its frame and caption only.`); }
+        // The overlay never gets a local picture's path: only its data URL and name.
+        const named = m.query ?? (m.path ? path.basename(String(m.path).replace(/\\/g, '/')) : 'that link');
+        // A title the model gave a local picture stays (the file name is only the fallback caption).
+        const titled = m.path && m.title ? m.title : null;
+        try { Object.assign(m, await photos.get(m)); if (titled) m.title = titled; } catch (e) { m.missing = true; notes.push(`No photo for ${named} (${e.message}); drew its frame and caption only.`); }
+        delete m.path;
       } else if (m.kind === 'sources' || m.sources?.length) {
         m.sources = await Promise.all(m.sources.map(async (x) => ({ ...x, icon: checkDrawAction({ kind: 'favicon', url: x.url }).level === BLOCK ? null : await faviconFor(x.url).catch(() => null) })));
       }
@@ -1443,7 +1577,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       description: `Draw on screen while talking: beats [{say, marks, wait?}] (<=12 beats, <=40 marks each; 1-4 marks/beat; short say <20 words; your reply after draw never repeats or rephrases it (no restating the steps)).
 Places (at/to/tie): {text, every?, within?} (exact on-screen words; target 'screen' searches all apps), {id} from read_window, or {x,y,w,h} screenshot pixels.
 Marks: target (wait:'click' in walkthroughs), ring (r), point, frame, underline, strike, check, cross, num, label, connect (at->to, flow), trace (points), scroll (dir), spotlight, hover (wait:'hover'), write (text, size).
-Cards (tie, title, card_size: small for an aside, large for something to read closely, full, normal default; At most ${LIMITS.cardsShown} cards show at once (one more closes the oldest)): card, note, list (title, items): a checklist; the user can tick items off, add items and edit them, mindmap (2-8 branches), clip, sources, legend, photo (query|url; labels [{text, x, y}] only after see_photo has shown you that same picture), bars (bars [{label, value, tone}], unit), graph, timeline, table (columns [headings], rows [[one cell per column]], up to ${LIMITS.columns} by ${LIMITS.rows}), flow (nodes [{id, text, shape: box|round|diamond, tone}], links [{from, to, label, flow}], <=${LIMITS.nodes} nodes), map (region: world|continent|countries, shade, pins, routes), math (steps [{tex, note}]) (single-line LaTeX \\frac{a}{b}, \\sqrt{x}; no \\begin, & or \\\\ line breaks), geometry (vertices [{id, x, y}], lines, angles, circles), molecule (smiles), model (parts + motion {do: spin|orbit|slide|pulse, axis, around, to, secs}), quiz (questions [{text, options: 2 to 4, answer: the right option word for word, explain}], <=${LIMITS.questions}): their score comes to you with their next message, so say a line and stop: never ask the questions in words too, or ask them for their answers or score.
+Cards (tie, title, card_size: small for an aside, large for something to read closely, full, normal default; At most ${LIMITS.cardsShown} cards show at once (one more closes the oldest)): card, note, list (title, items): a checklist; the user can tick items off, add items and edit them, mindmap (2-8 branches), clip, sources, legend, photo (query|url|path=local picture file; labels [{text, x, y}] only after see_photo has shown you that same picture), bars (bars [{label, value, tone}], unit), graph, timeline, table (columns [headings], rows [[one cell per column]], up to ${LIMITS.columns} by ${LIMITS.rows}), flow (nodes [{id, text, shape: box|round|diamond, tone}], links [{from, to, label, flow}], <=${LIMITS.nodes} nodes), map (region: world|continent|countries, shade, pins, routes), math (steps [{tex, note}]) (single-line LaTeX \\frac{a}{b}, \\sqrt{x}; no \\begin, & or \\\\ line breaks), geometry (vertices [{id, x, y}], lines, angles, circles), molecule (smiles), model (parts + motion {do: spin|orbit|slide|pulse, axis, around, to, secs}), quiz (questions [{text, options: 2 to 4, answer: the right option word for word, explain}], <=${LIMITS.questions}): their score comes to you with their next message, so say a line and stop: never ask the questions in words too, or ask them for their answers or score.
 deep: true opens multi-stage full cards (4-10 beats). Actions: type (needs actions allowed), copy, open, handoff, button, emote, sfx. tone: accent|teal|amber|coral|lilac|sky|lime|red|white. keep:true keeps cards; edit [{do: recolor|move|erase|clear, part, tone, dx, dy}].${POINTER_OK ? '' : ' Wayland: never use wait.'}`,
       parameters: DrawArgs, executionMode: 'sequential', timeoutMs: 30 * 60_000,
       execute: draw,
@@ -1457,7 +1591,8 @@ Engines:
 3. mode:"neuromap" (nodes, links): interactive 3D synaptic graph.
 4. mode:"mechanics" (parts[], flows): hierarchical moving assemblies with explode/slice/layers.
 5. mode:"media"|"glb" (prompt|url|glb_url, generate_3d): 2.5D relief or rotatable .glb.
-Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floating|normal|large|full), backdrop (transparent|void), pin, verify (returns live PNG).`,
+Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floating|normal|large|full), backdrop (transparent|void), pin, verify (returns live PNG).
+Never embed a file's bytes; local picture: draw photo path.`,
       parameters: HoloSpawnArgs,
       executionMode: 'sequential',
       timeoutMs: 120_000,
@@ -1478,12 +1613,12 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
     },
     {
       name: 'see_photo',
-      description: "Look at a picture before naming its parts. Give the same query (a thing with a Wikipedia page) or url you will give draw's photo mark: you get that picture back, so you can see where each part is. Needed once before a photo with labels; a photo without labels doesn't need it.",
-      parameters: z.object({ query: z.string().max(100).optional(), url: z.string().max(2000).optional() }),
-      execute: async ({ query, url }) => {
-        const p = await photos.see({ query, url });
+      description: "Look at a picture before naming its parts. Give the same query (a thing with a Wikipedia page), url or path you will give draw's photo mark: you get that picture back, so you can see where each part is. Needed once before a photo with labels; a photo without labels doesn't need it.",
+      parameters: z.object({ query: z.string().max(100).optional(), url: z.string().max(2000).optional(), path: z.string().min(1).max(1000).optional() }),
+      execute: async ({ query, url, path: file }) => {
+        const p = await photos.see({ query, url, path: file });
         return { content: [
-          { type: 'text', text: `This is the picture a photo mark with ${url ? 'this url' : `query "${query}"`} shows${p.title ? ` (${p.title})` : ''}. To name its parts, draw that photo with labels [{text, x, y}]: x and y are fractions of this picture, x from 0 at its left edge to 1 at its right, y from 0 at its top to 1 at its bottom. Put each point on the middle of the part it names, and only name parts you can see here.` },
+          { type: 'text', text: `This is the picture a photo mark with ${file ? 'this path' : url ? 'this url' : `query "${query}"`} shows${p.title ? ` (${p.title})` : ''}. To name its parts, draw that photo with labels [{text, x, y}]: x and y are fractions of this picture, x from 0 at its left edge to 1 at its right, y from 0 at its top to 1 at its bottom. Put each point on the middle of the part it names, and only name parts you can see here.` },
           { type: 'image', mediaType: p.mediaType, data: p.data },
         ] };
       },
@@ -2296,5 +2431,5 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
   markExternalContentTools(tools, onExternalContent, externalContentFile, toolInFlight, operatorDirect);
   // goalCards: the waiting Goal Lock cards for the panel, without their nonces.
   return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, holo: holo.events, nextTurn: () => (turn = toolInFlight.advanceTurn()), toolInFlight,
-    goalCards: () => [...goalCards.values()].map(({ cardId, jobId, kind, onScreen }) => ({ cardId, jobId, kind, onScreen: !!onScreen })) };
+    goalCards: () => [...goalCards.values()].map(({ cardId, jobId, kind, onScreen }) => ({ cardId, jobId, kind, onScreen: !!onScreen })), raisePanelCard, goalProofRunning: (id) => proofsRunning.has(id) };
 }

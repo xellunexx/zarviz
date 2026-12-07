@@ -19,6 +19,66 @@ export const FAIL_LIMIT = 3;
 // take_screenshot then a stale click_at can't alternate forever. Eric's v0.2.9 Live call needed 2 in one turn.
 export const RAN_NOTHING_FREE = 3;
 export const STUCK_MESSAGE = "these app steps keep failing: stop, take_screenshot once to see what's actually on screen, then either hand it to the operator (send_agent with type operator and a complete brief) or tell the user what's blocking it. No more act_in_app this request.";
+// ponytail: a run this long of base64 letters in a call's arguments is a file's bytes written out (4,000 characters is
+// about 3 KB); a hash or an id is far shorter. Writing them is what hung a request for four minutes (a picture's 36 KB
+// of base64 streamed into a hologram's code). Raise it if a real call gets refused.
+export const INLINE_BYTES_LIMIT = 4_000;
+const B64_RUN = new RegExp(`[A-Za-z0-9+/_-]{${INLINE_BYTES_LIMIT},}`, 'g');
+export const inlineBytesMessage = (chars) => `Refused: this call carries about ${Math.max(1, Math.round((chars * 3) / 4 / 1024))} KB of a file's bytes written out (base64). Never write a file's bytes into a tool call: pass its path instead (a picture on this computer: draw's photo with path).`;
+// Base64 split up: wrapped (MIME, PEM), or written as code (quoted chunks joined with + . or .., arrays of lines, code
+// indented at any depth, YAML blocks, \n escapes inside one string, Python b"..." lines, JSON's \/). Chunks of 40 or
+// more base64 letters are chained when only code's glue is between them (any run of spaces and line breaks, plus at
+// most 8 quotes, joins, commas, brackets or backslashes). A chain counts only when it looks like a file's bytes:
+// upper case, lower case and digits, and + or / about as often as encoded bytes have them (one in 32 letters; never
+// in hex, base58, checksummed addresses, content ids or tokens, and far more often in paths). A chunk ending in = ends
+// the chain: a list of padded digests (SHA-512, integrity hashes) is many short endings, not one file. Not caught, on
+// purpose: base64 of plain text (no + or /), and a list of unpadded base64 digests long enough to pass 4,000.
+const CHUNK = /[A-Za-z0-9+/]+={0,2}/g;
+const GLUE_CHARS = /^[\s"'`+,.;\\()[\]]+$/;
+const glue = (g) => g.length > 0 && g.length <= 256 && GLUE_CHARS.test(g) && g.replace(/\s/g, '').length <= 8;
+const mixedCase = (s) => /[A-Z]/.test(s) && /[a-z]/.test(s) && /[0-9]/.test(s);
+function bytesLike(s) {
+  if (!mixedCase(s)) return false;
+  const share = (s.match(/[+/]/g) ?? []).length / s.length;
+  return share >= 0.003 && share <= 0.08;
+}
+function chainedRun(raw) {
+  const text = raw
+    .replace(/\\\//g, '/') // JSON's escaped slash
+    .replace(/\\[rnt]/g, '\n') // \n written as an escape is a line break too
+    .replace(/(["'`\s])\+(?=[\s"'`])/g, '$1 ') // a + between quotes or spaces is code joining strings
+    .replace(/(^|[\s(,[=+])[bBrRuUfF]{1,2}(?=["'])/g, '$1 '); // Python's b"...", r"...", f"..." prefixes
+  let most = 0, chain = '', last = 0;
+  const end = () => { if (chain.length >= INLINE_BYTES_LIMIT && bytesLike(chain)) most = Math.max(most, chain.length); chain = ''; };
+  for (const m of text.matchAll(CHUNK)) {
+    const c = m[0], glued = chain && glue(text.slice(last, m.index));
+    last = m.index + c.length;
+    if (!glued) end();
+    if (c.length >= 40 || glued) chain += c;
+    if (c.length < 40 || c.endsWith('=')) end();
+  }
+  end();
+  return most;
+}
+/** The longest run of base64 in a call's arguments (one line, wrapped, or split up as code), if it is at least
+ *  INLINE_BYTES_LIMIT long; else 0. Prose and lists never count: spaces, punctuation and short chunks break runs. */
+export function inlineBytes(args) {
+  let most = 0;
+  const walk = (v, depth) => {
+    if (depth > 32) return;
+    if (typeof v === 'string') {
+      if (v.length < INLINE_BYTES_LIMIT) return;
+      // One unbroken line counts when it mixes upper case, lower case and digits (base64url too); a DNA or protein
+      // sequence, digits or hex never do.
+      for (const m of v.matchAll(B64_RUN)) if (mixedCase(m[0])) most = Math.max(most, m[0].length);
+      most = Math.max(most, chainedRun(v));
+    } else if (Array.isArray(v)) for (const x of v) walk(x, depth + 1);
+    else if (v && typeof v === 'object') for (const x of Object.values(v)) walk(x, depth + 1);
+  };
+  walk(args, 0);
+  return most >= INLINE_BYTES_LIMIT ? most : 0;
+}
+
 // A goal: act_in_app's first click, by its text or id, so rewordings of one attempt count as one. Clicks by screenshot
 // pixels (click_at) are one goal, AT, wherever they land.
 const AT = 'act_in_app|@pixels';
@@ -109,6 +169,12 @@ export function guardTools(tools, { log = () => {}, request = () => 0, goals = f
     t.execute = async function execute(args, ctx) {
       const key = actionKey(t.name, args), id = ctx?.toolCallId, t0 = Date.now(), req = request();
       if (last && last.req !== req) last = null;
+      // A file's bytes in the call: refused before it runs, with the way that works (its path).
+      const bytes = inlineBytes(args);
+      if (bytes) {
+        log('tool_outcome', { id, name: t.name, ok: false, reason: 'inline_bytes', chars: bytes });
+        throw new Error(inlineBytesMessage(bytes));
+      }
       if (last?.key === key && last.same >= LOOP_LIMIT && !LOOKS.has(t.name)) {
         log('tool_outcome', { id, name: t.name, ok: false, reason: 'loop_guard', same: last.same });
         throw new Error(LOOP_MESSAGE);

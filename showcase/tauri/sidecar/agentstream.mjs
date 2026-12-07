@@ -39,6 +39,29 @@ export function modelWatch({ amberMs, speakMs, abortMs, onWaiting = () => {}, on
   };
 }
 
+// ponytail: a tool call still being written after 20 s gets its size on the activity line; after 90 s Jarvis says once
+// that it is taking long (the stall watch can't: each streamed piece of the call counts as the model being alive).
+export const LONG_CALL_SHOW_MS = 20_000;
+export const LONG_CALL_SPEAK_MS = 90_000;
+/** Watches one tool call being written, driven by its streamed pieces (delta(chars)): onShow(kb, ms) once it has
+ *  taken showMs, onSpeak(kb, ms) once at speakMs (with the size shown again). reset() when the call starts running
+ *  or the model's turn ends. No timers: when the pieces stop coming, the stall watch is the one that notices. */
+export function longCallWatch({ showMs = LONG_CALL_SHOW_MS, speakMs = LONG_CALL_SPEAK_MS, now = Date.now, onShow = () => {}, onSpeak = () => {} } = {}) {
+  let at = null, chars = 0, shown = false, spoke = false;
+  const kb = () => Math.round(chars / 1024);
+  return {
+    delta(n) {
+      const t = now();
+      if (at == null) at = t;
+      chars += Math.max(0, Number(n) || 0);
+      const ms = t - at;
+      if (!spoke && ms >= speakMs) { spoke = true; shown = true; onShow(kb(), ms); onSpeak(kb(), ms); return; }
+      if (!shown && ms >= showMs) { shown = true; onShow(kb(), ms); }
+    },
+    reset() { at = null; chars = 0; shown = false; spoke = false; },
+  };
+}
+
 /** Calls onStall once nothing has arrived for `ms`. A tool running (it may be waiting on the user) pauses it. */
 export function stallWatch(ms, onStall) {
   return modelWatch({ amberMs: ms, speakMs: ms, abortMs: ms, onStall });
