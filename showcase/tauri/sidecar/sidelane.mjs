@@ -55,7 +55,10 @@ export function parseSide(raw) {
 
 // What Jarvis says back, chosen from what really happened to it.
 export const SAID = {
-  taken: "Got it, I'm working that in now.",
+  // A steer: the running engine takes it at its next step (a tool finishing, a turn starting), never mid-sentence.
+  steerNext: "Got it. I'll add that at my next step. Say stop if you want me to stop now.",
+  steerMore: "Added that too, for my next step.",
+  taken: "Working that in now.",
   queued: "Queued: I'll start it as soon as this is done. Stop clears the queue.",
   letGo: "I've left that, since nobody chose. Say it again when I'm done if you still want it.",
   askNote: "I can't add that to what I'm doing right now. Queue it for after, or interrupt now?",
@@ -108,7 +111,8 @@ export function createSideLane({ userName = 'the user', ask, job, tell, note, ch
       if (owner() !== mine) { queue(text, extra, false); return done('after_job'); }
       // A note goes into the job only as words: one with a picture or marks is asked about, so nothing is dropped.
       const withParts = !!(extra.image || extra.note);
-      if (r?.kind === 'note' && !withParts && note(r.note || text, text, extra.byVoice) === true) { tell({ heard: text, text: SAID.taken }); return done('noted'); }
+      // Passed on, not yet taken: the sidekick says so where it steers (steerAck), once, truthfully.
+      if (r?.kind === 'note' && !withParts && note(r.note || text, text, extra.byVoice) === true) return done('noted');
       // The job ended while the side model read it: nothing to interrupt any more, it is simply the next request.
       if (!busy()) { queue(text, extra, false); return done('after_job'); }
       // Everything else is the operator's to decide: an instruction the job can't take now, a request that would
@@ -187,6 +191,57 @@ export function matchVoiceKeyword(raw, { wakeWord = 'Jarvis' } = {}) {
     return { kind: 'focus', point };
   }
   return null;
+}
+
+/**
+ * What Jarvis says about steers, truthfully: the running engine takes one at its next step, not when it is said, and a
+ * model call can run for minutes before that step comes. The first one waiting is said once (out loud when replies are);
+ * more while it waits are only shown, so a remark never gets a spoken answer in a loop. When the engine really takes one
+ * (its steering_message), the oldest one waiting is shown as taken, without a voice.
+ * show(heard, text, { silent, key }) puts it beside the job; one key per remark, so "taken" updates the remark's own
+ * entry instead of adding a second one.
+ */
+// Keys unique across sidecar restarts (the overlay keeps its pins) and across instances: one process-wide counter.
+import { randomUUID } from 'node:crypto';
+const STEER_RUN = `${Date.now().toString(36)}${randomUUID().slice(0, 4)}`;
+let steerKeys = 0;
+export function steerAck(show) {
+  const waiting = [];
+  return {
+    pushed(heard) {
+      const more = waiting.length > 0, w = { heard: String(heard ?? ''), key: `steer-${STEER_RUN}-${++steerKeys}` };
+      show(w.heard, more ? SAID.steerMore : SAID.steerNext, { silent: more, key: w.key });
+      waiting.push(w);
+    },
+    taken() {
+      if (!waiting.length) return false;
+      const w = waiting.shift();
+      show(w.heard, SAID.taken, { silent: true, key: w.key });
+      return true;
+    },
+    reset() { waiting.length = 0; },
+    get waiting() { return waiting.length; },
+  };
+}
+
+// Whole messages that mean the Stop button. Only the whole message counts: "stop using the green logo" is an instruction.
+const STOP_PHRASES = new Set(['stop', 'stop it', 'stop that', 'stop now', 'stop everything', 'stop working', 'cancel', 'cancel it',
+  'cancel that', 'abort', 'halt', 'enough', 'that s enough', 'стоп', 'спри', 'спри се', 'спирай', 'спри веднага', 'спри сега',
+  'спри го', 'спри това', 'спрете', 'откажи', 'прекрати', 'стига', 'достатъчно']);
+const STOP_LEAD = ['hey', 'ok', 'okay', 'please', 'хей', 'моля'], STOP_TAIL = ['please', 'моля'];
+/** Whether a whole utterance or typed message is only a stop command, with an optional wake name and "please" around it. */
+export function matchStopCommand(raw, { wakeWord = 'Jarvis' } = {}) {
+  let s = norm(raw);
+  if (!s) return false;
+  const names = [...new Set(['jarvis', 'джарвис', 'джарвисе', norm(wakeWord)].filter(Boolean))];
+  const lead = [...STOP_LEAD, ...names], tail = [...STOP_TAIL, ...names];
+  for (let again = true; again;) {
+    again = false;
+    for (const p of lead) if (s.startsWith(`${p} `)) { s = s.slice(p.length + 1); again = true; }
+    for (const p of tail) if (s.endsWith(` ${p}`)) { s = s.slice(0, -p.length - 1); again = true; }
+  }
+  s = s.split(' ').filter((w, i, a) => w !== a[i - 1]).join(' '); // "stop stop stop"
+  return STOP_PHRASES.has(s);
 }
 
 /** Check if an utterance ends with "I'm done" / "im done" / "i am done", returning the text before it without the closing phrase. */

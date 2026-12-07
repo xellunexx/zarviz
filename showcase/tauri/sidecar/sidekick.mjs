@@ -80,7 +80,7 @@ import { MS_DEFAULT_VOICE, MS_LOOK_VOICES, makeCred, microsoftVoices, parseCred,
 import { EL_CHOICES, EL_DEFAULT_VOICE, EL_MODEL, elevenlabsVoices, validVoiceId, whenElevenVoices } from './elevenlabs.mjs';
 import { createSecrets, retryLoad, runInput } from './secrets.mjs';
 import { showTrayIcon } from './wintray.mjs';
-import { createSideLane, matchVoiceKeyword, parseListenDone, SAID } from './sidelane.mjs';
+import { createSideLane, matchVoiceKeyword, matchStopCommand, parseListenDone, steerAck } from './sidelane.mjs';
 import { gameModeNow, setActions } from './toggles.mjs';
 import { createWindowRegistry } from './windows.mjs';
 import { createInflight, resumeNote, resumeQuestion } from './inflight.mjs';
@@ -2414,7 +2414,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
   busy = true; quiet = false; stoppedBy = null; autoTurn = null; clearTimeout(memoryTimer); memoryTimer = null;
-  jobSteers = [];
+  jobSteers = []; steerSaid.reset();
   // A request of theirs (not a system turn) goes on record before any work is done (inflight.mjs), and is what a
   // spoken aside is told about while it runs (sidelane.mjs).
   const ownRequest = !intro && !news && !text.startsWith('(');
@@ -2440,6 +2440,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
   if (voice && retrying?.requestText) voice.say(retrying.text);
   let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0, stallNotice = null;
+  // The request's number, read again in the finally (the skill pass): declared out here so a request that fails
+  // before it is numbered still ends cleanly instead of throwing "turn is not defined" from the finally.
+  let turn = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -2467,7 +2470,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       beatText += ev.text;
       if (beatText.length > 40 || /\n/.test(beatText)) releaseBeat(false); // too long to be a beat
     });
-    const turn = startRequest();
+    turn = startRequest();
     activityTurn = turn;
     activityTick = setInterval(() => ui({ kind: 'activity_tick', at: Date.now(), turn }), ACTIVITY_TICK_MS);
     activityTick.unref?.();
@@ -2558,7 +2561,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         dispatchOpen = false;
       }
       watch.event(e);
-      if (e.type === 'text_delta') {
+      // The engine took in something said or typed meanwhile (gg-agent at its next model call, Claude Code at a tool
+      // boundary or turn start): only now is it shown as being worked in.
+      if (e.type === 'steering_message') steerSaid.taken();
+      else if (e.type === 'text_delta') {
         if (!answered) { answered = true; activityStream.answering(turn); }
         const t = echo.push(thoughts.push(e.text));
         if (launched) continue;
@@ -2753,8 +2759,12 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     // in its queue now, and would be slipped into whatever runs next, so the queue is always emptied. Ended by itself:
     // it was said to Jarvis on purpose and Jarvis said it was taken, so it is the next request, in their own words.
     // Stopped or replaced by the operator (stoppedBy): that was their choice, so it is let go with the job.
-    const held = Array.isArray(agent?.steeringQueue) && agent.steeringQueue.length ? agent.steeringQueue.splice(0).length : 0;
-    if (held && !stoppedBy) lateSteers = jobSteers.slice(-held);
+    // Claude Code (claudecode.mjs) says which steers no turn took in before it ended: the same, taken off its history.
+    // When the request is retried (a stall), they run after the retry instead: nothing "reached me as I finished".
+    const held = (Array.isArray(agent?.steeringQueue) && agent.steeringQueue.length ? agent.steeringQueue.splice(0).length : 0)
+      + (typeof agent?.releaseUntakenSteers === 'function' ? agent.releaseUntakenSteers() : 0);
+    if (held && !stoppedBy && retryNext) planOutSteers.push(...jobSteers.slice(-held));
+    else if (held && !stoppedBy) lateSteers = jobSteers.slice(-held);
     else if (held) logLine('side', { kind: 'steer_dropped', by: stoppedBy, count: held });
     stoppedBy = null; currentJob = null; turnUltra = false;
     // A question about something said during this job that is still open now has nothing left to interrupt: what was
@@ -3746,6 +3756,7 @@ async function typeToAsk({ interrupt = false, value = '' } = {}) {
   void interrupt;
   if (text?.trim()) {
     const clean = text.trim();
+    if (stopSaid(clean, false)) return;
     if (busy && currentJob) { if (!steerRunning(clean, {}, false)) void sideLane.heard(clean, { byVoice: false }).catch((e) => { console.error('side lane', e); }); }
     else enqueue(clean, { interrupt: false, byVoice: false });
   }
@@ -4095,6 +4106,7 @@ async function onHighlight(area) {
 // while a job runs it is steered into the job (steerRunning), or, when the job's engine can't take it, goes to the
 // side lane (sidelane.mjs: answered alongside, given to the job, or asked about first; never queued unasked).
 function heardByVoice(text, extra = {}) {
+  if (stopSaid(text, true)) return;
   if (busy && currentJob) { if (steerRunning(text, extra, true)) return; return sideLane.heard(text, extra).catch((e) => { console.error('side lane', e); }); }
   return enqueue(text, { ...extra, interrupt: false, byVoice: true });
 }
@@ -4107,15 +4119,26 @@ let jobSteers = [], lateSteers = [], planOutSteers = [];
 function steerJob(content, text, byVoice) {
   if (!busy || !agent?.running || typeof agent.steer !== 'function') return false;
   const ok = agent.steer({ role: 'user', content }) !== false;
-  if (ok) jobSteers.push({ text: String(text), byVoice: !!byVoice });
+  if (ok) { jobSteers.push({ text: String(text), byVoice: !!byVoice }); steerSaid.pushed(text); }
   return ok;
+}
+// What they hear about it: once, truthfully ("at my next step"), never a spoken answer to every remark (sidelane.mjs).
+const steerSaid = steerAck((heard, text, { silent, key } = {}) => aside(heard, text, { silent, key }));
+// A whole message that is only "stop" ("cancel", "спри"…) is the Stop button, said or typed. Steered in, the engine
+// would only see it at its next step, which a long model call may not reach for minutes. Like the button it works at
+// any moment: while a request waits behind a warm-up or a retry (not busy yet), or while Jarvis is only speaking. It is
+// never a request for the model ("stop" said twice used to become a turn of its own).
+function stopSaid(text, byVoice) {
+  if (!matchStopCommand(text, { wakeWord: wakeName(config) })) return false;
+  logLine('side', { kind: 'stop_said', byVoice: !!byVoice, busy, waiting: waiting.size });
+  void onMenu('stop', byVoice ? 'voice' : 'typed').catch((e) => console.error('stop', e));
+  return true;
 }
 function steerRunning(text, extra = {}, byVoice = false) {
   if (!busy || !currentJob || extra?.image || agentRoute === 'devin' || !agent?.running || typeof agent.steer !== 'function') return false;
   const how = byVoice ? 'Said out loud' : 'Typed';
   const ok = steerJob(`(${how} by ${userName} while you work: ${text}\nIf it changes or adds to the job, follow it now. If they ask you to stop, stop there and say so. If it is not meant for you, ignore it and carry on.)`, text, byVoice);
   logLine('side', { kind: ok ? 'steered' : 'steer_refused', byVoice, chars: String(text).length });
-  if (ok) aside(text, SAID.taken);
   return ok;
 }
 async function resolveVoiceExtra(area) {
@@ -4198,10 +4221,11 @@ async function onSpoken(text, area) {
   return heardByVoice(text, extra);
 }
 // An aside: what was said while a job runs, and the answer, shown beside the job (the overlay keeps it with the
-// pinned outputs until it is dismissed) and spoken when replies are.
-function aside(heard, text) {
-  ui({ kind: 'aside', heard: String(heard ?? ''), text: String(text ?? '') });
-  if (config.replies === 'voice' && speech.on && !voiceBusy) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
+// pinned outputs until it is dismissed) and spoken when replies are, unless it is only shown (silent). key: a later
+// aside with the same key updates that pin (a steer, then the same steer taken) instead of adding another.
+function aside(heard, text, { silent = false, key = '' } = {}) {
+  ui({ kind: 'aside', heard: String(heard ?? ''), text: String(text ?? ''), ...(key ? { key: String(key) } : {}) });
+  if (!silent && config.replies === 'voice' && speech.on && !voiceBusy) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
 }
 // Something said would interrupt the running job: only the operator can let it. At most ONE interrupt prompt may be
 // open at a time (a newer one replaces the unanswered earlier one rather than stacking in askQueued). No answer in

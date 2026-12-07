@@ -27,18 +27,21 @@
   const changed = () => { save(); for (const f of listeners) { try { f(); } catch { /* a listener's fault never loses a pin */ } } };
   const api = {
     /** Keeps an output. from: which box showed it. The same output handed over twice in a row is one pin. → the pin, or null. */
-    add(text, { from = '' } = {}) {
+    add(text, { from = '', key = '' } = {}) {
       const t = String(text ?? '').replace(/\r\n/g, '\n').trim();
       if (!t) return null;
+      // A keyed output (a steer, then the same steer taken) updates its own pin where it is, instead of adding one.
+      const same = key ? pins.find((p) => p.key === key) : null;
+      if (same) { if (same.text !== t) { same.text = t; same.at = Date.now(); changed(); } return same; }
       if (pins[0]?.text === t) return pins[0];
-      const pin = { id: `p${++seq}`, text: t, from: String(from), at: Date.now() };
+      const pin = { id: `p${++seq}`, text: t, from: String(from), at: Date.now(), ...(key ? { key: String(key) } : {}) };
       pins.unshift(pin);
       changed();
       return pin;
     },
     /** A spoken aside answered while a job runs (the sidecar's sidelane.mjs): kept like any output. The first line
      *  says what was asked and ends with a colon, so Copy takes the answer, not the question. */
-    aside(heard, text) { const t = String(text ?? '').trim(); return t ? api.add(`Aside, you said "${String(heard ?? '').replace(/\s+/g, ' ').trim().slice(0, 90)}":\n\n${t}`, { from: 'aside' }) : null; },
+    aside(heard, text, key = '') { const t = String(text ?? '').trim(); return t ? api.add(`Aside, you said "${String(heard ?? '').replace(/\s+/g, ' ').trim().slice(0, 90)}":\n\n${t}`, { from: 'aside', key }) : null; },
     remove(id) { const i = pins.findIndex((p) => p.id === id); if (i < 0) return false; pins.splice(i, 1); changed(); return true; },
     clear() { if (!pins.length) return; pins = []; changed(); },
     /** Newest first. */
@@ -142,7 +145,7 @@
   api.onChange(render);
   // An aside arrives opened and unfolded: it is an answer to something just asked, so it is read now.
   const keepAside = api.aside;
-  api.aside = (heard, text) => { const p = keepAside(heard, text); if (p) { open.add(p.id); el.classList.remove('min'); minB.textContent = '−'; render(); } return p; };
+  api.aside = (heard, text, key) => { const p = keepAside(heard, text, key); if (p) { open.add(p.id); el.classList.remove('min'); minB.textContent = '−'; render(); } return p; };
 
   // Clicks on a click-through overlay (core.js ptr), and its box for Linux's click shape (host.js).
   const rect = () => { if (!el.classList.contains('on')) return null; const r = el.getBoundingClientRect(); return r.width ? [r.left, r.top, r.width, r.height] : null; };

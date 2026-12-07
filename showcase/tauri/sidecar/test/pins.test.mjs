@@ -78,6 +78,17 @@ assert.deepEqual(texts(none), ['no storage at all']);
   assert.equal(A.aside('anything', '  '), null, 'no answer: nothing kept');
   assert.equal(A.list().length, 1);
 }
+// ---- a keyed aside (a steer, then the same steer taken) updates its own pin instead of adding one ----
+{
+  const K = load(makeStorage());
+  const first = K.aside('use blue', "Got it. I'll add that at my next step.", 'steer-x-1');
+  K.aside('and bigger', 'Added that too, for my next step.', 'steer-x-2');
+  const again = K.aside('use blue', 'Working that in now.', 'steer-x-1');
+  assert.equal(again.id, first.id, 'the same pin');
+  assert.equal(K.list().length, 2, 'two remarks, two pins, not four');
+  assert.match(K.list().find((p) => p.id === first.id).text, /Working that in now\.$/, 'now says it was taken');
+  assert.equal(K.aside('use blue', 'x', '').id === first.id, false, 'no key: a pin of its own, as before');
+}
 console.log('pins store tests: passed');
 
 // ---- the places that used to drop an output hand it over instead ----

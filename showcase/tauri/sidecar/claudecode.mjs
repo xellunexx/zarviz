@@ -554,9 +554,12 @@ async function* claudeCodeLoop(messages, o) {
     return true;
   };
   // Into the transcript, steers pushed by `upTo`: only at a point where a user message is valid (a turn starting, right
-  // after a tool result) and the model has had them, or at the very end.
+  // after a tool result) and the model has had them, or at the very end. Returns what it recorded: at a turn start or
+  // after a tool result the model really took those in, and the run says so (steering_message, as gg-agent does).
   const recordSteers = (upTo = Infinity) => {
-    while (unrecorded.length && unrecorded[0].at <= upTo) messages.push({ role: 'user', content: unrecorded.shift().text });
+    const taken = [];
+    while (unrecorded.length && unrecorded[0].at <= upTo) { const { text } = unrecorded.shift(); messages.push({ role: 'user', content: text }); taken.push(text); }
+    return taken;
   };
   if (o.steerBox) o.steerBox.steer = steer;
   const begin = async (s) => {
@@ -645,7 +648,7 @@ async function* claudeCodeLoop(messages, o) {
         continue;
       }
       const isTurnStart = topLevel(message) && message.type === 'system' && message.subtype === 'init';
-      if (isTurnStart) { turnStartAt = item.at; recordSteers(item.at); }
+      if (isTurnStart) { turnStartAt = item.at; for (const content of recordSteers(item.at)) yield { type: 'steering_message', content }; }
       if (afterResult && topLevel(message) && (isTurnStart || message.type === 'assistant' || message.type === 'stream_event')) {
         afterResult = false; stopLinger(); // the follow-up turn has started: its result decides again
       }
@@ -655,7 +658,7 @@ async function* claudeCodeLoop(messages, o) {
           const ids = message.message.content.filter((b) => b.type === 'tool_result').map((b) => String(b.tool_use_id));
           if (ids.length) {
             // Right after the last result of a batch (where the model took them in), never between one call and its result.
-            if (topLevel(message) && !mapper.unpairedToolCalls().length) recordSteers(item.at);
+            if (topLevel(message) && !mapper.unpairedToolCalls().length) for (const content of recordSteers(item.at)) yield { type: 'steering_message', content };
             // A foreground task (the tool call waited on it) is over when its tool call's result is in, notified or
             // not, at any depth: tool ids are unique, and a subagent's own foreground agent ends the same way.
             for (const [id, t] of tasks) if (!t.bg && ids.includes(t.toolUseId)) { const ev = taskEvent({ subtype: 'task_notification', task_id: id, status: 'completed' }, tasks); if (ev) yield ev; }
@@ -700,7 +703,10 @@ async function* claudeCodeLoop(messages, o) {
   // Stop first closes any tool call left open (a tool call must be followed by its result), then what was steered in
   // but never followed by a reply of its own: still part of what was sent.
   if (aborted) mapper.pairDanglingToolCalls(INTERRUPTED_NOTE);
-  recordSteers();
+  // These no turn took in (no steering_message was said for them): the caller may run them as the next request
+  // instead (ClaudeCodeAgent.releaseUntakenSteers), so what Jarvis said it would add is never silently left.
+  const untaken = recordSteers();
+  if (o.steerBox) o.steerBox.untaken = untaken;
   if (hitMaxTurns) yield { type: 'max_turns', totalTurns: mapper.turn, maxTurns: o.maxTurns ?? 0 };
   yield { type: 'agent_done', totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage }, ...(costUsd != null ? { costUsd } : {}) };
   return { message: mapper.lastAssistant ?? { role: 'assistant', content: [] }, totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage } };
@@ -774,6 +780,19 @@ export class ClaudeCodeAgent {
       : Array.isArray(msg?.content) ? msg.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : '';
     return this.#running && typeof this.#steerBox.steer === 'function' ? this.#steerBox.steer(text) === true : false;
   }
+  /** Steers the last run accepted that no turn took in (it ended first): taken off the end of the transcript, where
+   *  the run left them, so the caller can run them as the next request without the history holding them twice.
+   *  → how many, the newest steers of the run. A shorter history only means the next run seeds a fresh session. */
+  releaseUntakenSteers() {
+    const left = this.#steerBox.untaken?.splice(0) ?? [];
+    let n = 0;
+    for (let i = left.length - 1; i >= 0; i--) {
+      const m = this.messages.at(-1);
+      if (m?.role !== 'user' || m.content !== left[i]) break;
+      this.messages.pop(); n++;
+    }
+    return n;
+  }
   prompt(content) {
     if (this.#running) throw new Error('Agent is already running');
     this.#running = true;
@@ -799,7 +818,7 @@ export class ClaudeCodeAgent {
       // A session kept from an earlier run (or an earlier Jarvis, from the session file) may be gone from Claude Code's
       // own store by now (it prunes old ones). Failing before anything came back, the run starts once more as a fresh
       // session seeded with the history, instead of failing the request.
-      this.#steerBox.carry = [];
+      this.#steerBox.carry = []; this.#steerBox.untaken = [];
       let run = start(resume), yielded = false;
       for (;;) {
         let step;

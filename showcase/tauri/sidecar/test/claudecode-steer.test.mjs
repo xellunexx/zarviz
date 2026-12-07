@@ -65,8 +65,13 @@ const base = { model: 'claude-haiku-5-5', system: 'You are Jarvis.', executable:
   assert.equal(agent.running, false);
   assert.equal(agent.steer('nothing is running'), false, 'nothing running: not taken');
   const t0 = Date.now(), types = [];
-  for await (const e of agentEvents(agent.prompt('run slow'))) types.push(e.type);
+  const taken = [];
+  for await (const e of agentEvents(agent.prompt('run slow'))) { types.push(e.type); if (e.type === 'steering_message') taken.push(e.content); }
   assert.deepEqual(steerResults, [true], 'the running turn took it');
+  assert.equal(taken.length, 1, 'the run says once that the model took it (steering_message), as gg-agent does');
+  assert.match(taken[0], /BANANA/);
+  assert.equal(agent.releaseUntakenSteers(), 0, 'taken in at the boundary: nothing left to run again');
+  assert.ok(types.indexOf('steering_message') < types.lastIndexOf('text_delta'), 'at the boundary, before the reply to it');
   const ms = Date.now() - t0;
   assert.ok(ms < 5000, `one result: the run ends after at most a short wait (FOLLOW_MS) for a follow-up that doesn't come (${ms} ms)`);
   assert.equal(types.filter((t) => t === 'agent_done').length, 1);
@@ -93,13 +98,15 @@ const base = { model: 'claude-haiku-5-5', system: 'You are Jarvis.', executable:
     yield { type: 'result', subtype: 'success', is_error: false, result: 'SECOND', session_id: SESSION, total_cost_usd: 0.03 };
   });
   agent = new ClaudeCodeAgent({ ...base, tools: [], query: fq.query });
-  let text = '', done = null;
+  let text = '', done = null, takenAt = null;
   for await (const e of agentEvents(agent.prompt('say ready'))) {
+    if (e.type === 'steering_message') { assert.equal(takenAt, null, 'once'); takenAt = text; }
     if (e.type === 'turn_end' && steeredAt == null) { steeredAt = Date.now(); assert.equal(agent.steer('Now say SECOND.'), true); }
     if (e.type === 'text_delta') text += e.text;
     if (e.type === 'agent_done') done = e;
   }
   assert.equal(text, 'READYSECOND', 'the follow-up turn answers the steer in the same run');
+  assert.equal(takenAt, 'READY', 'taken when the follow-up turn started, before its reply');
   assert.ok(Math.abs(done.costUsd - 0.03) < 1e-9, 'the cost is the latest running total (sdk.d.ts: read the latest, never sum)');
   const msgs = agent.getMessages().filter((m) => m.role !== 'system');
   assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
@@ -121,11 +128,19 @@ const base = { model: 'claude-haiku-5-5', system: 'You are Jarvis.', executable:
   agent = new ClaudeCodeAgent({ ...base, tools: [], query: fq.query });
   const t0 = Date.now();
   let steered = false;
-  for await (const e of agentEvents(agent.prompt('hi'))) if (e.type === 'turn_end' && !steered) { steered = agent.steer('one more thing'); }
+  const kinds = [];
+  for await (const e of agentEvents(agent.prompt('hi'))) { kinds.push(e.type); if (e.type === 'turn_end' && !steered) { steered = agent.steer('one more thing'); } }
+  assert.ok(!kinds.includes('steering_message'), 'no turn took it in: never shown as taken');
   const ms = Date.now() - t0;
   assert.ok(steered);
   assert.ok(ms >= 2800 && ms < 6000, `waits about FOLLOW_MS for a follow-up, then ends (${ms} ms)`);
   assert.match(textOf(agent.getMessages().at(-1)), /one more thing/, 'what was steered in is still part of the transcript');
+  // ...until the caller takes it to run as the next request: off the history, so it is never there twice.
+  const before = agent.getMessages().length;
+  assert.equal(agent.releaseUntakenSteers(), 1, 'one steer no turn took in');
+  assert.equal(agent.getMessages().length, before - 1);
+  assert.doesNotMatch(textOf(agent.getMessages().at(-1)), /one more thing/);
+  assert.equal(agent.releaseUntakenSteers(), 0, 'only once');
 }
 
 // ---------- background tasks: the run stays open until they report and Claude Code answers ----------

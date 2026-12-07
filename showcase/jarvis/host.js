@@ -696,7 +696,7 @@
     if (m.kind === 'copied') { Jarvis.copied?.(m); return; }
     // Something said while a job runs, and its answer (the sidecar's side lane): shown with the pinned outputs, beside
     // the job, so the job's own box and state are not touched.
-    if (m.kind === 'aside') { Jarvis.pins?.aside?.(m.heard, m.text); return; }
+    if (m.kind === 'aside') { Jarvis.pins?.aside?.(m.heard, m.text, m.key); return; }
     // Unified running-agents monitor & notifications lane (internal + external AgentOps runs).
     // With Desktop pop-ups off these keep their (hidden) boxes current and stay out of the capsule; ON replays them.
     if (m.kind === 'agent_monitor') {

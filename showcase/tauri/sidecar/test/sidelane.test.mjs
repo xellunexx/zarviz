@@ -67,7 +67,8 @@ function lane({ reply, fail = false, noteNow = true, pick = null, busy = () => t
   assert.equal(await l.heard('use the blue logo'), 'noted');
   assert.deepEqual(calls.noted, ['Use the blue logo, not the green one.']);
   assert.deepEqual(calls.queued, [], 'taken by the running job, so nothing waits in the queue');
-  assert.equal(calls.told[0].text, SAID.taken, 'first person, from what really happened');
+  // Nothing is said here: the engine takes it at its next step, and the sidekick says so where it steers (steerAck).
+  assert.deepEqual(calls.told, [], 'never claimed as taken when it was only passed on');
 }
 // The job can't take a note mid-way (Devin's CLI): the operator is asked; queued only on a real Queue it press.
 {

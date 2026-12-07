@@ -106,7 +106,7 @@ try {
     'enqueue(kw.point, { ...extra, interrupt: true, byVoice: true })',
     'enqueue(text, { ...extra, interrupt: true, byVoice: true })',
   ], 'only the two deliberate spoken focus paths may queue an interruption');
-  assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(busy && currentJob\) \{ if \(steerRunning\(text, extra, true\)\) return; return sideLane\.heard\(/, 'while a job runs, what is said is steered into it, else goes to the side lane');
+  assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(stopSaid\(text, true\)\) return;\s+if \(busy && currentJob\) \{ if \(steerRunning\(text, extra, true\)\) return; return sideLane\.heard\(/, 'while a job runs, what is said is steered into it, else goes to the side lane');
   assert.match(src, /if \(busy && currentJob\) \{ if \(!steerRunning\(clean, \{\}, false\)\) void sideLane\.heard\(clean, \{ byVoice: false \}\)/, 'typed text: the same, as Claude Code\'s prompt box does');
   assert.doesNotMatch(src, /sideLane\.heard\([^\n]*\.catch\([^\n]*enqueue\(/, 'a side lane failure never queues what was said');
   assert.doesNotMatch(src, /enqueue\(clean, \{ interrupt: true/, 'typed text never aborts the running job by itself');
