@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Cleanup: the retired jbuz checkout removed, stale worktrees and merged branches gone (2026-12-07)
+- **Backup first:** `C:\Users\ochak\zarviz-backup-20261207\jbuz-final`. It holds every ref as a verified git bundle, every worktree's uncommitted changes as diffs plus copies of its untracked files (not `.devin`, not `node_modules`), and a SHA256 manifest.
+- **Deleted:** `C:\lab\jbuz` (18 GB) and the t6 worktree `imaclown/.claude/worktrees/mem-recall-fix-t6-bb822e`, both with the junction-safe deleter. It found 0 links inside, and the live `node_modules`, `dist/node_modules` and the DirectML copy were checked unchanged before and after. One file is left: `jbuz\...\bundle\msi\Jarvis_0.2.12_x64_en-US.msi` (67 MB). It is "access denied" even though the user has Modify rights and no process names jbuz, so something in the system holds it. It should go after a restart.
+- **Git (imaclown):** `git worktree prune` removed 17 entries whose folders no longer exist. 11 local branches already merged into `main` were deleted with `git branch -d`, never forced: devin/activity-signin, feat/codemap, feat/ctx-layers, feat/mem-unify, feat/skills-queue, fix/agent-limits, fix/skill-card, fix/watcher, gemini/ui-voice-sweep, jarvis/agent-cards, kmr-ide.
+- **Kept:** unmerged `claude/*`, `backup/*`, `wip/*`. Also kept: `fix/mem-recall-t6-wt`, which is merged into main but ahead of its own remote copy, so `-d` refuses it. Remote branches are untouched.
+- **Jarvis runs from:** `C:\Users\ochak\AppData\Local\Jarvis\jarvis.exe` (Start menu "Jarvis"), built from `C:\Users\ochak\imaclown`.
+
 ### Jarvis: no "I'm working that in now" loop, spoken Stop works, no crash at the end of a failed request (2026-12-07)
 - **Illness (live log of the first 10 minutes on 0dc51ef):** a request asked the model to show a local picture. It read the picture as base64 and then wrote it back into a tool call. One model call streamed for about 4 minutes, and the stall watch stayed armed because every streamed piece re-armed it. Claude Code takes a queued steer only at a tool boundary or a turn start, and none came. Even so, `steerRunning` said "Got it, I'm working that in now." the moment a remark was **pushed**, not when it was **taken**. So every word Xel said or typed got the same spoken claim, again and again, and it was not true. A spoken "stop" was steered in like any remark, so nothing could see it until that boundary. Xel ended it with the tray Restart. Separately, `turn` was declared with `const` inside the request's `try` but read in its `finally` (the skill pass), so a request that failed before it was numbered threw `turn is not defined` (since 1567e57).
 - **Fix (the class, not the line):**
