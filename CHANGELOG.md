@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Built-in canon no longer points into the retired jbuz checkout (2026-12-07)
+- **Bug:** the built-in canon entry `agentops-v4-delegation-policy` (`memunify.mjs`) named `C:\lab\jbuz\install-agentops-v4.1.ps1` and `C:\lab\jbuz\AGENTOPS-V4-GUIDEv4.1.md` as LAW reading for every delegated brief. jbuz is the frozen old copy and is being removed in the project cleanup, so agents would have been sent to missing files. No test checked that canon paths exist (T-CAN1 only checked the file names).
+- **Fix:** both files were copied byte-for-byte (SHA256 checked) to `C:\Users\ochak\agentops\docs\`, and the entry's paths and text now name that folder. New check in `canon-store.test.mjs`: every path in every built-in canon entry must exist on disk, so a moved or deleted canon file fails the test.
+- **Not changed:** `ensureBuiltinCanon` never overwrites an existing entry, so a Jarvis install that already seeded this entry keeps the old jbuz paths in its own canon store until it is edited there (Jarvis's Data folder was not opened or edited).
+- **Measured:** all 11 tests that use `memunify`/`migrate-unify` pass on Node 22.23.3 (canon-store, canon-cleanup, canon-dead, canon-settings, canon-trigger, ctx-reconcile, mem-unify-canon/-capture/-resync, migrate-unify, recall-rules-always). Before: the old entry named 2 jbuz paths, which go missing once jbuz is deleted. Full suite not run.
+
 ### Locked projects tab in the panel, live (2026-12-07)
 - **New tab "Locked projects"** next to Commitments (Commitments stays). One row per Goal Lock job, open jobs first, newest activity first: goal sentence (or slug while unlocked), a plain status ("Waiting for you to lock the goal", "Goal locked · work in progress", "Proof failed · work continues", "Running the proof", "Proof passed · waiting for you to close", "Closed"), the proof command and expected text, the last proof result (passed/failed, exit code, when), which card waits for Xel (or "on screen"), and a **Show card** button when a card is waiting and not already on screen (it runs `goal_lock show`; a passed job whose card was lost on restart gets it re-issued). The tab title shows the number of waiting cards.
 - **Live:** `sidekick.mjs` wraps the store so every journal write (`createJob`, `transition`, `issueCard`, `resolveCard`, `recordEvent`) redraws the panel; `tools.mjs` tells the sidecar when a card goes on or off screen (`onGoalChange`). `show` no longer raises a card that is already on screen.

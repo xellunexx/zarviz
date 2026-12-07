@@ -47,6 +47,9 @@ function testTCAN1RealCanonStoreAndNoOverwrite() {
   assert.ok(pol.paths.some((p) => p.includes('LANE-RULES-v2.md')), 'T-CAN1: includes real LANE-RULES-v2 path');
   assert.ok(pol.paths.some((p) => p.includes('lane-init.ps1')) && pol.paths.some((p) => p.includes('lane-verify.ps1')), 'T-CAN1: includes lane scripts');
   assert.ok(pol.paths.some((p) => p.includes('AGENTOPS-V4-GUIDEv4.1.md')) && pol.paths.some((p) => p.includes('install-agentops-v4.1.ps1')), 'T-CAN1: includes guide and installer paths');
+  // A built-in canon entry is LAW text that agents are told to read: every path it names must exist on this machine,
+  // so a moved or deleted file (e.g. a retired checkout) fails here instead of sending agents to a missing file.
+  for (const e of memunify.BUILTIN_CANON_ENTRIES) for (const p of e.paths ?? []) assert.ok(fs.existsSync(p), `T-CAN1: built-in canon ${e.id} names a missing path: ${p}`);
 
   const idx = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
   const idxPol = idx.entries['canon:agentops-v4-delegation-policy'];

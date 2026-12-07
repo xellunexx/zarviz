@@ -581,13 +581,13 @@ export const BUILTIN_CANON_ENTRIES = [
       'C:\\Users\\ochak\\agentops\\scripts\\lane-test.ps1',
       'C:\\Users\\ochak\\agentops\\scripts\\lane-snap.ps1',
       'C:\\Users\\ochak\\agentops\\scripts\\lane-verify.ps1',
-      'C:\\lab\\jbuz\\install-agentops-v4.1.ps1',
-      'C:\\lab\\jbuz\\AGENTOPS-V4-GUIDEv4.1.md',
+      'C:\\Users\\ochak\\agentops\\docs\\install-agentops-v4.1.ps1',
+      'C:\\Users\\ochak\\agentops\\docs\\AGENTOPS-V4-GUIDEv4.1.md',
     ],
     templateSha256: '70F06F88D508',
     checkCommand: 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\ochak\\agentops\\briefs\\check-brief-v4.ps1" "<brief>"',
     required: true,
-    text: 'AgentOps v4.2 Delegation Brief Policy (LAW): Every delegated lane brief or agent prompt (Claude Code, Gemini NEON, Devin) MUST be built from C:\\Users\\ochak\\agentops\\briefs\\DELEGATION-BRIEF-v4.template.md (SHA256 70F06F88D508, includes Shell discipline), follow C:\\Users\\ochak\\agentops\\briefs\\LANE-RULES-v2.md, use lane-init.ps1 / lane-test.ps1 / lane-snap.ps1 / lane-verify.ps1, pass check-brief-v4.ps1 -> CANON OK before filing to Desktop\\PROMPTS\\<agent>\\ or copying to clipboard (exact UTF-8 ROUNDTRIP_EQUAL=True), and name effort level (Medium FIX / High DESIGN|REVIEW|RESEARCH). Guide & installer: C:\\lab\\jbuz\\AGENTOPS-V4-GUIDEv4.1.md & C:\\lab\\jbuz\\install-agentops-v4.1.ps1.',
+    text: 'AgentOps v4.2 Delegation Brief Policy (LAW): Every delegated lane brief or agent prompt (Claude Code, Gemini NEON, Devin) MUST be built from C:\\Users\\ochak\\agentops\\briefs\\DELEGATION-BRIEF-v4.template.md (SHA256 70F06F88D508, includes Shell discipline), follow C:\\Users\\ochak\\agentops\\briefs\\LANE-RULES-v2.md, use lane-init.ps1 / lane-test.ps1 / lane-snap.ps1 / lane-verify.ps1, pass check-brief-v4.ps1 -> CANON OK before filing to Desktop\\PROMPTS\\<agent>\\ or copying to clipboard (exact UTF-8 ROUNDTRIP_EQUAL=True), and name effort level (Medium FIX / High DESIGN|REVIEW|RESEARCH). Guide & installer: C:\\Users\\ochak\\agentops\\docs\\AGENTOPS-V4-GUIDEv4.1.md & C:\\Users\\ochak\\agentops\\docs\\install-agentops-v4.1.ps1.',
   },
 ];
 
