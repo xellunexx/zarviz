@@ -106,9 +106,12 @@ try {
     'enqueue(kw.point, { ...extra, interrupt: true, byVoice: true })',
     'enqueue(text, { ...extra, interrupt: true, byVoice: true })',
   ], 'only the two deliberate spoken focus paths may queue an interruption');
-  assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(busy && currentJob\) return sideLane\.heard\(/, 'while a job runs, what is said goes to the side lane');
-  assert.match(src, /if \(busy && currentJob\) void sideLane\.heard\(clean, \{ byVoice: false \}\)/, 'while a job runs, typed text goes to the same side lane as speech');
+  assert.match(src, /function heardByVoice\(text, extra = \{\}\) \{\s+if \(busy && currentJob\) \{ if \(steerRunning\(text, extra, true\)\) return; return sideLane\.heard\(/, 'while a job runs, what is said is steered into it, else goes to the side lane');
+  assert.match(src, /if \(busy && currentJob\) \{ if \(!steerRunning\(clean, \{\}, false\)\) void sideLane\.heard\(clean, \{ byVoice: false \}\)/, 'typed text: the same, as Claude Code\'s prompt box does');
+  assert.doesNotMatch(src, /sideLane\.heard\([^\n]*\.catch\([^\n]*enqueue\(/, 'a side lane failure never queues what was said');
   assert.doesNotMatch(src, /enqueue\(clean, \{ interrupt: true/, 'typed text never aborts the running job by itself');
-  assert.match(src, /stoppedBy === 'new request'\) inflight\.preempt\(\); else inflight\.end\(\);/, 'what a trusted interrupt cuts is kept on record');
+  assert.match(src, /if \(ownRequest\) inflight\.end\(\);/, 'what the operator stopped or replaced themselves is never offered back to them');
+  assert.doesNotMatch(src, /offerResume\('interrupted'\)/, 'no resume question pops up after their own interruption');
+  assert.match(src, /const cleared = clearQueue\('stop'\);\s+sideLane\.clearPending\(\); activeInterruptCtl\?\.abort\(\);/, 'Stop clears the queue and any open question');
   console.log('two lanes wiring tests: passed');
 }

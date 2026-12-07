@@ -56,7 +56,7 @@ export function crewText(crew, nameOf = (spec) => spec, mode = 'ask') {
   const when = mode === 'auto'
     ? 'Proactive delegation is on: besides when they ask, hand work to a specialist on your own when it is long, hands-off or has separate parts (research, building, writing, reviewing, tidying), and not when it is a quick answer or needs the screen. This replaces the rule about asking first; the launch on screen is your reply, so say nothing more.'
     : 'Delegate only when they ask for an agent or for work in the background.';
-  return `Subagents (specialists you can hand work to: send_agent with subagent set to one of these; each runs on its own model, in the background, and you may start up to ${MAX_AT_ONCE} at once for separate parts of one request). ${when}\n${crew.map((s) => `- ${s.id}: ${s.hint} (${nameOf(s.spec)})`).join('\n')}`;
+  return `Subagents (your own specialists, working for you in the background: send_agent with subagent set to one of these; each runs on its own model, and you may start up to ${MAX_AT_ONCE} at once for separate parts of one request). ${when}\n${crew.map((s) => `- ${s.id}: ${s.hint} (${nameOf(s.spec)})`).join('\n')}`;
 }
 
 // Words that point at a specialist beyond the job kind (route.mjs jobKinds says web or code).

@@ -344,15 +344,18 @@ export function markExternalContentTools(tools, onExternalContent = () => {}, is
 
 // Tools run in parallel, but the overlay shows one yes/no at a time: a second one replaced the first and answered it
 // no, so the model retried and asked again. Yes/no questions wait their turn; one cancelled while waiting never shows.
+// opts.onShown(): called when the question is really put on screen (its turn came and it wasn't cancelled first); it
+// is taken out of what the screen gets.
 export function oneYesNoAtATime(ask) {
   let last = Promise.resolve();
-  return (opts, signal) => {
-    if (!opts?.choices) return ask(opts, signal);
+  return (all, signal) => {
+    const { onShown, ...opts } = all ?? {};
+    if (!opts.choices) { onShown?.(); return ask(all == null ? all : opts, signal); }
     const prev = last;
     const mine = new Promise((resolve) => {
       const gone = () => resolve(null);
       signal?.addEventListener('abort', gone, { once: true });
-      prev.then(() => { signal?.removeEventListener('abort', gone); if (!signal?.aborted) resolve(ask(opts, signal)); });
+      prev.then(() => { signal?.removeEventListener('abort', gone); if (!signal?.aborted) { onShown?.(); resolve(ask(opts, signal)); } });
     });
     last = prev.then(() => mine).then(() => {}, () => {});
     return mine;

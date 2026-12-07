@@ -419,7 +419,7 @@ export class DevinAgent {
   #turn = null; // the turn in progress: { stop (cancelTurn's), signal (what the turn and its tools run under) }
   constructor(options) { this.options = options; }
   get running() { return this.#running; }
-  steer() {} // no mid-run steering: agentrun queues it as the next turn
+  steer() { return false; } // no mid-run steering: false says it was not taken (agentrun queues it as the next turn)
   /** Stops the turn in progress and keeps the session, as the chat's Stop does: the turn's stream ends with no error
    *  and no turn_end, and the next prompt goes on from there. Tool calls it had running are given the stop signal,
    *  and only one that listens to it stops (a wait for the user's yes, say). write_file, edit_file and run_command
@@ -505,7 +505,7 @@ export class DevinChatAgent {
   get ownsContext() { return true; }
   getMessages() { return [...this.messages]; }
   setSignal(signal) { this.options = { ...this.options, signal }; }
-  steer() {}
+  steer() { return false; } // Devin takes no message mid-run: false, so nothing claims it was taken
   #key() {
     const o = this.options;
     return JSON.stringify([o.sessionKey ?? null, devinModelOf(o.model), o.cwd, (o.tools ?? []).map((t) => t.name)]);

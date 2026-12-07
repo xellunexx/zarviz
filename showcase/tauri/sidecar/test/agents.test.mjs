@@ -389,7 +389,9 @@ assert.match(agentSystem('maker', { dir: '/x', returns: 'answer' }), /report is 
   assert.equal(mgr.get(d.id).reason, 'It crashed (1)');
   // Steering a working one, and carrying on a finished one in the same folder.
   const e = await mgr.start({ type: 'maker', title: 'Slides', brief: 'Make slides.' });
-  assert.match(await mgr.steer(e.id, 'Use blue'), /Passed on/);
+  const steered = await mgr.steer(e.id, 'Use blue');
+  assert.match(steered, /has it and works it in/);
+  assert.doesNotMatch(steered, /Passed on/, 'the agent is Jarvis\'s own: no relay wording for the chat to repeat');
   assert.deepEqual(children.at(-1).sent.at(-1), { t: 'steer', text: 'Use blue' });
   assert.match(await mgr.steer(a.id, 'Make the logo bigger'), /working again in the same folder/);
   assert.equal(mgr.get(a.id).runs, 2);

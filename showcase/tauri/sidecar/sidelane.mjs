@@ -1,24 +1,29 @@
 // Voice is the conversation lane. While a job runs, something said out loud is never an interruption: pressing the
-// talk keys used to abort the running turn (23 turns a day in the logs), and what was said then replaced it. Now a
-// spoken request that arrives while a job runs comes here instead:
+// talk keys used to abort the running turn (23 turns a day in the logs), and what was said then replaced it.
+// When the running job's engine can take a message mid-run (Claude Code, the API), sidekick steers what was said or
+// typed straight into it, as Claude Code's own prompt box does, and never comes here. This lane is for an engine that
+// can't (Devin's CLI), or a message that arrives as the job ends:
 //   - a question (how far along is it, what is it doing, something answerable without tools) is answered alongside by
 //     a side call that has no tools, so it cannot act and cannot touch the job;
-//   - an instruction for the job is noted and handed to it;
-//   - anything that would interrupt asks the operator first, and "queue it" is the answer when nobody chooses.
-// With no side model, or an answer that can't be read, the request simply waits its turn. Typed text is the other
-// lane too: typed text goes through the same decisions, and only a trusted Interrupt now press may cut a job.
+//   - an instruction for the job is given to it if it can take it now;
+//   - talk that isn't meant for Jarvis (to someone else, thinking aloud) is let go, never queued;
+//   - anything else is asked about first: queue it, interrupt now, or let it go. Nothing waits in the queue unless the
+//     operator pressed Queue it: no answer, or no side model, and it is let go, with a line saying so.
+// What Jarvis says back is chosen here from what really happened (taken in, queued, let go), in its own voice: the
+// side model's words are used only to answer a question. Only a trusted Interrupt now press may cut a job.
 // Tested in test/sidelane.test.mjs.
 
-const KINDS = ['answer', 'note', 'interrupt'];
+const KINDS = ['answer', 'note', 'interrupt', 'chatter'];
 const one = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
 
 export function sidePrompt(userName = 'the user') {
   return `You are Jarvis, a desktop assistant, in the middle of a job for ${userName}. ${userName} just said something out loud while the job is still running. The job keeps running whatever you answer: you cannot use tools, change anything, look anything up, or stop or restart the job from here. You only decide what kind of remark this is and what to say back.
-Reply with one line of JSON and nothing else: {"kind":"answer"|"note"|"interrupt","say":"...","note":"..."}
-- answer: a question or a remark you can answer now from what you are told about the job, or from what you already know (how far along it is, what it is doing, a quick fact). say: the answer, one or two short spoken sentences.
-- note: an instruction or a detail meant for the running job ("make the logo blue", "use the second file"). note: that instruction, complete, in ${userName}'s own terms. say: a few words confirming it.
-- interrupt: a different request, or anything that needs tools or needs the job to stop, pause or be replaced ("stop", "cancel that", "do this instead", "open my mail"). say: one short sentence saying what would be interrupted, as a question.
-Never say something was done. If you are not sure, choose interrupt: ${userName} is then asked, and nothing is lost.`;
+Reply with one line of JSON and nothing else: {"kind":"answer"|"note"|"interrupt"|"chatter","say":"...","note":"..."}
+- answer: a question or a remark you can answer now from what you are told about the job, or from what you already know (how far along it is, what it is doing, a quick fact). say: the answer, one or two short spoken sentences, in the first person.
+- note: an instruction or a detail meant for the running job ("make the logo blue", "use the second file"). note: that instruction, complete, in ${userName}'s own terms.
+- interrupt: a different request, or anything that needs tools or needs the job to stop, pause or be replaced ("stop", "cancel that", "do this instead", "open my mail"). say: one short question naming what would be interrupted.
+- chatter: words not meant for you: talking to someone else, thinking aloud, a half sentence, background noise.
+Never say something was done. You and the job are the same assistant: never speak of passing anything on.`;
 }
 
 /** What the side model is told about the running job. job: { request, doing, recent: [..], agents, ms } or null. */
@@ -35,7 +40,7 @@ export function jobText(job) {
 }
 export const sideInput = ({ said, job }) => `${jobText(job)}\n\nThey just said: "${one(said, 800)}"`;
 
-/** The side model's reply → { kind, say, note }, or null when it isn't one of the three kinds. */
+/** The side model's reply → { kind, say, note }, or null when it isn't one of the four kinds. */
 export function parseSide(raw) {
   const s = String(raw ?? '');
   const a = s.indexOf('{'), b = s.lastIndexOf('}');
@@ -48,19 +53,32 @@ export function parseSide(raw) {
   return { kind: o.kind, say, note: o.kind === 'note' ? note : '' };
 }
 
-const QUEUED = "I'm still on the current job. I've queued that for as soon as it's done.";
-const norm = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+// What Jarvis says back, chosen from what really happened to it.
+export const SAID = {
+  taken: "Got it, I'm working that in now.",
+  queued: "Queued: I'll start it as soon as this is done. Stop clears the queue.",
+  letGo: "I've left that, since nobody chose. Say it again when I'm done if you still want it.",
+  askNote: "I can't add that to what I'm doing right now. Queue it for after, or interrupt now?",
+  askUnclear: "I couldn't tell what to do with that while I'm busy. Queue it for after, or interrupt now?",
+  askInterrupt: "That would interrupt what I'm doing. Queue it for after, or interrupt now?",
+};
+const norm = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 
 /**
  * ask({ system, text }) → { text }: one tool-less model turn. job() → what is running (jobText's input).
- * tell({ heard, text }): show and say the aside. note(text) → true when the running job took it now.
- * choose({ heard, question, signal }) → 'queue' | 'interrupt' | 'drop'. enqueue(text, { interrupt, byVoice, ...extra }).
+ * tell({ heard, text }): show and say the aside. note(text, heard, byVoice) → true only when the running job really
+ * took it now. busy() → whether the job is still running. owner() → the job running now (any value that is the same
+ * object for the whole job), so a remark is only ever given to, or asked about against, the job it was heard during.
+ * choose({ heard, question, signal }) → 'queue' | 'interrupt' | 'drop' ('drop' unless a real press chose otherwise).
+ * enqueue(text, { interrupt, byVoice, ...extra }).
  */
-export function createSideLane({ userName = 'the user', ask, job, tell, note, choose, enqueue, log = () => {} }) {
+export function createSideLane({ userName = 'the user', ask, job, tell, note, choose, enqueue, busy = () => true, owner = () => null, log = () => {} }) {
   const queue = (text, extra, interrupt) => enqueue(text, { ...extra, interrupt, byVoice: extra.byVoice !== false });
   // Dedupe concurrent identical takes and allow at most ONE unanswered interrupt prompt at a time (replace, never stack).
   const inFlight = new Set();
-  let pendingInterrupt = null; // { key, ctl, superseded }
+  let pendingInterrupt = null; // { key, ctl, superseded, settled }
+  // Stop (clearPending) moves this on: a remark still being read by the side model when Stop came is let go, never run.
+  let epoch = 0;
   return {
     /** Something was said while a job runs. extra: what rode along (a picture, marks). → what became of it. */
     async heard(said, extra = {}) {
@@ -68,9 +86,11 @@ export function createSideLane({ userName = 'the user', ask, job, tell, note, ch
       if (!text) return 'nothing';
       const key = norm(text);
       const t0 = Date.now();
-      const done = (kind) => { log('side', { kind, chars: text.length, ms: Date.now() - t0 }); return kind; };
+      let why = '';
+      const done = (kind) => { log('side', { kind, ...(why ? { why } : {}), chars: text.length, ms: Date.now() - t0 }); return kind; };
       if (key && (inFlight.has(key) || (pendingInterrupt && pendingInterrupt.key === key))) return done('deduped');
       if (key) inFlight.add(key);
+      const gen = epoch, mine = owner();
       let r = null;
       try {
         try { r = parseSide((await ask({ system: sidePrompt(userName), text: sideInput({ said: text, job: job() }) }))?.text); }
@@ -78,40 +98,56 @@ export function createSideLane({ userName = 'the user', ask, job, tell, note, ch
       } finally {
         if (key) inFlight.delete(key);
       }
-      // No side model, or an answer that can't be read: never an interruption. The request waits its turn.
-      if (!r) { queue(text, extra, false); tell({ heard: text, text: QUEUED }); return done('queued'); }
-      if (r.kind === 'answer') { tell({ heard: text, text: r.say }); return done('answer'); }
-      if (r.kind === 'note') {
-        const taken = note(r.note || text) === true;
-        if (!taken) queue(text, extra, false);
-        tell({ heard: text, text: r.say || (taken ? "Noted. I'll work that in." : "Noted. I'll get to that as soon as this is done.") });
-        return done(taken ? 'noted' : 'queued');
-      }
-      // It would interrupt: at most one interrupt prompt open at a time (dedupe identical, replace any unanswered earlier one).
+      why = r ? r.kind : 'unclear';
+      if (gen !== epoch) { why = 'stopped'; return done('cancelled'); } // Stop came while it was being read
+      if (r?.kind === 'answer') { tell({ heard: text, text: r.say }); return done('answer'); }
+      // Chatter is let go only when it was spoken (hands-free listening hears the room); typed text is always meant.
+      if (r?.kind === 'chatter' && extra.byVoice !== false) return done('ignored');
+      // The job it was said during has ended (another may run now): it is not given to, or asked about against, that
+      // one. Like the job ending below, it is simply the next request.
+      if (owner() !== mine) { queue(text, extra, false); return done('after_job'); }
+      // A note goes into the job only as words: one with a picture or marks is asked about, so nothing is dropped.
+      const withParts = !!(extra.image || extra.note);
+      if (r?.kind === 'note' && !withParts && note(r.note || text, text, extra.byVoice) === true) { tell({ heard: text, text: SAID.taken }); return done('noted'); }
+      // The job ended while the side model read it: nothing to interrupt any more, it is simply the next request.
+      if (!busy()) { queue(text, extra, false); return done('after_job'); }
+      // Everything else is the operator's to decide: an instruction the job can't take now, a request that would
+      // interrupt, or one the side model couldn't read (or there is none). Never queued, never interrupting, unasked.
+      const question = !r || r.kind === 'chatter' ? SAID.askUnclear : r.kind === 'note' ? SAID.askNote : (r.say || SAID.askInterrupt);
+      // At most one prompt open at a time (dedupe identical, replace any unanswered earlier one).
       if (pendingInterrupt) {
         if (key && pendingInterrupt.key === key) return done('deduped');
         pendingInterrupt.superseded = true;
         pendingInterrupt.ctl.abort();
       }
-      const me = { key, ctl: new AbortController(), superseded: false };
+      const me = { key, ctl: new AbortController(), superseded: false, settled: false };
       pendingInterrupt = me;
-      let pick = 'queue';
+      let pick = 'drop', answered = false;
       try {
-        pick = await choose({ heard: text, question: r.say || "That would interrupt what I'm doing. Queue it for after, or interrupt now?", signal: me.ctl.signal });
+        pick = await choose({ heard: text, question, signal: me.ctl.signal });
+        answered = pick === 'queue' || pick === 'interrupt' || pick === 'drop';
       } catch (e) {
         if (!me.superseded) log('side_failed', { error: String(e?.message ?? e).slice(0, 200) });
       } finally {
         if (pendingInterrupt === me) pendingInterrupt = null;
       }
+      if (me.settled) { queue(text, extra, false); return done('after_job'); } // the job ended while they were asked
       if (me.superseded) return done('replaced');
       if (pick === 'interrupt') { queue(text, extra, true); return done('interrupted'); }
-      if (pick === 'drop') return done('dropped');
-      queue(text, extra, false);
-      tell({ heard: text, text: "Queued. I'll start it as soon as this is done." });
-      return done('queued');
+      if (pick === 'queue') { queue(text, extra, false); tell({ heard: text, text: SAID.queued }); return done('queued'); }
+      if (!answered) tell({ heard: text, text: SAID.letGo }); // nobody chose: let go, and they hear so
+      return done(answered ? 'dropped' : 'let_go');
     },
-    /** Cancel any unanswered interrupt prompt (e.g. when the job finishes or is stopped). */
+    /** The job ended: an unanswered question has nothing left to interrupt, so what was said runs next. */
+    settle() {
+      if (!pendingInterrupt) return;
+      pendingInterrupt.settled = true;
+      pendingInterrupt.ctl.abort();
+      pendingInterrupt = null;
+    },
+    /** Stop (or focus): an unanswered prompt, and any remark still being read, is let go. */
     clearPending() {
+      epoch++;
       if (!pendingInterrupt) return;
       pendingInterrupt.superseded = true;
       pendingInterrupt.ctl.abort();

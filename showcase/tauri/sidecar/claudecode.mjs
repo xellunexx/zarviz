@@ -19,9 +19,30 @@ export const LEGACY_MAX_SEED_CHARS = 400_000;
 const COMPACT_TOOL_RESULT_CHARS = 800;
 const INTERRUPT_GRACE_MS = 5_000; // how long interrupt() gets before the process is killed
 const INTERRUPTED_NOTE = 'Interrupted by the user before this tool call finished.';
+const FAILED_NOTE = 'The request failed before this tool call finished.';
 const STDERR_TAIL_CHARS = 4_000;
 const SYNTHETIC_MODEL = '<synthetic>';
 const SPARE_IDLE_MS = 5 * 60_000; // a warm process unused this long is let go (it holds ~250 MB)
+// Steering (measured 7 Dec 2026 against Jarvis's own Claude Code sign-in): a user message pushed with priority 'next'
+// while the turn runs is taken in at the next tool boundary, in the same turn (one result). One that lands after the
+// model's last tool boundary becomes a new turn with its own init and result. So after a result with a steer the turn
+// may not have taken in, the run waits this long for that follow-up turn to start before it ends.
+const FOLLOW_MS = 3_000;
+// Background tasks (ultracode's agents and workflows) outlive the turn that started them: the run stays open until
+// each has reported back and Claude Code has answered with what they found, or this long at most.
+const LINGER_MAX_MS = 60 * 60_000;
+// After the last background task reports, how long Claude Code gets to start the turn that tells its result.
+const NOTIFY_FOLLOW_MS = 15_000;
+// Ultracode on the chat route: Claude Code's orchestration tools only. Every action they take still goes through
+// Jarvis's own tools over the bridge (and their safety checks): no shell, file or web tool of Claude Code's is given.
+export const ULTRA_TOOLS = ['Agent', 'Workflow', 'ToolSearch', 'TaskStop'];
+const ULTRA_ALLOWED = new Set([...ULTRA_TOOLS, 'StructuredOutput']);
+// Denied by name as well (review fix): a deny rule holds for subagents and workflow agents too, and for tools Claude
+// Code would allow without asking canUseTool (reads inside the folder, read-only commands). Their work goes through
+// our bridged tools instead (read_file, run_command, web_fetch…), with Jarvis's own checks and Allow prompts.
+export const ULTRA_DENIED = ['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash', 'Monitor', 'Read', 'Write', 'Edit', 'MultiEdit',
+  'NotebookEdit', 'Glob', 'Grep', 'LSP', 'WebFetch', 'WebSearch', 'Skill', 'AskUserQuestion', 'SendUserFile', 'SendUserMessage',
+  'PushNotification', 'EnterWorktree', 'ExitWorktree', 'Artifact', 'ClaudeDesign', 'Projects'];
 
 export const stripToolPrefix = (name) => (name.startsWith(TOOL_PREFIX) ? name.slice(TOOL_PREFIX.length) : name);
 export const effortForThinking = (level) => (!level ? undefined : level === 'ultra' ? 'max' : level);
@@ -142,11 +163,18 @@ class SdkMessageMapper {
   turn = 0; totalUsage = { inputTokens: 0, outputTokens: 0 }; lastAssistant; syntheticError;
   #current; #startedAt; #stopReason = 'end_turn'; #usage = { inputTokens: 0, outputTokens: 0 };
   constructor(o) { this.o = o; }
-  unpairedToolCalls() {
-    const last = this.o.messages.at(-1);
-    if (last?.role !== 'assistant' || typeof last.content === 'string') return [];
-    return last.content.filter((p) => p.type === 'tool_call');
+  // The last assistant message's tool calls still waiting for a result, and the tool message already answering it (if
+  // any). Claude Code sends the results of parallel calls as one message each, so some may be in and others not.
+  #open() {
+    const m = this.o.messages, answered = new Set();
+    let i = m.length - 1;
+    const tool = m[i]?.role === 'tool' ? m[i] : null;
+    for (; i >= 0 && m[i].role === 'tool'; i--) for (const p of m[i].content ?? []) answered.add(p.toolCallId);
+    const a = m[i];
+    if (a?.role !== 'assistant' || typeof a.content === 'string') return { calls: [], tool: null };
+    return { calls: a.content.filter((p) => p.type === 'tool_call' && !answered.has(p.id)), tool };
   }
+  unpairedToolCalls() { return this.#open().calls; }
   handle(msg) {
     if (msg.parent_tool_use_id) return [];
     switch (msg.type) {
@@ -217,7 +245,8 @@ class SdkMessageMapper {
     if (!Array.isArray(raw)) return [];
     const blocks = raw.filter((b) => b.type === 'tool_result');
     if (!blocks.length) return [];
-    const calls = new Map(this.unpairedToolCalls().map((c) => [c.id, c]));
+    const open = this.#open();
+    const calls = new Map(open.calls.map((c) => [c.id, c]));
     const events = [];
     const results = blocks.map((b) => {
       const id = String(b.tool_use_id);
@@ -230,16 +259,17 @@ class SdkMessageMapper {
       );
       return result;
     });
-    this.o.messages.push({ role: 'tool', content: results });
+    if (open.tool) open.tool.content.push(...results); else this.o.messages.push({ role: 'tool', content: results });
     this.#current = undefined;
     events.push({ type: 'checkpoint', turn: this.turn });
     return events;
   }
   // After an abort: close dangling tool calls so the transcript stays paired.
   pairDanglingToolCalls(note) {
-    const pending = this.unpairedToolCalls();
+    const { calls: pending, tool } = this.#open();
     if (!pending.length) return;
-    this.o.messages.push({ role: 'tool', content: pending.map((c) => this.o.takeResult(c.id) ?? { type: 'tool_result', toolCallId: c.id, content: note, isError: true }) });
+    const results = pending.map((c) => this.o.takeResult(c.id) ?? { type: 'tool_result', toolCallId: c.id, content: note, isError: true });
+    if (tool) tool.content.push(...results); else this.o.messages.push({ role: 'tool', content: results });
     this.#current = undefined;
   }
 }
@@ -361,28 +391,43 @@ const isAbortLike = (err) => /abort/i.test(err instanceof Error ? err.message : 
 // prompt, tools, session to resume) starts cold as before. At most one, let go after SPARE_IDLE_MS unused.
 let spare = null;
 const sha = (x) => crypto.createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex').slice(0, 16);
-const spareKey = (o, resume) => sha([o.executable, o.cwd, o.model, sha(o.system ?? ''), (o.tools ?? []).map((t) => t.name), o.maxTurns ?? 0, o.thinking ?? null, resume ?? null, sha(o.env ?? {})]);
+const spareKey = (o, resume) => sha([o.executable, o.cwd, o.model, sha(o.system ?? ''), (o.tools ?? []).map((t) => t.name), o.maxTurns ?? 0, o.thinking ?? null, resume ?? null, sha(o.env ?? {}), o.ultracode ? 1 : 0]);
 export function closeSpare() {
   const s = spare; spare = null;
   if (!s) return;
   clearTimeout(s.timer);
   s.warm.then((w) => w?.close()).catch(() => {});
 }
+/** The chat route's Claude Code tools. Off: none (only ours, over the bridge). Ultracode: its orchestration tools
+ *  (agents, workflows) and the session setting that turns ultracode on; the tools that set work going after the run
+ *  stay refused, and anything else Claude Code has is denied, so every action still goes through our tools. */
+export function chatToolPolicy(ultracode) {
+  if (!ultracode) return { tools: [], disallowedTools: [], settings: null, allows: (name) => name.startsWith(TOOL_PREFIX) };
+  return {
+    tools: [...ULTRA_TOOLS],
+    disallowedTools: [...LATER_TOOLS, ...ULTRA_DENIED],
+    settings: { ultracode: true, enableWorkflows: true },
+    allows: (name) => name.startsWith(TOOL_PREFIX) || ULTRA_ALLOWED.has(name),
+  };
+}
 // Everything a query is started with; `link` carries what's only known once a request takes it.
 function sdkOptions(o, resume, link) {
   const bridge = createToolBridge({ tools: o.tools ?? [], signal: () => link.signal, onEvent: (event) => link.onEvent?.(event) });
   const abortController = new AbortController();
   const effort = effortForThinking(o.thinking);
+  const ultra = chatToolPolicy(o.ultracode);
   const options = {
     cwd: o.cwd,
     model: o.model,
     systemPrompt: { type: 'custom', prompt: o.system ?? '' },
-    tools: [], // none of Claude Code's own tools: only ours, through the bridge (and its safety checks)
+    tools: ultra.tools, // none of Claude Code's own tools but, under ultracode, its orchestration ones: actions are ours, through the bridge
     settingSources: [],
     strictMcpConfig: true,
     mcpServers: { [MCP_SERVER]: bridge.config },
     allowedTools: bridge.allowedTools(),
-    canUseTool: async (name, toolInput) => (name.startsWith(TOOL_PREFIX) ? { behavior: 'allow', updatedInput: toolInput } : { behavior: 'deny', message: `${name} is not available in Jarvis.` }),
+    ...(ultra.disallowedTools.length ? { disallowedTools: ultra.disallowedTools } : {}),
+    ...(ultra.settings ? { settings: ultra.settings } : {}),
+    canUseTool: async (name, toolInput) => (ultra.allows(name) ? { behavior: 'allow', updatedInput: toolInput } : { behavior: 'deny', message: `${name} is not available in Jarvis.` }),
     includePartialMessages: true,
     pathToClaudeCodeExecutable: o.executable,
     env: o.env,
@@ -466,7 +511,10 @@ async function* claudeCodeLoop(messages, o) {
   const channel = new Channel();
   let aborted = !!o.signal?.aborted, stderrTail = '';
   let start = messages.length;
-  while (start > 0 && messages[start - 1].role === 'user') start--;
+  // Resumed: the session already has everything but the last o.unsent messages (a steer recorded at the end of the
+  // last run is in it already, and is not sent twice).
+  const floor = o.resume && Number.isFinite(o.unsent) ? Math.max(0, messages.length - o.unsent) : 0;
+  while (start > floor && messages[start - 1].role === 'user') start--;
   const prior = messages.slice(0, start);
   const first = messages.slice(start).flatMap((m) => toSdkUserContent(m.content));
   if (!o.resume && prior.some((m) => m.role !== 'system')) {
@@ -487,18 +535,43 @@ async function* claudeCodeLoop(messages, o) {
   // A warm spare if one was started for exactly this; else (or if it turns out dead) a fresh process.
   const link = { signal: o.signal, onEvent: (event) => channel.push({ kind: 'event', event }), stderr: (d) => { stderrTail = (stderrTail + d).slice(-STDERR_TAIL_CHARS); } };
   let run, input, q, warmUsed = false;
+  // Steering: a message for the running turn goes into its input as Claude Code's own queued prompt does.
+  // Order, not wall time (two can share a millisecond): one counter ticks when a steer is pushed and when the pump
+  // reads an SDK message from Claude Code (begin below), never when this loop gets to it, so a slow reader of this
+  // stream can't make a steer look taken in. carry: steers a failed attempt had taken (the fresh retry), sent again.
+  let clock = 0;
+  const tick = () => ++clock;
+  const steered = [...(o.steerBox?.carry?.splice(0) ?? [])], unrecorded = steered.map((text) => ({ text, at: tick() }));
+  let steerOpen = true, lastSteerAt = steered.length ? clock : 0;
+  const steerMsg = (text) => ({ ...toSdkUserMessage([{ type: 'text', text }]), priority: 'next' });
+  const steer = (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!steerOpen || aborted || !input || !text) return false;
+    input.push(steerMsg(text));
+    const at = tick();
+    steered.push(text); unrecorded.push({ text, at }); lastSteerAt = at;
+    channel.push({ kind: 'steered' });
+    return true;
+  };
+  // Into the transcript, steers pushed by `upTo`: only at a point where a user message is valid (a turn starting, right
+  // after a tool result) and the model has had them, or at the very end.
+  const recordSteers = (upTo = Infinity) => {
+    while (unrecorded.length && unrecorded[0].at <= upTo) messages.push({ role: 'user', content: unrecorded.shift().text });
+  };
+  if (o.steerBox) o.steerBox.steer = steer;
   const begin = async (s) => {
     const fresh = {};
     run = s ?? { link: fresh, ...(o.own ? ownOptions(o, o.resume, fresh) : sdkOptions(o, o.resume, fresh)) };
     Object.assign(run.link, link);
     input = new Channel();
     input.push(toSdkUserMessage(first));
+    for (const text of steered) input.push(steerMsg(text)); // a restart (the spare died) keeps what was steered in
     const w = s ? await s.warm : null;
     warmUsed = !!w;
     q = w ? w.query(input) : (o.query ?? sdkQuery)({ prompt: input, options: run.options });
     if (aborted) { input.end(); q.interrupt().catch(() => {}); }
     let seen = false;
-    try { for await (const message of q) { seen = true; channel.push({ kind: 'sdk', message }); } channel.push({ kind: 'end' }); }
+    try { for await (const message of q) { seen = true; channel.push({ kind: 'sdk', message, at: tick() }); } channel.push({ kind: 'end' }); }
     catch (error) {
       if (warmUsed && !seen && !aborted) { try { q.close(); } catch {} return begin(null); } // the spare died while parked
       channel.push({ kind: 'error', error });
@@ -517,10 +590,41 @@ async function* claudeCodeLoop(messages, o) {
   };
   if (aborted) onAbort(); else o.signal?.addEventListener('abort', onAbort, { once: true });
 
-  let hitMaxTurns = false, costUsd = null;
+  let hitMaxTurns = false, costUsd = null, finished = false;
+  // After a result the run may linger, because more is coming that belongs to this request:
+  // - a steer pushed after the current turn started, which the turn may not have taken in (then Claude Code runs a
+  //   follow-up turn for it at once): wait FOLLOW_MS for that turn to start;
+  // - a background task still running, or one that reported during this turn (Claude Code then runs a turn to tell
+  //   what it found): wait for it, LINGER_MAX_MS at most from the first result.
+  // afterResult: lingering, and no new turn has started yet. A new top-level turn ends the wait; its result decides
+  // again. Subagents' own messages (parent_tool_use_id) never count as a turn of ours.
+  const tasks = new Map(); // task id → { t0, bg, toolUseId }
+  let afterResult = false, lingerTimer = null, lingerArmedAt = 0, lingerUntil = 0, lingerEndAt = 0, turnStartAt = 0, lastBgNoticeAt = 0, prevResultAt = 0;
+  const openBg = () => [...tasks.values()].some((t) => t.bg);
+  // capped: the wait for background tasks, LINGER_MAX_MS at most from the first one. The short waits (a follow-up turn
+  // for a steer or a task's report) each need a new event to be armed again, so they always run their full length.
+  const linger = (ms, capped = false) => {
+    clearTimeout(lingerTimer);
+    if (capped) lingerUntil ||= Date.now() + LINGER_MAX_MS;
+    lingerArmedAt = tick();
+    const wait = Math.max(0, capped ? Math.min(ms, lingerUntil - Date.now()) : ms);
+    lingerEndAt = Date.now() + wait;
+    lingerTimer = setTimeout(() => channel.push({ kind: 'linger_end' }), wait);
+  };
+  const waitAfterResult = (notice) => (openBg() ? linger(LINGER_MAX_MS, true) : linger(notice ? NOTIFY_FOLLOW_MS : FOLLOW_MS));
+  const stopLinger = () => { clearTimeout(lingerTimer); lingerTimer = null; };
+  const topLevel = (m) => !m.parent_tool_use_id;
   try {
     for await (const item of channel) {
-      if (item.kind === 'wake') continue;
+      if (item.kind === 'wake') { if (afterResult) break; continue; }
+      if (item.kind === 'steered') { if (afterResult && !openBg()) linger(Math.max(FOLLOW_MS, lingerEndAt - Date.now())); continue; }
+      if (item.kind === 'linger_end') {
+        if (!afterResult) continue;
+        // A steer that came in after the wait was armed (its 'steered' item may still be behind this one): wait for it.
+        if (lastSteerAt > lingerArmedAt) { linger(FOLLOW_MS); continue; }
+        steerOpen = false;
+        break;
+      }
       if (item.kind === 'event') { if (!aborted) yield item.event; continue; }
       if (item.kind === 'end') break;
       if (item.kind === 'error') {
@@ -530,26 +634,98 @@ async function* claudeCodeLoop(messages, o) {
       const message = item.message;
       // After Stop, keep the transcript in step until Claude Code reports the interrupted result, but stop emitting.
       if (aborted) { if (message.type === 'result') break; mapper.handle(message); continue; }
-      if (message.type !== 'result') { yield* mapper.handle(message); continue; }
+      if (message.type === 'system' && ['task_started', 'task_updated', 'task_notification'].includes(message.subtype)) {
+        const wasBg = tasks.get(String(message.task_id ?? ''))?.bg;
+        const ev = taskEvent(message, tasks);
+        if (ev) yield ev;
+        if (message.subtype === 'task_notification' && wasBg) {
+          lastBgNoticeAt = item.at;
+          if (afterResult) waitAfterResult(true);
+        }
+        continue;
+      }
+      const isTurnStart = topLevel(message) && message.type === 'system' && message.subtype === 'init';
+      if (isTurnStart) { turnStartAt = item.at; recordSteers(item.at); }
+      if (afterResult && topLevel(message) && (isTurnStart || message.type === 'assistant' || message.type === 'stream_event')) {
+        afterResult = false; stopLinger(); // the follow-up turn has started: its result decides again
+      }
+      if (message.type !== 'result') {
+        yield* mapper.handle(message);
+        if (message.type === 'user' && Array.isArray(message.message?.content)) {
+          const ids = message.message.content.filter((b) => b.type === 'tool_result').map((b) => String(b.tool_use_id));
+          if (ids.length) {
+            // Right after the last result of a batch (where the model took them in), never between one call and its result.
+            if (topLevel(message) && !mapper.unpairedToolCalls().length) recordSteers(item.at);
+            // A foreground task (the tool call waited on it) is over when its tool call's result is in, notified or
+            // not, at any depth: tool ids are unique, and a subagent's own foreground agent ends the same way.
+            for (const [id, t] of tasks) if (!t.bg && ids.includes(t.toolUseId)) { const ev = taskEvent({ subtype: 'task_notification', task_id: id, status: 'completed' }, tasks); if (ev) yield ev; }
+          }
+        }
+        continue;
+      }
       if (message.subtype === 'error_max_turns') { hitMaxTurns = true; break; }
       if (message.subtype !== 'success') {
         const detail = (message.errors ?? []).join('\n') || mapper.syntheticError || stderrTail.trim();
         throw new Error(detail || `Claude Code stopped: ${message.subtype}`);
       }
       if (message.is_error) throw new Error(message.result || mapper.syntheticError || 'Claude Code request failed.');
+      // A running total for the whole query (sdk.d.ts: "read the latest result rather than summing").
       if (typeof message.total_cost_usd === 'number') costUsd = message.total_cost_usd;
+      // A steer stamped before this turn's start may still have missed it (it reached Claude Code just after the turn
+      // was taken), so any steer since the previous result gets the short wait too.
+      const steerPending = lastSteerAt > turnStartAt || lastSteerAt > prevResultAt, noticePending = lastBgNoticeAt > turnStartAt;
+      prevResultAt = item.at;
+      if (openBg() || steerPending || noticePending) {
+        afterResult = true;
+        waitAfterResult(noticePending);
+        continue;
+      }
+      steerOpen = false;
       break;
     }
+    finished = true;
   } finally {
+    steerOpen = false;
+    if (o.steerBox?.steer === steer) o.steerBox.steer = null;
+    if (!finished && o.steerBox) o.steerBox.carry = [...steered]; // a failed attempt: a retry sends them again
+    // A failed attempt still keeps what it was told in the transcript, after closing any tool call left open (a fresh
+    // retry drops this attempt's messages and sends the carried steers instead).
+    if (!finished && !aborted) { mapper.pairDanglingToolCalls(FAILED_NOTE); recordSteers(); }
+    stopLinger();
     o.signal?.removeEventListener('abort', onAbort);
     input?.end(); channel.end();
     if (killTimer) clearTimeout(killTimer);
     q?.close();
   }
+  // Stop first closes any tool call left open (a tool call must be followed by its result), then what was steered in
+  // but never followed by a reply of its own: still part of what was sent.
   if (aborted) mapper.pairDanglingToolCalls(INTERRUPTED_NOTE);
+  recordSteers();
   if (hitMaxTurns) yield { type: 'max_turns', totalTurns: mapper.turn, maxTurns: o.maxTurns ?? 0 };
   yield { type: 'agent_done', totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage }, ...(costUsd != null ? { costUsd } : {}) };
   return { message: mapper.lastAssistant ?? { role: 'assistant', content: [] }, totalTurns: mapper.turn, totalUsage: { ...mapper.totalUsage } };
+}
+
+// A background task's start and end as a tool call of the turn, so the request shows it running (and the chat's
+// stall watch, which a running tool pauses, doesn't give up on a workflow that takes a while). Ambient tasks
+// (watchers, ones that never show in a transcript) are left out: they aren't work and may never report back.
+// open: task id → { t0, bg (runs in the background, so it outlives its tool call), toolUseId (the call that started it) }.
+export function taskEvent(m, open) {
+  const id = String(m.task_id ?? '');
+  if (!id) return null;
+  if (m.subtype === 'task_started') {
+    if (m.ambient || m.skip_transcript) return null;
+    // Foreground only when Claude Code says the spawning call blocks on it (is_backgrounded: false); a task that
+    // doesn't say (a workflow, a remote agent: their call returns at once) runs in the background.
+    open.set(id, { t0: Date.now(), bg: m.is_backgrounded !== false, toolUseId: m.tool_use_id ? String(m.tool_use_id) : null });
+    return { type: 'tool_call_start', toolCallId: `task:${id}`, name: 'background_task', args: { description: String(m.description ?? '').slice(0, 200), ...(m.subagent_type ? { agent: String(m.subagent_type) } : {}) } };
+  }
+  const t = open.get(id);
+  if (!t) return null;
+  if (m.subtype === 'task_updated') { if (m.patch?.is_backgrounded === true) t.bg = true; return null; } // moved to the background
+  if (m.subtype !== 'task_notification') return null;
+  open.delete(id);
+  return { type: 'tool_call_end', toolCallId: `task:${id}`, result: String(m.summary ?? m.status ?? ''), isError: m.status !== 'completed', durationMs: Date.now() - t.t0 };
 }
 
 // ---------- agent ----------
@@ -569,12 +745,13 @@ export function resumeId(state, messages) {
 }
 
 /**
- * prompt(content) → AgentStream, getMessages(), setSignal(). Options: model, system, priorMessages, tools, maxTurns,
+ * prompt(content) → AgentStream, getMessages(), setSignal(), steer(msg), running, setUltracode(on). Options: model, system, priorMessages, tools, maxTurns,
  * thinking, signal, transformContext, executable, cwd, env, resume ({ sessionId, count, anchor } or null),
  * onResume(state), onRateLimit, query (test seam).
  */
 export class ClaudeCodeAgent {
   #running = false;
+  #steerBox = { steer: null, carry: [] };
   constructor(options) {
     this.options = options;
     this.resume = options.resume ?? null;
@@ -587,6 +764,16 @@ export class ClaudeCodeAgent {
     warmSpare(this.options, resumeId(this.resume, [...this.messages, { role: 'user', content: '' }]));
   }
   setSignal(signal) { this.options = { ...this.options, signal }; }
+  get running() { return this.#running; }
+  /** Ultracode for the next prompt(s): Claude Code's agents and workflows on this route (chatToolPolicy). */
+  setUltracode(on) { this.options = { ...this.options, ultracode: !!on }; }
+  /** A message for the turn that is running, taken in at its next step. msg: text or { content }. → true when the
+   *  running turn took it; false when nothing is running that can (it has ended, or was stopped). */
+  steer(msg) {
+    const text = typeof msg === 'string' ? msg : typeof msg?.content === 'string' ? msg.content
+      : Array.isArray(msg?.content) ? msg.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : '';
+    return this.#running && typeof this.#steerBox.steer === 'function' ? this.#steerBox.steer(text) === true : false;
+  }
   prompt(content) {
     if (this.#running) throw new Error('Agent is already running');
     this.#running = true;
@@ -595,17 +782,39 @@ export class ClaudeCodeAgent {
   }
   async *#run() {
     const o = this.options;
-    const resume = resumeId(this.resume, this.messages);
+    let resume = resumeId(this.resume, this.messages);
     // The live block and trimming apply to what's sent, not to the saved history.
     const loopMsgs = [...(o.transformContext ? await o.transformContext(this.messages, {}) : this.messages)];
     const base = loopMsgs.length;
     let sessionId = resume;
+    // Resumed: how many of the last messages the session doesn't have yet (the new prompt; resumeId checked they're all
+    // the user's).
+    const unsent = this.messages.filter((m) => m.role !== 'system').length - (this.resume?.count ?? 0);
+    const start = (r) => claudeCodeLoop(loopMsgs, {
+      ...o, resume: r, unsent: r ? unsent : undefined, steerBox: this.#steerBox,
+      onSessionId: (id) => { sessionId = id; },
+      onRateLimit: o.onRateLimit ?? ((info) => void recordClaudeCodeRateLimit(info).catch(() => {})),
+    });
     try {
-      return yield* claudeCodeLoop(loopMsgs, {
-        ...o, resume,
-        onSessionId: (id) => { sessionId = id; },
-        onRateLimit: o.onRateLimit ?? ((info) => void recordClaudeCodeRateLimit(info).catch(() => {})),
-      });
+      // A session kept from an earlier run (or an earlier Jarvis, from the session file) may be gone from Claude Code's
+      // own store by now (it prunes old ones). Failing before anything came back, the run starts once more as a fresh
+      // session seeded with the history, instead of failing the request.
+      this.#steerBox.carry = [];
+      let run = start(resume), yielded = false;
+      for (;;) {
+        let step;
+        try { step = await run.next(); } catch (err) {
+          if (!resume || yielded || o.signal?.aborted || !SESSION_GONE.test(String(err?.message ?? err))) { this.#steerBox.carry = []; throw err; }
+          o.onResumeFailed?.(err);
+          resume = undefined; sessionId = undefined; this.resume = null;
+          loopMsgs.length = base;
+          run = start(undefined);
+          continue;
+        }
+        if (step.done) return step.value;
+        yielded = true;
+        yield step.value;
+      }
     } finally {
       this.messages.push(...loopMsgs.slice(base));
       if (sessionId) {
@@ -618,6 +827,9 @@ export class ClaudeCodeAgent {
   }
 }
 
+// Claude Code's own words when asked to resume a session it no longer has. Anything else (sign-in, limits, network) is
+// not a reason to throw the session away: it fails as it is.
+export const SESSION_GONE = /no conversation found|conversation\b.*\bnot found|session\b.*\b(?:not found|does not exist|no longer exists)/i;
 export const CLAUDE_CODE_UPDATING = 'Claude Code is updating. Ask me again in a minute.';
 // An app update can move gg-core's pinned Claude Code version, leaving a signed-in user without the binary (#101):
 // fetch the pinned one in the background instead of asking them to sign in again. resolve/ensure: gg-core's.
