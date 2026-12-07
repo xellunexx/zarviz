@@ -79,7 +79,9 @@ const toSdkUserMessage = (content) => ({ type: 'user', message: { role: 'user', 
 const ECHOED = /^[ \t]*(?:\[called [\w.-]+(?: [^\n]*)?\]|Tool (?:use|result): [^\n]*)[ \t]*$/gm;
 // One message as transcript entries: what was said under its role; each tool call and result as its own entry, never
 // inside the assistant's words (models copied "[called …]" lines from there into their replies, and they were spoken).
-function messageEntries(m, { compactTools = false, src = null } = {}) {
+// toolName: how this session's model must call a tool. Saved history keeps names without the MCP prefix; a seed for
+// Claude Code must show the prefixed name, or the model copies the bare one and gets "No such tool available".
+function messageEntries(m, { compactTools = false, src = null, toolName = (n) => n } = {}) {
   const label = ROLE_LABEL[m.role];
   if (typeof m.content === 'string') return [[label, m.content.replace(ECHOED, '')]];
   const out = [], said = [];
@@ -87,7 +89,7 @@ function messageEntries(m, { compactTools = false, src = null } = {}) {
   for (const p of m.content) {
     if (p.type === 'text') said.push(p.text);
     else if (p.type === 'image' || p.type === 'video') said.push(`(${p.type})`);
-    else if (p.type === 'tool_call') { flush(); out.push(['Tool use', `${p.name} ${JSON.stringify(p.args)}`]); }
+    else if (p.type === 'tool_call') { flush(); out.push(['Tool use', `${toolName(p.name)} ${JSON.stringify(p.args)}`]); }
     else if (p.type === 'tool_result') {
       flush();
       const raw = resultText(p.content);
@@ -105,7 +107,7 @@ function messageEntries(m, { compactTools = false, src = null } = {}) {
 }
 const ROLE_LABEL = { system: 'System', user: 'User', assistant: 'Assistant', tool: 'Tool' };
 // Our history as one text block, for a fresh Claude Code session that never saw it. Keeps the newest messages.
-export function renderTranscript(messages, maxChars = MAX_SEED_CHARS, { compactTools = true, sessionId = null } = {}) {
+export function renderTranscript(messages, maxChars = MAX_SEED_CHARS, { compactTools = true, sessionId = null, toolName = (n) => n } = {}) {
   const entries = [];
   let used = 0, dropped = 0;
   const keepRawTail = 2;
@@ -122,7 +124,7 @@ export function renderTranscript(messages, maxChars = MAX_SEED_CHARS, { compactT
     if (m.role === 'system') continue;
     const isOld = i < messages.length - keepRawTail;
     const src = sessionId ? `turn:${sessionId}:${seqByIndex.get(i)}` : null;
-    const mine = messageEntries(m, { compactTools: compactTools && isOld, src })
+    const mine = messageEntries(m, { compactTools: compactTools && isOld, src, toolName })
       .map(([who, text]) => [who, text.trim()])
       .filter(([, text]) => text)
       .map(([who, text]) => `${who}: ${text}`)
@@ -471,7 +473,10 @@ async function* claudeCodeLoop(messages, o) {
     const compactTools = o.compactTools !== false;
     const seedBudget = Number.isFinite(o.maxSeedChars) ? o.maxSeedChars : MAX_SEED_CHARS;
     const seedSid = o.sessionId ?? null;
-    const transcriptSeed = renderTranscript(prior, seedBudget, { compactTools, sessionId: seedSid });
+    // Same naming rule as the bridge's allowedTools: our tools are called as TOOL_PREFIX + name in this session.
+    const bridged = new Set((o.tools ?? []).map((t) => t.name));
+    const toolName = (n) => (bridged.has(n) ? TOOL_PREFIX + n : n);
+    const transcriptSeed = renderTranscript(prior, seedBudget, { compactTools, sessionId: seedSid, toolName });
     const rollingBlock = (compactTools && seedSid)
       ? renderRollingState(buildRollingState(prior, { sessionId: seedSid }))
       : '';

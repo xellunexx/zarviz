@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Claude Code seed uses callable tool names (2026-12-07)
+- **Bug:** after a Jarvis start, a compaction or a discarded resume, a fresh Claude Code session is seeded with the history as text (`renderTranscript`). Saved history keeps tool names without the MCP prefix, so the seed showed `Tool use: run_command {...}` while the session only has `mcp__gg__run_command`. The model copied the bare names and got `No such tool available` (41 of 41 such errors in the 12-05..12-07 logs came on the first turn after start/compaction/resume), then told the user its tools were gone. Present since af7465f; it surfaced when the main route moved from Devin (bare names) to Claude Code on 12-04.
+- **Fix:** `renderTranscript` and `messageEntries` take an optional `toolName` mapper (identity by default, so Devin's seed is unchanged). `claudeCodeLoop` passes the same rule the bridge uses for `allowedTools`: tools in this session's tool set are shown as `mcp__gg__<name>`; anything else stays as saved.
+- **Not measured:** shipped on Xel's order without running the test suite (2026-12-07).
+
 ### Delegation gates, memory sinks and test-runner repair (2026-12-07)
 - **Memory sinks honesty:** the panel's "Also save to" switches now show retired or blocked memory servers with their block reason, refuse attempts to switch them on, and still allow a blocked server that was already enabled to be switched off. `memsink.test.mjs` was restored after Devin mem-audit-t2 removed it; only the one pinned status-row expectation was updated with the new `allowed`, `blockReason` and `savedBefore` fields.
 - **AgentOps read-only gate repair:** Gemini pending-job-t6 added proven-read-only command narrowing and prompt-file delivery for `shipBrief`, but review proved nine bypass classes. The gate now follows cmd.exe quoting rules, treats quoted flags as flags, rejects braces and command expansion, blocks quoted or abbreviated git output/external-diff flags, and removes `git grep` because it can execute a pager command. Seventeen permanent attack vectors were added to `goallock-agentops.test.mjs`.
