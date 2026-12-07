@@ -218,13 +218,15 @@ function touchActivity(out, file, mtimeMs, now) {
 }
 
 /** Latest modification time anywhere in a run directory, read-only, capped so one large tree cannot stall a poll. */
-export function latestTreeActivity(rootDir, { now = Date.now(), maxEntries = 2000, maxDepth = 3 } = {}) {
+export function latestTreeActivity(rootDir, { now = Date.now(), maxEntries = 2000, maxDepth = 3, excludeRunJson = false } = {}) {
   const out = { mtimeMs: 0, path: null, entries: 0, unknown: false };
   if (!rootDir) return out;
-  try {
-    const rootStat = fs.lstatSync(rootDir);
-    touchActivity(out, String(rootDir), rootStat.mtimeMs, now);
-  } catch {}
+  if (!excludeRunJson) {
+    try {
+      const rootStat = fs.lstatSync(rootDir);
+      touchActivity(out, String(rootDir), rootStat.mtimeMs, now);
+    } catch {}
+  }
   const stack = [{ dir: String(rootDir), depth: 0 }];
   while (stack.length && !out.unknown) {
     const { dir, depth } = stack.pop();
@@ -232,6 +234,7 @@ export function latestTreeActivity(rootDir, { now = Date.now(), maxEntries = 200
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const ent of entries) {
       if (out.entries >= maxEntries) { out.unknown = true; break; }
+      if (excludeRunJson && depth === 0 && ent.name.toLowerCase() === 'run.json') continue;
       const p = path.join(dir, ent.name);
       let st;
       try { st = fs.lstatSync(p); } catch { continue; }
@@ -369,7 +372,7 @@ export function inspectExternalRun(runDir, meta, {
   const completedAt = parseTimestamp(meta.completedAt);
   const lastLogMtime = Math.max(stdout.mtimeMs || 0, stderr.mtimeMs || 0);
   const terminalScan = doneMarker.exists || blockedMarker.exists || TERMINAL_RAW_STATUS_RE.test(rawStatus);
-  const treeActivity = terminalScan ? { mtimeMs: 0, path: null, entries: 0, unknown: false } : latestTreeActivity(runDir, { now });
+  const treeActivity = terminalScan ? { mtimeMs: 0, path: null, entries: 0, unknown: false } : latestTreeActivity(runDir, { now, excludeRunJson: true });
   const treeActivityAt = treeActivity.mtimeMs || 0;
   const progressActivity = latestProgressActivity(meta, { now });
   const fileActivityAt = Math.max(
@@ -381,11 +384,12 @@ export function inspectExternalRun(runDir, meta, {
     progressActivity.mtimeMs || 0,
   );
   const activitySinceStart = (ms) => (ms > 0 && ms >= startedAt - ACTIVITY_START_SLACK_MS ? ms : 0);
+  // run.json's own write time is intentionally excluded: a run that never spawned a PID or wrote logs/progress
+  // must not look "running" solely because its metadata file was written (T2 / F3 / R-HONEST #4).
   const runActivityAt = Math.max(
     activitySinceStart(lastLogMtime),
     activitySinceStart(doneMarker.mtimeMs || 0),
     activitySinceStart(blockedMarker.mtimeMs || 0),
-    activitySinceStart(runJsonMtime || 0),
     activitySinceStart(treeActivityAt),
     activitySinceStart(progressActivity.mtimeMs || 0),
   );

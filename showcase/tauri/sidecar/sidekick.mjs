@@ -53,6 +53,7 @@ import { saveCardImage } from './cardimage.mjs';
 import { cleanWakeName, wakeName } from './wakename.mjs';
 import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODE, liveVoiceOf, setLiveVoice, setVoiceMode, voiceModeOf } from './voicemode.mjs';
 import { cancelHighlightOpen, createLiveCall, lookAtArea, openForHighlight } from './livecall.mjs';
+import { cancelPendingAsks } from './goallock-confirm.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -2721,10 +2722,15 @@ function showAsk(opts, signal) {
   if (onboarding && opts.choices && !opts.trustedOnly) opts = { ...opts, placeholder: `${opts.placeholder} Type y to allow.` };
   to({ kind: 'ask', id, ...opts });
   const trustedOnly = !!opts.trustedOnly;
+  const choices = !!opts.choices;
   return new Promise((resolve) => {
-    pending.set(id, { resolve, trustedOnly });
+    pending.set(id, { resolve, trustedOnly, choices });
     // Another route finished first (e.g. the OAuth callback server): close the input bubble.
-    signal?.addEventListener('abort', () => { pending.delete(id); to({ kind: 'cancel_ask', id }); resolve(null); }, { once: true });
+    signal?.addEventListener('abort', () => {
+      pending.delete(id);
+      to({ kind: 'cancel_ask', id });
+      resolve(trustedOnly || choices ? { outcome: 'aborted', text: null, trusted: false } : null);
+    }, { once: true });
   });
 }
 
@@ -4147,7 +4153,7 @@ async function offerResume(why) {
 function takeSnap() {
   if (!snap || Date.now() - snap.at > 120_000) { snap = null; return null; }
   const s = snap; snap = null;
-  for (const [id, resolve] of pending) { ui({ kind: 'cancel_ask', id }); resolve(null); pending.delete(id); }
+  cancelPendingAsks(pending, ui);
   return s.image;
 }
 
@@ -4362,7 +4368,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'answer') {
     const p = pending.get(m.id);
     pending.delete(m.id);
-    if (p) p.resolve(p.trustedOnly ? { text: m.text ?? null, trusted: m.trusted === true } : (m.text ?? null));
+    if (p) {
+      if (p.trustedOnly || p.choices || m.outcome) {
+        p.resolve({ text: m.text ?? null, trusted: m.trusted === true, ...(m.outcome ? { outcome: m.outcome } : {}) });
+      } else {
+        p.resolve(m.text ?? null);
+      }
+    }
   }
   else if (m.type === 'ui_ready') {
     if (pendingMigrationLog) { logLine(pendingMigrationLog.k, pendingMigrationLog.d); pendingMigrationLog = null; }

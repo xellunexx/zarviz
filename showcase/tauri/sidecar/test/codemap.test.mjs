@@ -57,18 +57,138 @@ async function realBuild() {
   }
   return realMapRun;
 }
-// Deliberate tool inventory: 56 base tools plus these slice tools, by name. A new tool joins this list in the same
-// change that adds it. (The count cannot be derived independently: re-reading the source would mirror the scanner,
-// and the runtime registry from createTools() depends on options, e.g. 26 of the 60 mapped tools with actions off.)
-// working_set (S04), ctx_source (S06), ship_brief (AC4/F3, tools.mjs), list_keywords (O9 T5-2/Q1=A, tools.mjs).
+// Independent source readers for codemap parity (T2 / H4 / R-HONEST #1):
+// Derive exact expected sets directly from repo sources without hard-coded counts or calling codemap.mjs's scanners.
+function cmCanStartRegex(src, slashIdx) {
+  let j = slashIdx - 1;
+  while (j >= 0 && /\s/.test(src[j])) j--;
+  if (j < 0) return true;
+  if ('([{:;,=!&|?+-*%^~<>'.includes(src[j])) return true;
+  const word = /[A-Za-z_$][\w$]*$/.exec(src.slice(Math.max(0, j - 15), j + 1))?.[0];
+  return word === 'return' || word === 'case' || word === 'throw' || word === 'typeof' || word === 'void' || word === 'in' || word === 'of';
+}
+function cmSkipRegex(src, start) {
+  let i = start + 1, inClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) { i++; while (i < src.length && /[a-z]/i.test(src[i])) i++; return i; }
+    else if (ch === '\n') return start + 1;
+    i++;
+  }
+  return i;
+}
+function cmSkipTemplate(src, start) {
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === '\\') { i += 2; continue; }
+    if (src[i] === '`') return i + 1;
+    if (src[i] === '$' && src[i + 1] === '{') {
+      const end = cmFindBlockEnd(src, i + 1);
+      if (end < 0) return src.length;
+      i = end + 1;
+      continue;
+    }
+    i++;
+  }
+  return src.length;
+}
+function cmFindBlockEnd(src, openIdx) {
+  let depth = 0, i = openIdx;
+  while (i < src.length) {
+    const ch = src[i], nx = src[i + 1];
+    if (ch === '/' && nx === '/') { while (i < src.length && src[i] !== '\n') i++; continue; }
+    if (ch === '/' && nx === '*') { i += 2; while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++; i += 2; continue; }
+    if (ch === '/' && cmCanStartRegex(src, i)) { i = cmSkipRegex(src, i); continue; }
+    if (ch === "'" || ch === '"') { const q = ch; i++; while (i < src.length && src[i] !== q) { if (src[i] === '\\') i++; i++; } i++; continue; }
+    if (ch === '`') { i = cmSkipTemplate(src, i); continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return i; }
+    i++;
+  }
+  return -1;
+}
+function independentToolNames() {
+  const files = execFileSync('git', ['ls-files', 'showcase/tauri/sidecar/*.mjs'], { cwd: repoRoot, encoding: 'utf8' })
+    .trim().split('\n').filter((x) => x && !x.includes('/test/'));
+  const found = [];
+  for (const rel of files) {
+    const src = fs.readFileSync(path.join(repoRoot, ...rel.split('/')), 'utf8');
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i], nx = src[i + 1];
+      if (ch === '/' && nx === '/') { while (i < src.length && src[i] !== '\n') i++; continue; }
+      if (ch === '/' && nx === '*') { i += 2; while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++; i++; continue; }
+      if (ch === '/' && cmCanStartRegex(src, i)) { i = cmSkipRegex(src, i) - 1; continue; }
+      if (ch === "'" || ch === '"') { const q = ch; i++; while (i < src.length && src[i] !== q) { if (src[i] === '\\') i++; i++; } continue; }
+      if (ch === '`') { i = cmSkipTemplate(src, i) - 1; continue; }
+      if (ch !== '{') continue;
+      const end = cmFindBlockEnd(src, i);
+      if (end <= i) continue;
+      const chunk = src.slice(i + 1, end);
+      const keys = new Set();
+      let nm = null, d = 0, p = 0, b = 0;
+      for (let k = 0; k < chunk.length; k++) {
+        const c = chunk[k], c2 = chunk[k + 1];
+        if (c === '/' && c2 === '/') { while (k < chunk.length && chunk[k] !== '\n') k++; continue; }
+        if (c === '/' && c2 === '*') { k += 2; while (k < chunk.length && !(chunk[k] === '*' && chunk[k + 1] === '/')) k++; k++; continue; }
+        if (c === '/' && cmCanStartRegex(chunk, k)) { k = cmSkipRegex(chunk, k) - 1; continue; }
+        if (c === "'" || c === '"') { const q = c; k++; while (k < chunk.length && chunk[k] !== q) { if (chunk[k] === '\\') k++; k++; } continue; }
+        if (c === '`') { k = cmSkipTemplate(chunk, k) - 1; continue; }
+        if (c === '{') d++; else if (c === '}') d--;
+        else if (c === '(') p++; else if (c === ')') p--;
+        else if (c === '[') b++; else if (c === ']') b--;
+        else if (d === 0 && p === 0 && b === 0) {
+          const km = /^(name|parameters|execute)\s*:/.exec(chunk.slice(k));
+          if (km && (k === 0 || /[\s,{]/.test(chunk[k - 1]))) {
+            keys.add(km[1]);
+            if (km[1] === 'name') {
+              const vm = /^name\s*:\s*['"]([a-z][a-z0-9_-]+)['"]/.exec(chunk.slice(k));
+              if (vm) nm = vm[1];
+            }
+          }
+        }
+      }
+      if (nm && keys.has('name') && keys.has('parameters') && keys.has('execute')) found.push(nm);
+    }
+  }
+  return found.sort();
+}
+function independentTauriCommands() {
+  const mainRs = fs.readFileSync(path.join(repoRoot, 'showcase', 'tauri', 'src-tauri', 'src', 'main.rs'), 'utf8');
+  const m = /tauri::generate_handler!\s*\[([\s\S]*?)\]/.exec(mainRs);
+  assert.ok(m, 'main.rs must contain tauri::generate_handler![...]');
+  return m[1].split(',').map((s) => s.replace(/\/\/[^\n]*/g, '').trim()).filter(Boolean).sort();
+}
+function independentOnMenuIds() {
+  const sk = fs.readFileSync(path.join(repoRoot, 'showcase', 'tauri', 'sidecar', 'sidekick.mjs'), 'utf8');
+  const om = /\basync\s+function\s+onMenu\s*\([^)]*\)\s*\{/.exec(sk);
+  assert.ok(om, 'sidekick.mjs must define async function onMenu(...)');
+  const openIdx = om.index + om[0].length - 1;
+  const closeIdx = cmFindBlockEnd(sk, openIdx);
+  assert.ok(closeIdx > openIdx, 'onMenu body must have balanced braces');
+  const body = sk.slice(openIdx + 1, closeIdx);
+  const out = [];
+  for (const line of body.split(/\r?\n/)) {
+    for (const m of line.matchAll(/(?<!\.)\bid\s*={2,3}\s*['"]([^'"]+)['"]/g)) {
+      const pre = line.slice(0, m.index);
+      if (!/\.\s*$/.test(pre) && !/typeof\s+(?:[\w$.()\[\]]+\s*)?$/.test(pre.slice(-30))) out.push(m[1]);
+    }
+    for (const m of line.matchAll(/(?<!\.)\bid\.startsWith\(\s*['"]([^'"]+)['"]/g)) {
+      const pre = line.slice(0, m.index);
+      if (!/\.\s*$/.test(pre)) out.push(`${m[1]}*`);
+    }
+  }
+  return out.sort();
+}
 const SLICE_TOOLS = ['working_set', 'ctx_source', 'ship_brief', 'list_keywords'];
-const EXPECTED_TOOL_COUNT = 56 + SLICE_TOOLS.length;
-// Exact proven onMenu id count: 95 (incl. AC7/S1:326 learnfacts) + desktop_popups (UI-1). Shared by CM-T25 and the
-// property-access check so a deliberate new menu id is recorded once.
-const EXPECTED_MENU_IDS = 96;
 const assertToolInventory = (map) => {
-  for (const name of SLICE_TOOLS) assert.ok(map.tools.some((t) => t.name === name), `deliberate tool ${name} is mapped`);
-  assert.equal(map.tools.length, EXPECTED_TOOL_COUNT);
+  const expectedTools = independentToolNames();
+  const actualTools = map.tools.map((t) => t.name).sort();
+  for (const name of SLICE_TOOLS) assert.ok(actualTools.includes(name), `deliberate tool ${name} is mapped`);
+  assert.deepEqual(actualTools, expectedTools, 'mapped tool set must exactly match declared sidecar tool objects');
+  assert.equal(map.tools.length, expectedTools.length, 'mapped tool count must match declared sidecar tool count');
 };
 const base = (p) => slash(p).split('/').pop();
 const edgeHas = (map, kind, a, b) => map.edges.some((e) => e[0] === kind && e[1] === base(a) && e[2] === base(b));
@@ -101,7 +221,9 @@ test('CM-T01', async () => {
   }
   assert.deepEqual(missing, [], `unmapped export lines (${missing.length}/${exportLines})`);
   assertToolInventory(r.map);
-  assert.equal(r.map.boundary.tauriCommands.length, 23);
+  const expectedTauri = independentTauriCommands();
+  assert.deepEqual(r.map.boundary.tauriCommands.map((x) => x.name).sort(), expectedTauri, 'mapped tauri commands must match main.rs generate_handler!');
+  assert.equal(r.map.boundary.tauriCommands.length, expectedTauri.length);
   const tests = execFileSync('git', ['ls-files', 'showcase/tauri/sidecar/test/*.test.mjs'], { cwd: repoRoot, encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   const missingLinks = [];
   for (const rel of tests) {
@@ -415,7 +537,9 @@ test('CM-T25', async () => {
   for (const expected of ['show', 'ask', 'stop', 'thoughts', 'new', 'review_confirm_all', 'voicestudio_check', 'desktop_popups']) {
     assert.ok(ids.has(expected), `real onMenu id "${expected}" must be extracted`);
   }
-  assert.equal(menu.length, EXPECTED_MENU_IDS, `exact proven onMenu id count (${EXPECTED_MENU_IDS}, incl. AC7/S1:326 learnfacts and UI-1 desktop_popups) must be extracted`);
+  const expectedMenuIds = independentOnMenuIds();
+  assert.deepEqual(menu.map((x) => x.id).sort(), expectedMenuIds, 'mapped onMenu id set must match sidekick.mjs onMenu');
+  assert.equal(menu.length, expectedMenuIds.length, 'exact proven onMenu id count must match sidekick.mjs onMenu');
 });
 
 test('CM-T26', async () => {
@@ -537,7 +661,9 @@ test('CM-T29', async () => {
   const geminiProp = uniqueSourceLine('showcase/tauri/sidecar/sidekick.mjs', "config.geminiModel = id.slice(12); saveConfig(); if (tts().id === 'gemini') speech.setModel(config.geminiModel); menu();", 'gemini property access');
   const falseProps = menu.filter((x) => (x.id === 'elevenlabs' && x.line === elevenProp.line) || (x.id === 'gemini' && x.line === geminiProp.line));
   assert.deepEqual(falseProps, [], 'property access tts().id === must never count as a menu id');
-  assert.equal(menu.length, EXPECTED_MENU_IDS, 'exact proven onMenu id count without property-access false positives');
+  const expectedMenuIds = independentOnMenuIds();
+  assert.deepEqual(menu.map((x) => x.id).sort(), expectedMenuIds, 'exact proven onMenu id set without property-access false positives');
+  assert.equal(menu.length, expectedMenuIds.length, 'exact proven onMenu id count without property-access false positives');
   assert.deepEqual(menu.filter((x) => x.handler !== 'onMenu'), [], 'all remaining menu ids are inside onMenu');
 
   const repo = tempRepo();

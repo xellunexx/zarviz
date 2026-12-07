@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import { resolveConfirm } from './goallock-confirm.mjs';
 
 const WIN = process.platform === 'win32';
 
@@ -148,7 +149,18 @@ export function createCodeTools({ ask, isYes, userName = 'the user', findClaude 
         file = ag.exe; args = [ag.cli, ...args]; env = ag.env;
       }
       const label = `${tool === 'claude' ? 'claude' : 'antigravity-ide'} ${shown(m.argv)}`;
-      if (m.change && !isYes(await ask({ placeholder: `Run ${label}?`, choices: ['Run it', "Don't"] }, ctx?.signal))) throw new Error(`${userName} said no, so nothing changed.`);
+      if (m.change) {
+        const runRaw = await ask({ placeholder: `Run ${label}?`, choices: ['Run it', "Don't"] }, ctx?.signal);
+        const runAns = resolveConfirm(runRaw, {
+          aborted: !!ctx?.signal?.aborted,
+          legacyNullAsNo: true,
+          isYesFn: isYes,
+          userName,
+          noMessage: `${userName} said no, so nothing changed.`,
+          actionDesc: 'nothing changed.',
+        });
+        if (!runAns.ok) throw new Error(runAns.message);
+      }
       const r = await runIt(file, args, { env, timeoutMs: m.change ? 300_000 : 60_000 });
       const text = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ''}`.trim() || '(no output)';
       return `${label} ${r.code === 0 ? 'ran' : `ended with code ${r.code}`}:\n${cut(text, 8000)}`;
@@ -166,7 +178,16 @@ export function createCodeTools({ ask, isYes, userName = 'the user', findClaude 
       if (!ag) throw new Error(`Antigravity isn't installed on this computer. Tell ${userName}.`);
       const v = checkFolder(folder);
       if (v.level === 'block') throw new Error(v.reason);
-      if (!isYes(await ask({ placeholder: `Open an agent chat in Antigravity on ${v.path}, in ${mode} mode, with: "${one(prompt, 200)}"?`, choices: ['Open it', "Don't"] }, ctx?.signal))) throw new Error(`${userName} said no, so nothing was opened.`);
+      const openRaw = await ask({ placeholder: `Open an agent chat in Antigravity on ${v.path}, in ${mode} mode, with: "${one(prompt, 200)}"?`, choices: ['Open it', "Don't"] }, ctx?.signal);
+      const openAns = resolveConfirm(openRaw, {
+        aborted: !!ctx?.signal?.aborted,
+        legacyNullAsNo: true,
+        isYesFn: isYes,
+        userName,
+        noMessage: `${userName} said no, so nothing was opened.`,
+        actionDesc: 'nothing was opened.',
+      });
+      if (!openAns.ok) throw new Error(openAns.message);
       start(ag.exe, [ag.cli, 'chat', '-m', mode, '-n', prompt], { cwd: v.path, env: ag.env });
       return `Opened an agent chat in Antigravity on ${v.path}. The work happens in its window; nothing comes back here.`;
     },

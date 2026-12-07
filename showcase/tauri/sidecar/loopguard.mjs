@@ -56,6 +56,7 @@ const digest = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0
 // holds screen text and what was asked for. First match wins.
 const REASONS = [
   [/^Blocked for safety/, 'blocked'], [/switched off/, 'actions_off'], [/said no/, 'declined'],
+  [/^Confirmation was aborted/i, 'aborted'], [/^Confirmation went unanswered/i, 'unanswered'],
   [/^Stopped before (clicking|choosing)/, 'needs_yes'],
   [/Accessibility|Screen Recording permission/, 'permission'],
   [/timed out/i, 'timeout'],
@@ -80,6 +81,7 @@ export const errorText = (msg) => String(msg)
   .replace(/"[\s\S]*"|"[^"]*$/, '"…"')
   .replace(/'[^'\s][^']*?'(?=[\s.,:;)]|$)/g, "'…'")
   .replace(/^[^,.:"]*? said no\b/, '… said no')
+  .replace(/^(Confirmation was aborted before )[^,.:"]+?( answered\b)/i, '$1…$2')
   .replace(/(No matching window is open for )[^.]+\./, '$1….')
   .replace(/(the password field shows )[^.]*\./, '$1…')
   .replace(/(unknown (?:key|action) ).*$/, '$1…')

@@ -16,6 +16,7 @@ import { killTreeVerified } from './prockill.mjs';
 import { isBriefInLedger, isDelegationBriefTarget, verifyBriefCanon } from './agentops.mjs';
 import { matchingRequiredSkill } from './skills.mjs';
 import { closeByRef, recordAgentLaunch } from './workingset.mjs';
+import { classifyConfirmOutcome } from './goallock-confirm.mjs';
 
 // ~/Jarvis (datadir.mjs): one visible folder, so no macOS privacy prompt; JARVIS_DATA_DIR moves it for tests.
 export const agentsRoot = jarvisRoot;
@@ -613,9 +614,18 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   // user's own words this turn, after the question, say yes (userYes), and with two runs waiting, name this one.
   async function answerStart(a, allow, via) {
     if (a.ask?.claimed) return { error: `${a.id} was already answered.` };
-    if (!allow) {
+    const outcome = classifyConfirmOutcome(allow);
+    if (outcome !== 'yes') {
       a.ask.claimed = true;
-      Object.assign(a, { state: 'stopped', reason: 'Not started: you said no', stoppedBy: 'declined', ask: null, ended: now(), told: true });
+      const reason = outcome === 'no'
+        ? 'Not started: you said no'
+        : outcome === 'aborted'
+          ? 'Not started: confirmation was aborted'
+          : outcome === 'blocked'
+            ? 'Not started: confirmation was blocked'
+            : 'Not started: confirmation went unanswered';
+      const stoppedBy = outcome === 'no' ? 'declined' : outcome;
+      Object.assign(a, { state: 'stopped', reason, stoppedBy, ask: null, ended: now(), told: true });
       await record(a); tell('gone', a); log('agent_end', { id: a.id, state: a.state, reason: a.reason });
       lane('finished', a);
       return { started: false };
@@ -859,10 +869,12 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function answer(id, allow, { via = 'row', trusted = false } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
-    if (a?.ask?.start && a.state === 'waiting') return answerStart(a, !!allow, via);
+    if (a?.ask?.start && a.state === 'waiting') return answerStart(a, allow, via);
     if (!a?.ask || !p) return false;
     if (a.ask.trustedOnly && via === 'chat') return { error: `${id} needs the trusted yes/no buttons on its row for this one.` };
-    const value = a.ask.trustedOnly ? { text: allow ? 'yes' : 'no', trusted: trusted === true } : !!allow;
+    const value = (allow && typeof allow === 'object' && typeof allow.outcome === 'string')
+      ? allow
+      : (a.ask.trustedOnly ? { text: allow ? 'yes' : 'no', trusted: trusted === true } : !!allow);
     p.child.send({ t: 'reply', id: a.ask.id, value });
     resume(a);
     return true;

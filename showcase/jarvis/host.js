@@ -124,7 +124,7 @@
     if (e.key === 'Enter' && !e.isComposing && !(lines && e.shiftKey)) { e.preventDefault(); finishAsk(text); }
     else if (e.key === 'Escape') { e.preventDefault(); finishAsk(null); }
   };
-  const finishAsk = (text, trusted = false) => {
+  const finishAsk = (text, trusted = false, outcome = null) => {
     if (!ask) return;
     const { id, h, label } = ask;
     const ask0 = ask;
@@ -135,20 +135,20 @@
     // Which choice was picked, in its visible words: the capsule flashes it so the answer visibly lands.
     const ci = ask0.choices ? (ask0.choiceValues ? ask0.choiceValues.indexOf(text) : (text === 'yes' ? 0 : -1)) : -1;
     h.close(ci >= 0 ? ask0.choices[ci] : null);
-    if (id) send({ type: 'answer', id, text, ...(trusted ? { trusted: true } : {}) });
+    if (id) send({ type: 'answer', id, text, ...(trusted ? { trusted: true } : {}), ...(outcome ? { outcome } : {}) });
     // A typed request: the capsule comes out now, not when the brain gets round to starting the turn.
     if (id && text && ask0?.bar && notchOn()) N().begin();
   };
   const openAsk = (m) => {
     const a = getAgent();
     if (!a) return;
-    if (ask) finishAsk(null);
+    if (ask) finishAsk(null, false, 'unanswered');
     if (m.bar && bar && !m.mask && !m.choices) {
       // What it's saying stays up while you type: only what's sent interrupts it.
       ask = { id: m.id, bar: true, h: { close: () => bar.close(), focus() {} }, choices: null, choiceValues: null, trustedOnly: false, sel: -1, label: null };
       bar.open({
         placeholder: m.prompt || m.placeholder || '', value: m.value || '', label: field.getAttribute('aria-label'), cursor,
-        onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onBlur: () => typing(false), onLeft: () => finishAsk(null),
+        onKey: (e) => askKey(e, bar.value, true), onPress: focusField, onBlur: () => typing(false), onLeft: () => finishAsk(null, false, 'unanswered'),
       });
       focusField();
       return;
@@ -165,7 +165,8 @@
     const pickChoice = (i, trusted = false) => {
       if (trustedOnly && !trusted) return;
       const val = choiceValues ? (choiceValues[i] ?? null) : (i === 0 ? 'yes' : null);
-      finishAsk(val, trusted);
+      const outcome = val === null || val === 'deny' ? 'no' : 'yes';
+      finishAsk(val, trusted, outcome);
     };
     const h = capR() && choices && !m.mask
       ? N().prompt(question, choices, pickChoice)
@@ -194,15 +195,16 @@
       if (ask.trustedOnly && !trusted) return;
       const n = ask.choices.length, key = e.key.toLowerCase();
       const vals = ask.choiceValues;
-      if (key === 'y') finishAsk(vals ? (vals.includes('once') ? 'once' : vals[0]) : 'yes', trusted);
-      else if (key === 's' && vals?.includes('session')) finishAsk('session', trusted);
-      else if (key === 'n' || key === 'escape') finishAsk(vals?.includes('deny') ? 'deny' : null, trusted);
+      if (key === 'y') finishAsk(vals ? (vals.includes('once') ? 'once' : vals[0]) : 'yes', trusted, 'yes');
+      else if (key === 's' && vals?.includes('session')) finishAsk('session', trusted, 'yes');
+      else if (key === 'n' || key === 'escape') finishAsk(vals?.includes('deny') ? 'deny' : null, trusted, 'no');
       else if (key === 'tab' || key === 'arrowright' || key === 'arrowleft') {
         const back = key === 'arrowleft' || (key === 'tab' && e.shiftKey);
         ask.sel = ask.sel < 0 ? (back ? n - 1 : 0) : (ask.sel + (back ? n - 1 : 1)) % n;
         ask.h.select(ask.sel);
       } else if ((key === 'enter' || key === ' ') && ask.sel >= 0) {
-        finishAsk(vals ? (vals[ask.sel] ?? null) : (ask.sel === 0 ? 'yes' : null), trusted);
+        const val = vals ? (vals[ask.sel] ?? null) : (ask.sel === 0 ? 'yes' : null);
+        finishAsk(val, trusted, val === null || val === 'deny' ? 'no' : 'yes');
       }
       return;
     }
@@ -540,7 +542,7 @@
       // Voice is a parallel conversation layer: never tear down copyable output cards (panel()), ask-bar, or an active turn.
       // An Allow question open with no job running goes away as a no (it was that answer's own question). While a job
       // runs it belongs to the job: talking must not answer it, or the job's step would be refused by a key press.
-      if (ask && !ask.bar && !ask.trustedOnly && !responding) finishAsk(null);
+      if (ask && !ask.bar && !ask.trustedOnly && !responding) finishAsk(null, false, 'unanswered');
       if (!responding) endTalk();
       heard = null;
       listenTake++;
@@ -620,7 +622,7 @@
   window.__jarvisMoved = () => {
     dropAutoListen();
     const a = getAgent();
-    if (ask) finishAsk(null);
+    if (ask) finishAsk(null, false, 'unanswered');
     endTalk(); listen?.close(); listen = null;
     if (a?.visible) a.hide({ instant: true });
     Jarvis.notch?.close();

@@ -28,6 +28,7 @@ import { formatKeywordList, loadKnowledgeIndex, removeKnowledgeEntry, upsertKnow
 import { routeCapture } from './memunify.mjs';
 import { closeByRef, recordAgentLaunch, syncPlanSteps } from './workingset.mjs';
 import { dataPaths } from './datadir.mjs';
+import { confirmOutcomeError, resolveConfirm } from './goallock-confirm.mjs';
 
 /** Tools slow enough to want a spoken beat first ("One sec."). In a Live call they also don't block it: she says the
  *  beat and stays free (livebrain.mjs). */
@@ -447,12 +448,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
     if (!res.controls.length) return `${head}\n${res.note}`;
     return `${head}\n${controlList(res.controls, res.texts)}${res.elsewhere?.length ? `\nElsewhere on the page (scrolled out of view): ${res.elsewhere.join(' | ')}` : ''}`;
   }
-  // A yes/no in an input bubble. Stop (or the turn ending) counts as no.
+  // A yes/no in an input bubble. Only an explicit no maps to "said no"; abort/dismiss/untrusted report honestly.
   // Only the yes/no is skipped (skipAllow: the user turned "Skip Allow prompts" on). BLOCK verdicts never reach here.
   async function confirm(question, ctx) {
-    if (skipAllow()) return true;
+    if (skipAllow()) return { ok: true, outcome: 'yes' };
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
-    return isYes(answer);
+    return resolveConfirm(answer, { aborted: !!ctx?.signal?.aborted, legacyNullAsNo: true, isYesFn: isYes, userName });
   }
   // Anti-self-approval: while an agent-policy approval prompt is open, refuse all UI automation
   // (click/type) so the agent can never drive its own approval UI.
@@ -492,8 +493,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
   // A trusted-only yes card. Unlike confirm(), Skip Allow never answers this one; injected/model text cannot either.
   async function confirmTrusted(question, ctx) {
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"], trustedOnly: true }, ctx?.signal);
-    if (!answer || typeof answer !== 'object' || answer.trusted !== true) return false;
-    return isYes(answerText(answer));
+    return resolveConfirm(answer, { trustedOnly: true, aborted: !!ctx?.signal?.aborted, legacyNullAsNo: true, isYesFn: isYes, userName });
   }
   const touchesSafetyCore = (v, fallbackPath = null) => v.policyFile === true
     || (fallbackPath && isSafetyPolicyPath(fallbackPath, HOME))
@@ -523,8 +523,13 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       : direct?.trusted === true
         ? 'This turn has taken in outside content (a web page, screen text, connection or agent report, or a file outside Jarvis), so this Jarvis-file write needs your explicit yes.'
         : `This turn was not started by ${userName}'s own typed or spoken message, so this Jarvis-file write needs your explicit yes.`;
-    if (!(await confirmTrusted(`${action} Jarvis ${core ? 'safety core ' : ''}file ${f}? ${why}`, ctx))) {
-      throw new Error(`${userName} said no, so I didn't ${action.toLowerCase()} ${f}.`);
+    const selfAns = await confirmTrusted(`${action} Jarvis ${core ? 'safety core ' : ''}file ${f}? ${why}`, ctx);
+    if (!selfAns.ok) {
+      throw new Error(confirmOutcomeError(selfAns.outcome, {
+        userName,
+        noMessage: `${userName} said no, so I didn't ${action.toLowerCase()} ${f}.`,
+        actionDesc: `I didn't ${action.toLowerCase()} ${f}.`,
+      }));
     }
     if (turnEnded()) refuseEnded();
   }
@@ -787,8 +792,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       const b = hits[0]?.bounds;
       if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isFinite)) throw err;
       const words = String(hits[0].text ?? q).trim() || q;
-      if (!s.confirmed && isRiskyClick(words) && !(await confirm(`Click "${words}"? It could delete, pay, send or sign out.`, ctx))) {
-        throw Object.assign(new Error(`${userName} said no, so I didn't click "${words}" (nothing after it ran either).`), { partial: i > 0 });
+      if (!s.confirmed && isRiskyClick(words)) {
+        const clickAns = await confirm(`Click "${words}"? It could delete, pay, send or sign out.`, ctx);
+        if (!clickAns.ok) {
+          throw Object.assign(new Error(confirmOutcomeError(clickAns.outcome, {
+            userName,
+            noMessage: `${userName} said no, so I didn't click "${words}" (nothing after it ran either).`,
+            actionDesc: `I didn't click "${words}" (nothing after it ran either).`,
+          })), { partial: i > 0 });
+        }
       }
       const before = err.done ?? plan.steps.slice(0, i).map((x) => x.do);
       let res;
@@ -1274,8 +1286,13 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
               if (!inThisPlan.has(kind) && !(key && allowedClicks.keys.has(key))) {
                 const where = appName === 'front' ? '' : ` in ${appName}`;
                 const covers = key ? ` Allow covers every "${kind}" click there for the rest of this request.` : '';
-                if (!(await confirm(`Click "${label}"${where}? It could delete, pay, send or sign out.${covers}`, ctx))) {
-                  throw new Error(`${userName} said no, so I didn't click "${label}" (nothing after it ran either).`);
+                const actAns = await confirm(`Click "${label}"${where}? It could delete, pay, send or sign out.${covers}`, ctx);
+                if (!actAns.ok) {
+                  throw new Error(confirmOutcomeError(actAns.outcome, {
+                    userName,
+                    noMessage: `${userName} said no, so I didn't click "${label}" (nothing after it ran either).`,
+                    actionDesc: `I didn't click "${label}" (nothing after it ran either).`,
+                  }));
                 }
                 inThisPlan.add(kind);
                 if (key) allowedClicks.keys.add(key);
@@ -1446,8 +1463,15 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         if (v.selfEdit) {
           await authorizeSelfWrite('Edit', f, v, ctx);
           await snapshotSelfEdit(f);
-        } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
-          throw new Error(`${userName} said no, so I didn't edit ${p}.`);
+        } else if (v.level === ASK) {
+          const editAns = await confirm(v.reason, ctx);
+          if (!editAns.ok) {
+            throw new Error(confirmOutcomeError(editAns.outcome, {
+              userName,
+              noMessage: `${userName} said no, so I didn't edit ${p}.`,
+              actionDesc: `I didn't edit ${p}.`,
+            }));
+          }
         }
         await fs.writeFile(f, next);
         return `Edited ${f} (${cur.length} -> ${next.length} chars).`;
@@ -1475,8 +1499,15 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         if (v.selfEdit) {
           await authorizeSelfWrite('Write', f, v, ctx);
           await snapshotSelfEdit(f);
-        } else if (v.level === ASK && !(await confirm(v.reason, ctx))) {
-          throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        } else if (v.level === ASK) {
+          const writeAns = await confirm(v.reason, ctx);
+          if (!writeAns.ok) {
+            throw new Error(confirmOutcomeError(writeAns.outcome, {
+              userName,
+              noMessage: `${userName} said no, so I didn't write ${p}.`,
+              actionDesc: `I didn't write ${p}.`,
+            }));
+          }
         }
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
@@ -1503,8 +1534,15 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
         enforceBriefGate({ tool: 'run_command', command, cwd });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         const question = `Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`;
-        if (v.level === ASK && !(await (v.selfEdit || v.policyFile ? confirmTrusted(question, ctx) : confirm(question, ctx)))) {
-          throw new Error(`${userName} said no, so the command didn't run.`);
+        if (v.level === ASK) {
+          const cmdAns = await (v.selfEdit || v.policyFile ? confirmTrusted(question, ctx) : confirm(question, ctx));
+          if (!cmdAns.ok) {
+            throw new Error(confirmOutcomeError(cmdAns.outcome, {
+              userName,
+              noMessage: `${userName} said no, so the command didn't run.`,
+              actionDesc: "the command didn't run.",
+            }));
+          }
         }
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd, env: { ...process.env, ...GIT_SAFE } });
@@ -2067,7 +2105,16 @@ Options: title, say, style (cinematic|hologram|xray|wireframe|pbr), size (floati
           ? `Install the skill "${list[0].name}" from ${list[0].from}? ${cut(list[0].description, 140)}${replacing.length ? ' It replaces the one you have.' : ''}`
           : `Install ${list.length} skills from ${list[0].from.split('/').slice(0, 3).join('/')}: ${cut(list.map((k) => k.name).join(', '), 160)}?${replacing.length ? ` It replaces ${replacing.join(', ')}.` : ''}`;
         // Always asked, Skip Allow or not: a skill is instructions the agent will follow later.
-        if (!isYes(await ask({ placeholder: question, choices: ['Install', "Don't install"] }, ctx?.signal))) throw new Error(`${userName} said no, so nothing was installed.`);
+        const installRaw = await ask({ placeholder: question, choices: ['Install', "Don't install"] }, ctx?.signal);
+        const installAns = resolveConfirm(installRaw, {
+          aborted: !!ctx?.signal?.aborted,
+          legacyNullAsNo: true,
+          isYesFn: isYes,
+          userName,
+          noMessage: `${userName} said no, so nothing was installed.`,
+          actionDesc: 'nothing was installed.',
+        });
+        if (!installAns.ok) throw new Error(installAns.message);
         const done = [];
         for (const k of list) {
           const r = await installSkill(k);

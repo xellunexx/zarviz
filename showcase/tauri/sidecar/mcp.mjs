@@ -11,6 +11,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { BLOCK, MCP_NAME, checkMcpServer } from './safety.mjs';
 import { classifyMcpDelegationGate } from './agentops.mjs';
+import { confirmOutcomeError, resolveConfirm } from './goallock-confirm.mjs';
 import { DIR, readJson, writeJson } from './store.mjs';
 
 export const SECRET_MARK = '@jarvis-secret'; // an env or header value kept in the secret store
@@ -212,8 +213,9 @@ async function defaultManager() {
 const clipText = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, skipAllow = () => false, openUrl = () => {}, userName = 'the user', keyStore = 'secret store', checkCall, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = null }) {
   const confirm = async (question, ctx, always = false) => {
-    if (!always && skipAllow()) return true;
-    return isYes(await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal));
+    if (!always && skipAllow()) return { ok: true, outcome: 'yes' };
+    const raw = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
+    return resolveConfirm(raw, { aborted: !!ctx?.signal?.aborted, legacyNullAsNo: true, isYesFn: isYes, userName });
   };
   const askKey = async (label, server, ctx) => {
     const v = await ask({ prompt: `Paste the ${label} for ${server} (kept in your ${keyStore}, never in the chat)`, placeholder: label, mask: true }, ctx?.signal);
@@ -250,7 +252,14 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
         if (command && !allowActions()) throw new Error(`A server that runs on this computer is a command, and commands are switched off. Tell ${userName} to turn on ${ACTIONS_WHERE} if they want it, or use the service's remote address if it has one.`);
         // Always asked, even with Allow prompts skipped: a server runs code or reaches a service for them from now on.
-        if (!(await confirm(`Connect ${name}? ${v.reason}`, ctx, true))) throw new Error(`${userName} said no, so ${name} wasn't added.`);
+        const addAns = await confirm(`Connect ${name}? ${v.reason}`, ctx, true);
+        if (!addAns.ok) {
+          throw new Error(confirmOutcomeError(addAns.outcome, {
+            userName,
+            noMessage: `${userName} said no, so ${name} wasn't added.`,
+            actionDesc: `${name} wasn't added.`,
+          }));
+        }
         for (const k of envKeys) if (!(k in secretEnv)) secretEnv[k] = await askKey(k, name, ctx);
         for (const k of headerKeys) if (!(k in secretHeaders)) { const key = await askKey(k === 'Authorization' ? 'key or token' : k, name, ctx); secretHeaders[k] = bearer && !/^bearer\s/i.test(key) ? `Bearer ${key}` : key; }
         const p = await mcp.probe({ name, command, args, url, env: secretEnv, headers: secretHeaders });
@@ -268,7 +277,14 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
       parameters: z.object({ name: z.string().max(32) }),
       execute: async ({ name }, ctx) => {
         if (!mcp.has(name)) throw new Error(`There's no connection called ${name}.`);
-        if (!(await confirm(`Remove the ${name} connection and its keys?`, ctx))) throw new Error(`${userName} said no; ${name} stays.`);
+        const remAns = await confirm(`Remove the ${name} connection and its keys?`, ctx);
+        if (!remAns.ok) {
+          throw new Error(confirmOutcomeError(remAns.outcome, {
+            userName,
+            noMessage: `${userName} said no; ${name} stays.`,
+            actionDesc: `${name} stays.`,
+          }));
+        }
         await mcp.remove(name);
         return `Removed ${name}.`;
       },
@@ -312,7 +328,16 @@ export function createMcpTools({ mcp, ask, isYes, allowActions = () => true, ski
         }
         const v = checkCall({ name: tool, annotations: t.annotations });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`);
-        if (v.level !== 'safe' && !(await confirm(`${server}: ${tool} ${clipText(JSON.stringify(parsed), 160)}`, ctx, v.always))) throw new Error(`${userName} said no, so ${tool} wasn't run.`);
+        if (v.level !== 'safe') {
+          const useAns = await confirm(`${server}: ${tool} ${clipText(JSON.stringify(parsed), 160)}`, ctx, v.always);
+          if (!useAns.ok) {
+            throw new Error(confirmOutcomeError(useAns.outcome, {
+              userName,
+              noMessage: `${userName} said no, so ${tool} wasn't run.`,
+              actionDesc: `${tool} wasn't run.`,
+            }));
+          }
+        }
         return t.execute(parsed, ctx);
       },
     },
