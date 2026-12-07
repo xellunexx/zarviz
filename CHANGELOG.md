@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Delegation gates, memory sinks and test-runner repair (2026-12-07)
+- **Memory sinks honesty:** the panel's "Also save to" switches now show retired or blocked memory servers with their block reason, refuse attempts to switch them on, and still allow a blocked server that was already enabled to be switched off. `memsink.test.mjs` was restored after Devin mem-audit-t2 removed it; only the one pinned status-row expectation was updated with the new `allowed`, `blockReason` and `savedBefore` fields.
+- **AgentOps read-only gate repair:** Gemini pending-job-t6 added proven-read-only command narrowing and prompt-file delivery for `shipBrief`, but review proved nine bypass classes. The gate now follows cmd.exe quoting rules, treats quoted flags as flags, rejects braces and command expansion, blocks quoted or abbreviated git output/external-diff flags, and removes `git grep` because it can execute a pager command. Seventeen permanent attack vectors were added to `goallock-agentops.test.mjs`.
+- **Test runner no-bail:** `test/run.mjs` no longer exits at the first failed test file; it runs the whole suite, prints `SUITE: passed/total`, and lists every failed file. `kw-trigger-t8.test.mjs` was updated for the intentional `fix` trigger added in a5e45da.
+- **Measured:** combined head 7987238 passed `npm test` with `SUITE: 214/214 files passed`, exit 0.
+
 ### Memory recall turn-6 fixes (pinned rules always sent)
 - **F1 Pinned rules and core identity on every turn:** O9's ambient selector scored `rule: true` facts like any other fact, so with `ctxLayers` off (the default) pinned rules reached the prompt only by chance and never after a selection error. `assembleKnowledge` now renders core identity and pinned rules through the core layer's own renderer (`hydrateFactsFromKnowledge` + `assembleCore`: verbatim, never trimmed) outside selection, and leaves them out of selection and keyword assembly; with `ctxLayers` on the composer still moves them into the core block, so they appear exactly once in either mode. New exports `standingMemory` and `ruleRowTokens` in `knowledge.mjs`.
 - **F1c Honest `ruleBlockTokens`:** `recall_trace.ruleBlockTokens` now counts only the rule rows really handed to the composer (core rows plus the standing block in Knowledge); before, it summed every `rule: true` fact, including expired ones and, with `ctxLayers` off, rules that were never sent.
