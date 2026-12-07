@@ -1,7 +1,7 @@
 ---
 name: systematic-debugging
 description: Use when encountering any bug, test failure, or unexpected behavior, before proposing fixes
-triggers: debugging, debug, systematic debugging, debugging skill, find the bug, fix the bug, test failure, tests failing, not working, root cause, something broke, unexpected behavior
+triggers: debugging, debug, fix, systematic debugging, debugging skill, find the bug, fix the bug, test failure, tests failing, not working, root cause, something broke, unexpected behavior
 ---
 
 # Systematic Debugging
