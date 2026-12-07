@@ -21,6 +21,16 @@ const VOICE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 export const validVoiceId = (id) => typeof id === 'string' && VOICE_ID_RE.test(id.trim());
 
+/** ElevenLabs answers 401 for more than a bad key (2026-12-07): name its real reason from detail.status. */
+export function elevenRefusal(code = '', detail = '') {
+  const tail = detail ? `: ${detail}` : '';
+  if (code === 'quota_exceeded') return `ElevenLabs credits are used up${tail}`;
+  if (code === 'missing_permissions') return `ElevenLabs API key is missing a permission${tail}`;
+  if (code === 'detected_unusual_activity') return `ElevenLabs blocked free-tier use for unusual activity${tail}`;
+  const why = [code, detail].filter(Boolean).join(': ');
+  return `ElevenLabs refused the API key${why ? ` (${why})` : ''}`;
+}
+
 // Catalog read by elevenlabsAccount: voice_id -> { id, name, category }.
 const catalog = new Map();
 const listeners = new Set();
@@ -140,9 +150,10 @@ export class ElevenLabsVoice {
       });
       if (!r.ok) {
         const raw = await r.text().catch(() => '');
-        let detail = '';
-        try { const ej = JSON.parse(raw); detail = ej?.detail?.message || ej?.detail || ''; } catch { detail = raw.slice(0, 140); }
-        const why = r.status === 401 ? 'ElevenLabs refused the API key'
+        let detail = '', code = '';
+        try { const ej = JSON.parse(raw); code = String(ej?.detail?.status || ''); detail = String(ej?.detail?.message || (typeof ej?.detail === 'string' ? ej.detail : '') || ''); } catch { detail = raw.slice(0, 140); }
+        detail = detail.slice(0, 200);
+        const why = r.status === 401 ? elevenRefusal(code, detail)
           : r.status === 402 || r.status === 429 ? `ElevenLabs quota or rate limit reached${detail ? `: ${detail}` : ''}`
           : r.status === 404 ? `ElevenLabs voice ${this.voice} was not found`
           : `ElevenLabs: ${detail || `error ${r.status}`}`;
