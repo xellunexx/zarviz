@@ -14,12 +14,32 @@ export const PLACEHOLDERS = ['fact', 'id', 'user', 'date'];
 // Fixed Decision 9 (D1): disconnect agent-memory & knowledge-graph-memory; keep hindsight-memory strictly opt-in read-only (never auto write-through).
 export const DEPRECATED_MEMORY_SERVERS = new Set(['agent-memory', 'knowledge-graph-memory']);
 export const READ_ONLY_MEMORY_SERVERS = new Set(['hindsight-memory']);
+export const DEPRECATED_SINK_REASON = 'Retired by design (Decision 9)';
+export const READONLY_SINK_REASON = 'Read-only by design';
 
 export function filterAllowedMemorySinks(servers = []) {
   return (Array.isArray(servers) ? servers : []).filter((s) => {
     const key = String(s ?? '').trim().toLowerCase();
     return Boolean(key) && !DEPRECATED_MEMORY_SERVERS.has(key) && !READ_ONLY_MEMORY_SERVERS.has(key);
   });
+}
+
+/** Why a server may not be a memory sink, or null when it may. Names match case-insensitively. */
+export function sinkBlock(name) {
+  const key = String(name ?? '').trim().toLowerCase();
+  if (DEPRECATED_MEMORY_SERVERS.has(key)) return { reason: DEPRECATED_SINK_REASON };
+  if (READ_ONLY_MEMORY_SERVERS.has(key)) return { reason: READONLY_SINK_REASON };
+  return null;
+}
+
+/** What a Memory page tick does: a blocked name is never added (the reason travels with the outcome), off always works. */
+export function memsinkTick({ what, name, ticked = [] }) {
+  const key = String(name ?? '').trim();
+  const cur = (Array.isArray(ticked) ? ticked : []).map((n) => String(n));
+  if (what === 'off') return { action: 'removed', next: cur.filter((n) => n !== key) };
+  const block = sinkBlock(key);
+  if (block) return { action: 'blocked', reason: block.reason, next: cur };
+  return { action: 'added', next: cur.includes(key) ? cur : [...cur, key] };
 }
 const MAX_CALLS = 3, MAX_TOOLS = 40, PER_RUN = 25, RELEARN = 3;
 const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -128,8 +148,14 @@ export function createMemorySinks({ mcp, ask, checkCall, targets = () => [], fac
   /** One run at a time; resolves [{ server, sent, left, via } | { server, none } | { server, error }]. */
   function sync() {
     const p = last.then(async () => {
-      const on = filterAllowedMemorySinks(targets());
-      if (!on.length) return [];
+      const raw = (Array.isArray(targets()) ? targets() : []).map((n) => String(n ?? '').trim()).filter(Boolean);
+      const on = filterAllowedMemorySinks(raw);
+      if (!on.length) {
+        // Ticked but entirely blocked: say so once, with names and reasons, instead of vanishing silently.
+        const dropped = raw.map((n) => ({ server: n, reason: sinkBlock(n)?.reason })).filter((d) => d.reason);
+        if (dropped.length) log('memory_sink_blocked', { dropped });
+        return [];
+      }
       const out = [];
       for (const server of on) {
         if (!mcp.has(server)) continue;
@@ -151,14 +177,21 @@ export function createMemorySinks({ mcp, ask, checkCall, targets = () => [], fac
   }
   const soon = (ms = 2000) => { clearTimeout(timer); timer = setTimeout(() => { timer = null; sync(); }, ms); timer.unref?.(); };
 
-  /** A row per connection for the Memory page. */
+  /** A row per connection for the Memory page. Blocked servers say so, with the reason; a server whose known answer
+   *  is "nothing here can keep a memory" (its learned recipe is empty) is not offered at all — unknown is not "cannot". */
   function status() {
     const st = load(), on = new Set(targets()), total = facts().length;
-    return mcp.status().map((c) => {
+    const rows = [];
+    for (const c of mcp.status()) {
       const r = st.recipes[c.name];
-      return { name: c.name, on: on.has(c.name), connected: c.state === 'connected', learning: learning.has(c.name), none: !!r && !r.calls.length,
-        via: r?.calls?.at(-1)?.tool ?? null, sent: (st.sent[c.name] ?? []).length, total, error: errors[c.name] ?? null };
-    });
+      const block = sinkBlock(c.name);
+      if (!block && r && !r.calls.length) continue;
+      const sent = (st.sent[c.name] ?? []).length;
+      rows.push({ name: c.name, on: on.has(c.name), connected: c.state === 'connected', learning: learning.has(c.name), none: !!r && !r.calls.length,
+        via: r?.calls?.at(-1)?.tool ?? null, sent, total, error: errors[c.name] ?? null,
+        allowed: !block, blockReason: block?.reason ?? null, savedBefore: block && sent ? `${sent} of ${total} saved before it was switched off` : null });
+    }
+    return rows;
   }
   return { sync, soon, status };
 }

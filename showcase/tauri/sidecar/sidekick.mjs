@@ -98,7 +98,7 @@ import { detailsText, explain } from './errors.mjs';
 import { aboutJarvis } from './about.mjs';
 import { whatsNewOnStart } from './whatsnew.mjs';
 import { createMcp, createMcpTools, formatLiveMcpBlock } from './mcp.mjs';
-import { createMemorySinks, filterAllowedMemorySinks, READ_ONLY_MEMORY_SERVERS } from './memsink.mjs';
+import { createMemorySinks, filterAllowedMemorySinks, memsinkTick, READ_ONLY_MEMORY_SERVERS } from './memsink.mjs';
 import { createLiveBrain } from './livebrain.mjs';
 import { guardTools } from './loopguard.mjs';
 import { BUILTIN_SKILLS_DIR, SKILLS_DIR, deleteSkill, listSkills, readSkill, setBuiltinSkillsDir, setExtraSkillsDir, skillIndex } from './skills.mjs';
@@ -3842,9 +3842,9 @@ async function onMenu(id, via) {
   else if (/^memsink:(on|off):[a-z0-9][a-z0-9_-]{0,31}$/i.test(id)) {
     const [, what, name] = id.split(':');
     if (!mcp.has(name)) return;
-    const on = new Set(config.memorySinks ?? []);
-    if (what === 'on') on.add(name); else on.delete(name);
-    config.memorySinks = [...on]; saveConfig(); panel();
+    const tick = memsinkTick({ what, name, ticked: config.memorySinks ?? [] });
+    if (tick.action === 'blocked') { panelNote(tick.reason, true); return; }
+    config.memorySinks = tick.next; saveConfig(); panel();
     if (what === 'on') sinks.soon(0);
   }
   else if (id === 'askconnect') await typeToAsk({ value: 'Connect my ' });
