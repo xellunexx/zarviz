@@ -176,7 +176,8 @@ try {
     const work = runB('work');
     check('K3 "work" alone loads no fact bodies', factBodies(work).length === 0, JSON.stringify(factBodies(work)));
     const fix = runB('fix');
-    check('K3/Q1 "fix" loads facts only through the breadth gate (keyword:fix), nothing from skill triggers', fix.triangleTrace.filter((t) => t.kind === 'fact').every((t) => t.trigger === 'keyword:fix') && fix.inlinedSkillSlugs.length === 0, JSON.stringify({ t: fix.triangleTrace, i: fix.inlinedSkillSlugs }));
+    // a5e45da (Xel 2026-12-07) made "fix" a systematic-debugging trigger: that one skill may inline, nothing else, and facts still only via the breadth gate.
+    check('K3/Q1 "fix" loads facts only through the breadth gate (keyword:fix); only systematic-debugging from skill triggers', fix.triangleTrace.filter((t) => t.kind === 'fact').every((t) => t.trigger === 'keyword:fix') && fix.inlinedSkillSlugs.every((s) => s === 'systematic-debugging'), JSON.stringify({ t: fix.triangleTrace, i: fix.inlinedSkillSlugs }));
     const dbg = runB('debugging');
     check('K3 "debugging" stays gated for facts', !dbg.explicitKeywords.includes('debugging') && !dbg.triangleTrace.some((t) => t.kind === 'fact' && /debugging/.test(t.trigger)), JSON.stringify({ e: dbg.explicitKeywords, t: dbg.triangleTrace.filter((t) => t.kind === 'fact') }));
     check('K3 "debugging" still loads its skill', loaded(dbg, 'systematic-debugging'), JSON.stringify(dbg.inlinedSkillSlugs));

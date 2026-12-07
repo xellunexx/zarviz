@@ -52,10 +52,14 @@ const FIRST = [
 ];
 const all = readdirSync(dir).filter((f) => f.endsWith('.test.mjs'));
 const order = [...FIRST.filter((f) => all.includes(f)), ...all.filter((f) => !FIRST.includes(f)).sort()];
+// No bail: one stale test must never hide the rest of the suite (lane feedback 2026-12-07). Every file runs; all failures are listed.
+const failed = [];
 for (const f of order) {
   // Each file gets its own home folder, so no test ever reads or migrates the real ~/.gg or ~/Jarvis.
   const data = mkdtempSync(path.join(os.tmpdir(), 'jarvis-test-'));
   const r = spawnSync(process.execPath, [path.join(dir, f)], { stdio: 'inherit', env: { ...process.env, HOME: data, USERPROFILE: data } });
   rmSync(data, { recursive: true, force: true });
-  if (r.status !== 0) { console.error(`\n${f} failed`); process.exit(r.status ?? 1); }
+  if (r.status !== 0) { console.error(`\n${f} failed`); failed.push(f); }
 }
+console.log(`\nSUITE: ${order.length - failed.length}/${order.length} files passed`);
+if (failed.length) { console.error('FAILED FILES: ' + failed.join(', ')); process.exit(1); }
