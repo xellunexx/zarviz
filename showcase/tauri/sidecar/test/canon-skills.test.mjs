@@ -1,5 +1,5 @@
 // AC5 Skills Fire as LAW Tests (T-SK1..3, F5):
-// - T-SK1: On delegation_prompt intent, full bodies of all 5 delegation skills inline up to MEASURED cap (3,200t);
+// - T-SK1: On delegation_prompt intent, full bodies of all 4 kit skills (Xel f28d2e4) inline up to MEASURED cap (3,200t);
 //          under a tighter cap, overflow skills land cleanly in requiredSkillSlugs.
 // - T-SK2: Mutating tool matching an un-inlined required skill is BLOCKED until use_skill(<slug>) runs, then SUCCEEDS.
 // - T-SK3: parseSkillFile extracts non-empty description from frontmatter-less SKILL.md (stall-resilient-delegation)
@@ -58,12 +58,13 @@ function testTSK1InlineIntentSkillsAndOverflow() {
     `T-SK1(F5): INTENT_SKILL_BUDGET_TOKENS must be >= 3000 based on measured 2772t total (got ${knowledge.INTENT_SKILL_BUDGET_TOKENS})`,
   );
 
+  // kw-trigger-t8 (Xel f28d2e4): the kit is canon-lane-brief, powershell-clipboard-copy, stall-resilient-delegation,
+  // shell-quote-discipline; the last one carries the long body, as agent-cli-control did, so the tight cap overflows it.
   const skillBodies = {
-    'design-brief-for-agent': 'STEP_DESIGN_BRIEF: Use DELEGATION-BRIEF-v4.template.md and check-brief-v4.ps1.',
+    'canon-lane-brief': 'STEP_DESIGN_BRIEF: Use DELEGATION-BRIEF-v4.template.md and check-brief-v4.ps1.',
     'powershell-clipboard-copy': 'STEP_CLIPBOARD: Copy emitted .worker.md as UTF-8 and verify ROUNDTRIP_EQUAL=True.',
-    'file-agent-prompts-archive': 'STEP_ARCHIVE: File prompt under Desktop/PROMPTS/<agent>/<stamp>_<agent>_<issue>_t<N>.md.',
     'stall-resilient-delegation': 'STEP_STALL: Heartbeat PROGRESS.log and handle stalls cleanly.',
-    'agent-cli-control': 'STEP_CLI_CONTROL: Launch via approved AgentOps policy controller. ' + 'detail '.repeat(120),
+    'shell-quote-discipline': 'STEP_CLI_CONTROL: Launch via approved AgentOps policy controller. ' + 'detail '.repeat(120),
   };
   const slugs = Object.keys(skillBodies);
   const skillsList = slugs.map((slug) => ({ slug, name: slug, description: `Desc ${slug}` }));
@@ -73,7 +74,7 @@ function testTSK1InlineIntentSkillsAndOverflow() {
   ]));
   const fakeReadSkill = (slug) => (skillBodies[slug] ? { slug, name: slug, description: `Desc ${slug}`, steps: skillBodies[slug] } : null);
 
-  // Full cap (>=3000t): ALL 5 delegation skills inline in full!
+  // Full cap (>=3000t): ALL 4 kit skills inline in full!
   const full = knowledge.assembleKnowledge({
     text: 'Give me a prompt for cloud code to build the test harness',
     registry: ctxtrigger.DEFAULT_SUBJECT_ALIASES,
@@ -86,8 +87,8 @@ function testTSK1InlineIntentSkillsAndOverflow() {
     uncapped: true,
     baseFacts: [],
   });
-  assert.deepEqual(full.inlinedSkillSlugs, slugs, `T-SK1: all 5 delegation skills inlined under measured cap (got ${JSON.stringify(full.inlinedSkillSlugs)})`);
-  assert.deepEqual(full.requiredSkillSlugs, [], 'T-SK1: zero overflow when all 5 fit');
+  assert.deepEqual(full.inlinedSkillSlugs, slugs, `T-SK1: all 4 kit skills inlined under measured cap (got ${JSON.stringify(full.inlinedSkillSlugs)})`);
+  assert.deepEqual(full.requiredSkillSlugs, [], 'T-SK1: zero overflow when all 4 fit');
   assert.ok(full.text.includes('Active skills (FULL STEPS LOADED'), 'T-SK1: full steps section header present');
   for (const slug of slugs) {
     assert.ok(full.text.includes(skillBodies[slug].slice(0, 30)), `T-SK1: full body of ${slug} injected verbatim`);
@@ -107,9 +108,9 @@ function testTSK1InlineIntentSkillsAndOverflow() {
     uncapped: true,
     baseFacts: [],
   });
-  assert.ok(capped.inlinedSkillSlugs.length >= 1 && capped.inlinedSkillSlugs.length < 5, `T-SK1(cap): partial inline (${capped.inlinedSkillSlugs.length})`);
-  assert.ok(capped.requiredSkillSlugs.includes('agent-cli-control'), 'T-SK1(cap): overflow skill lands in requiredSkillSlugs');
-  assert.equal(capped.inlinedSkillSlugs.length + capped.requiredSkillSlugs.length, 5, 'T-SK1(cap): all 5 skills accounted for between inlined + required');
+  assert.ok(capped.inlinedSkillSlugs.length >= 1 && capped.inlinedSkillSlugs.length < 4, `T-SK1(cap): partial inline (${capped.inlinedSkillSlugs.length})`);
+  assert.ok(capped.requiredSkillSlugs.includes('shell-quote-discipline'), 'T-SK1(cap): overflow skill lands in requiredSkillSlugs');
+  assert.equal(capped.inlinedSkillSlugs.length + capped.requiredSkillSlugs.length, 4, 'T-SK1(cap): all 4 skills accounted for between inlined + required');
 
   // R8 (mut-skill-cap-ignored): Default INTENT_SKILL_BUDGET_TOKENS cap (no override passed!) MUST enforce overflow on oversized skills (>3,200t total).
   const hugeBodies = Object.fromEntries(slugs.map((slug, idx) => [
@@ -128,10 +129,10 @@ function testTSK1InlineIntentSkillsAndOverflow() {
     uncapped: true,
     baseFacts: [],
   });
-  assert.ok(defaultCapped.inlinedSkillSlugs.length >= 1 && defaultCapped.inlinedSkillSlugs.length < 5, `T-SK1(R8 default cap): oversized skills must overflow default 3,200t cap (inlined=${defaultCapped.inlinedSkillSlugs.length})`);
+  assert.ok(defaultCapped.inlinedSkillSlugs.length >= 1 && defaultCapped.inlinedSkillSlugs.length < 4, `T-SK1(R8 default cap): oversized skills must overflow default 3,200t cap (inlined=${defaultCapped.inlinedSkillSlugs.length})`);
   assert.ok(defaultCapped.requiredSkillSlugs.length >= 1, 'T-SK1(R8 default cap): overflow skills route to requiredSkillSlugs under default cap');
-  assert.equal(defaultCapped.inlinedSkillSlugs.length + defaultCapped.requiredSkillSlugs.length, 5, 'T-SK1(R8 default cap): all 5 skills accounted for');
-  console.log('T-SK1 pass: 5/5 delegation skills inline under measured cap; default + tight caps route overflow to requiredSkillSlugs');
+  assert.equal(defaultCapped.inlinedSkillSlugs.length + defaultCapped.requiredSkillSlugs.length, 4, 'T-SK1(R8 default cap): all 4 skills accounted for');
+  console.log('T-SK1 pass: 4/4 kit skills inline under measured cap; default + tight caps route overflow to requiredSkillSlugs');
 }
 
 // T-SK2: Overflow required skill blocks matching mutating tool until use_skill(<slug>) runs, then succeeds.

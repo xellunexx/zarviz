@@ -387,7 +387,9 @@ function testT53ExplicitFullVsCardsAndQ4DelegationSubstitution() {
     readSkill: readDeleg,
   });
   assert.ok(withoutClb.activeIntents.includes('delegation_prompt'), 'Q4: delegation_prompt fires');
-  assert.equal(withoutClb.inlinedSkillSlugs.length, 5, `Q4(absent): without canon-lane-brief, all 5 delegation skills inline (got ${JSON.stringify(withoutClb.inlinedSkillSlugs)})`);
+  // kw-trigger-t8 (Xel f28d2e4): Q4=A retired; the kit is canon-lane-brief, powershell-clipboard-copy,
+  // stall-resilient-delegation, shell-quote-discipline. Every kit skill with a body inlines (shell-quote-discipline has none here).
+  assert.deepEqual(withoutClb.inlinedSkillSlugs, ['canon-lane-brief', 'powershell-clipboard-copy', 'stall-resilient-delegation'], `Q4(absent): the kit skills with a body inline (got ${JSON.stringify(withoutClb.inlinedSkillSlugs)})`);
 
   const withClb = knowledge.assembleKnowledge({
     text: 'Give me a prompt for Gemini to audit memory.',
@@ -400,7 +402,7 @@ function testT53ExplicitFullVsCardsAndQ4DelegationSubstitution() {
     readSkill: readDeleg,
   });
   assert.ok(withClb.activeIntents.includes('delegation_prompt'), 'Q4: delegation_prompt fires with canon-lane-brief');
-  assert.deepEqual(withClb.inlinedSkillSlugs, ['canon-lane-brief'], `Q4(present): with canon-lane-brief in skills, only canon-lane-brief inlines (got ${JSON.stringify(withClb.inlinedSkillSlugs)})`);
+  assert.deepEqual(withClb.inlinedSkillSlugs, ['canon-lane-brief', 'powershell-clipboard-copy', 'stall-resilient-delegation'], `Q4(present): with canon-lane-brief in skills, the kit skills with a body inline (got ${JSON.stringify(withClb.inlinedSkillSlugs)})`);
 
   console.log('T5-3 & Q4 pass: explicit <=2500t full+inlined, >2500t all 30 cards 0 dropped, exact-only no morph, Q4 canon-lane-brief substitution');
 }

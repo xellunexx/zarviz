@@ -44,7 +44,7 @@ export const DEFAULT_SUBJECT_ALIASES = {
   devin: { label: 'devin', aliases: ['devin', 'devon', 'swe-2.1', 'swe 2.1', 'swe21'] },
   codex: { label: 'codex', aliases: ['codex'] },
   delegation: { label: 'delegation', aliases: ['delegation', 'delegate', 'delegation brief', 'lane brief', 'agent prompt'] },
-  prompts: { label: 'prompts', aliases: ['prompts', 'prompt', 'brief', 'briefs'] },
+  prompts: { label: 'prompts', aliases: ['prompts', 'prompt', 'brief', 'briefs', 'kit', 'prompt kit'] },
   youtube: { label: 'youtube', aliases: ['youtube', 'you tube', 'yt', 'shorts', 'price tag', 'ghostfaceos', 'xelz'] },
   erp: { label: 'erp', aliases: ['erp', 'tenderops', 'erp-forge', 'openconstructionerp'] },
   docautomate: { label: 'docautomate', aliases: ['docautomate', 'doc automate', 'staff consulting', 'staff management', 'leasing'] },
@@ -60,23 +60,35 @@ const LEGACY_FILLER_SUBJECTS = new Set([
   'real', 'old', 'empty', 'three', 'seen', 'own',
 ]);
 
+/**
+ * kw-trigger-t8 R3 (Xel, fact f28d2e4): the prompt/kit trigger. Any of its words, in any word form, attaches exactly
+ * these skills (full bodies) plus the canon policy, on every turn and whatever the stored intent rules say; it is
+ * code, so no setting or stored rule can skip it (fact f5af9aa). `retiredSkills` were dropped from the kit by Xel
+ * and are folded into `foldedInto`: on a turn that loads it they never ride in by keyword (they still load when named
+ * by their own trigger words, and by keyword where the lead skill does not exist).
+ */
+export const PROMPT_KIT = {
+  aliases: ['prompt', 'prompts', 'kit', 'prompt kit', 'brief'],
+  skills: ['canon-lane-brief', 'powershell-clipboard-copy', 'stall-resilient-delegation', 'shell-quote-discipline'],
+  canon: ['agentops-v4-delegation-policy'],
+  foldedInto: 'canon-lane-brief',
+  retiredSkills: ['design-brief-for-agent', 'file-agent-prompts-archive', 'agent-cli-control'],
+};
+
+/** Intents whose skill list is canon: the code list replaces whatever a stored rule lists (knowledge.mjs). */
+export const CANON_INTENT_KITS = { delegation_prompt: PROMPT_KIT };
+
 /** Data-driven intent rules (AC2 / S1:122-146). */
 export const DEFAULT_INTENTS = {
   delegation_prompt: {
     requireGroups: [
-      ['prompt', 'prompts', 'brief', 'briefs', 'delegation', 'delegate', 'handoff'],
+      ['prompt', 'prompts', 'brief', 'briefs', 'kit', 'prompt kit', 'delegation', 'delegate', 'handoff'],
       ['claude-code', 'gemini', 'devin', 'codex', 'agent', 'lane'],
     ],
     continuationCues: ['make it for', 'switch to', 'instead for', 'clone for', 'now for'],
     continuationEntities: ['claude-code', 'gemini', 'devin', 'codex'],
-    attachCanon: ['agentops-v4-delegation-policy'],
-    attachSkills: [
-      'design-brief-for-agent',
-      'powershell-clipboard-copy',
-      'file-agent-prompts-archive',
-      'stall-resilient-delegation',
-      'agent-cli-control',
-    ],
+    attachCanon: [...PROMPT_KIT.canon],
+    attachSkills: [...PROMPT_KIT.skills],
     attachFactTags: ['delegation-common', 'delegation', 'delegated', 'brief', 'lanes', 'verify', 'review', 'closeout'],
     entityFactTags: {
       gemini: ['gemini-lane', 'gemini', 'antigravity', 'agy'],

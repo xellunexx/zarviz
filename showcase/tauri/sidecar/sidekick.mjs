@@ -1420,6 +1420,8 @@ ${monitored}` : ''}`;
     triangle: knowledge.triangleTrace ?? [],
     skillsInlined: knowledge.inlinedSkillSlugs ?? [],
     skillsRequired: knowledge.requiredSkillSlugs ?? [],
+    triggeredSkills: knowledge.triggeredSkills ?? [],
+    skillNotes: knowledge.skillNotes ?? [],
   };
   return { turn, memory, sections, trace, knowledgeChars: knowledge.chars, activeKeywords: knowledge.active, activeIntents: knowledge.activeIntents ?? [], forceCoreResend: knowledge.forceCoreResend === true, coreChars: core?.chars ?? 0 };
 };
