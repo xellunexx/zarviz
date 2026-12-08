@@ -11,7 +11,7 @@ export const MAX_EVENT_BYTES = 16 * 1024;
 // What the derived state (state.json) holds: raise it whenever initialJobState/applyJournalEvent derive something new,
 // so a cache written by older code is replayed from the journal once instead of being trusted without the new fields.
 // 2: goal.proposed / goal.proposalDeclined.
-export const STATE_DERIVATION = 2;
+export const STATE_DERIVATION = 3;
 
 export const STATES = Object.freeze([
   'grilling',
@@ -252,6 +252,7 @@ function initialJobState(ev) {
       operatorTrusted: false,
     },
     activeTurn: null,
+    lastTurn: null,
     latestSweep: null,
     lastMissedSweep: null,
     latestUnadopted: null,
@@ -370,6 +371,14 @@ function applyJournalEvent(state, ev) {
   if (ev.type === 'turn.unadopted') {
     if (state.activeTurn) state.activeTurn.unadopted = true;
     state.latestUnadopted = { turnId: d.turnId ?? state.activeTurn?.turnId ?? null, reason: d.reason ?? 'unadopted', at: ev.at };
+    return state;
+  }
+  // The lane's turn ended (its HANDOFF, DONE or a dead process): kept as lastTurn, and no lane works on the job now.
+  if (ev.type === 'turn.ended') {
+    const t = state.activeTurn ?? {};
+    state.lastTurn = { turnId: d.turnId ?? t.turnId ?? null, origin: t.origin ?? null, laneDir: d.laneDir ?? t.laneDir ?? null, outcome: typeof d.outcome === 'string' ? d.outcome : 'ended', lastProgressLine: typeof d.lastProgressLine === 'string' ? d.lastProgressLine.slice(0, 300) : null, startedAt: t.startedAt ?? null, endedAt: ev.at };
+    state.activeTurn = null;
+    if (d.toState && STATE_SET.has(d.toState)) state.state = d.toState;
     return state;
   }
   if (ev.type === 'turn.collision') {

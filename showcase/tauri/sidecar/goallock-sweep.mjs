@@ -50,6 +50,42 @@ const NON_SWEEP_STATES = new Set([...TERMINAL_STATES, 'paused', 'grilling']);
 const WATCHED_LANE_FILES = new Set(['progress.log', 'handoff.md', 'questions.md']);
 const WATCHED_RUN_FILES = new Set(['run.json', 'done.txt', 'blocked.txt']);
 const ACTIONABLE_INITIAL_VERDICTS = new Set(['stalled', 'crashed', 'unadopted', 'ended']);
+const MAX_ROW_LINE_CHARS = 1000; // a PROGRESS line with pasted output must not push a journal event past its size cap
+
+// AgentOps lane protocol (LANE-RULES v2 E2/F): "[<LANE>] HH:MM STATE item N: words", STATE one of START, STILL, DONE,
+// PARKED, ERROR. A bare DONE or PARTIAL, or an END line with no step ("END", "END (Devin): ..."), is a lane's last
+// line (final). DONE / END / PARTIAL with a step ("DONE item 3: ...", "END verify: ...") is written after every step,
+// so it closes the lane only when nothing follows it (closing). PARKED ("PARKED item 2: wrote QUESTIONS.md ..."), the
+// pause word of E2, and QUESTIONS and BLOCKED (also the scripts' "ERROR item N: BLOCKED: ...") are a pause: the lane
+// waits for answers and goes on in the same conversation (A2), never an end.
+const LANE_LINE_PREFIX = /^\s*(?:\[[^\]]*\]\s*)?(?:\d{1,2}:\d{2}\s*)?(?:\|\s*)?/;
+const CLOSING_STATES = new Set(['DONE', 'PARTIAL', 'END']);
+export function laneLineState(line) {
+  const rest = String(line ?? '').replace(LANE_LINE_PREFIX, '').trim();
+  const state = /^(DONE|PARTIAL|BLOCKED|QUESTIONS|END|START|STILL|PARKED|ERROR)\b/.exec(rest)?.[1] ?? null;
+  const paused = state === 'PARKED' || state === 'QUESTIONS' || state === 'BLOCKED' || /^ERROR\s+item\s+[^:]*:\s*BLOCKED\b/.test(rest);
+  const final = !paused && (/^(?:DONE|PARTIAL)$/.test(rest) || /^END\b\s*(?:\([^)]*\)\s*)?(?::|$)/.test(rest));
+  return { state, closing: !paused && CLOSING_STATES.has(state), final, paused };
+}
+
+// The newest file a lane wrote: its folder's files and those in out/, snapshots/, drafts/, scripts/ (no links
+// followed, bounded), so a lane busy on a long step (writing its out/ files) is not read as silent.
+const LANE_WORK_DIRS = /^(?:out|snapshots|drafts|scripts)$/i;
+function laneActivityMs(laneDir) {
+  let newest = null, seen = 0;
+  const look = (dir, depth) => {
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      if (++seen > 2000) return;
+      const p = path.join(dir, e.name);
+      if (e.isFile()) { try { const m = fs.statSync(p).mtimeMs; if (newest == null || m > newest) newest = m; } catch {} }
+      else if (depth > 0 && e.isDirectory() && LANE_WORK_DIRS.test(e.name)) look(p, depth - 1);
+    }
+  };
+  if (laneDir) look(laneDir, 1);
+  return newest;
+}
 
 function defaultIsPidAlive(pid) {
   const n = Number(pid);
@@ -110,6 +146,21 @@ function readFirstLine(filePath, maxBytes = 4096) {
     const n = fs.readSync(fd, buf, 0, maxBytes, 0);
     const text = buf.subarray(0, n).toString('utf8');
     return text.split(/\r?\n/, 1)[0] ?? '';
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+function readHeadLines(filePath, maxBytes = 4096) {
+  if (!filePath) return null;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8').split(/\r?\n/);
   } catch {
     return null;
   } finally {
@@ -239,6 +290,11 @@ export function createGoalLockSweep({
   isPidAlive = defaultIsPidAlive,
   processStarts = systemStarts,
   onAlert = () => {},
+  // Only jobs a lane is tied to (Jarvis's wiring): a job with no lane has nothing to check and is not journaled.
+  onlyLinked = false,
+  onError = () => {},
+  // Run before every full check (boot catch-up and each interval): the wiring finishes its own half-done moves there.
+  beforeSweepAll = () => {},
 } = {}) {
   if (!goalLock || typeof goalLock.listJobs !== 'function') {
     throw new Error('createGoalLockSweep requires a goalLock instance.');
@@ -255,13 +311,25 @@ export function createGoalLockSweep({
   const consecutiveSilentByTurn = new Map();
   const alertedCollisions = new Set();
   const alertedUnadopted = new Set();
+  const lastSilentCountAt = new Map(); // a silent check counts toward a stall only a full interval after the last one
+  const lastRecordedAt = new Map();    // file-change checks are journaled on a verdict change or once per interval
+  const observedPidByTurn = new Map(); // a lane's process id as lanes.reconcile saw it: { pid, seenAt }
+  const alertedPauses = new Set();     // a lane's pause (QUESTIONS / BLOCKED line) is said once
+  const report = (e, jobId) => { try { onError(e, jobId); } catch {} };
+  const resetSilent = (key) => { consecutiveSilentByTurn.set(key, 0); lastSilentCountAt.delete(key); };
+  function countSilent(key, nowMs) {
+    let n = consecutiveSilentByTurn.get(key) ?? 0;
+    const last = lastSilentCountAt.get(key);
+    if (last == null || nowMs - last >= SWEEP_INTERVAL_MS * 0.9) { n += 1; consecutiveSilentByTurn.set(key, n); lastSilentCountAt.set(key, nowMs); }
+    return n;
+  }
   const watchersByJob = new Map();
   const debounceTimers = new Map();
   let intervalHandle = null;
   let sweepSeq = 0;
 
   function openSweepJobs() {
-    return goalLock.listJobs().filter((j) => j && !j.corrupt && !NON_SWEEP_STATES.has(j.state));
+    return goalLock.listJobs().filter((j) => j && !j.corrupt && !NON_SWEEP_STATES.has(j.state) && (!onlyLinked || !!(j.activeTurn?.laneDir || j.activeTurn?.runDir)));
   }
 
   function findCollisionLanes(targetTurnId, primaryLaneDir) {
@@ -327,6 +395,7 @@ export function createGoalLockSweep({
       ? goalLock.getJob(jobIdOrState)
       : goalLock.getJob(jobIdOrState?.id);
     if (!job || job.corrupt || NON_SWEEP_STATES.has(job.state)) return null;
+    if (onlyLinked && !(job.activeTurn?.laneDir || job.activeTurn?.runDir)) return null;
 
     const nowMs = now();
     // Step 1: read turn metadata
@@ -339,33 +408,66 @@ export function createGoalLockSweep({
 
     // Step 2: check PID + start time via procident.mjs
     const runJson = runDir ? readJsonSafe(path.join(runDir, 'run.json')) : null;
-    const effectivePid = turn.pid ?? runJson?.processId ?? runJson?.runnerPid ?? null;
+    const recordedPid = turn.pid ?? runJson?.processId ?? runJson?.runnerPid ?? null;
+    const observed = recordedPid == null ? observedPidByTurn.get(turnKey) ?? null : null;
+    const effectivePid = recordedPid ?? observed?.pid ?? null;
     const effectiveStartMs = turn.pidStartMs ?? null;
     const effectiveStartTicks = turn.pidStartTicks ?? runJson?.processStartTicks ?? null;
     const pidAlive = await measurePid(effectivePid, {
       pidStartMs: effectiveStartMs,
       pidStartTicks: effectiveStartTicks,
-      notAfterMs: turn.startedAt ?? job.updatedAt,
+      // A process id seen by lanes.reconcile was running when it was seen; one recorded at dispatch, at dispatch.
+      notAfterMs: observed ? observed.seenAt : (turn.startedAt ?? job.updatedAt),
     });
+    // While the process was looked up, a link, an end or another check may have moved the job: this check is then
+    // about a turn or state that no longer exists, and it adopts, journals and alerts nothing.
+    {
+      const cur = goalLock.getJob(job.id);
+      if (!cur || cur.corrupt || cur.state !== job.state || (cur.activeTurn?.turnId ?? null) !== activeTurnId) return null;
+    }
 
     // Step 3: read PROGRESS.log line 1 + last line + mtime age + HANDOFF/QUESTIONS/DONE/BLOCKED
     const progressPath = laneDir ? path.join(laneDir, 'PROGRESS.log') : null;
     const progressTail = progressPath ? readTailText(progressPath, 64 * 1024) : null;
-    const firstLine = progressPath ? readFirstLine(progressPath) : null;
+    const headLines = progressPath ? readHeadLines(progressPath) : null;
+    const firstLine = headLines ? (headLines[0] ?? '') : null;
     const parsedLine1 = parseProgressLine1(firstLine ?? '');
     const progressLines = progressTail?.text
       ? progressTail.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
       : [];
-    const lastProgressLine = progressLines.length ? progressLines[progressLines.length - 1] : '';
+    const lastProgressLine = (progressLines.length ? progressLines[progressLines.length - 1] : '').slice(0, MAX_ROW_LINE_CHARS);
     const progressAgeSec = progressTail
       ? Math.max(0, Math.floor((nowMs - progressTail.mtimeMs) / 1000))
       : null;
 
-    const handoffExists = !!(laneDir && fs.existsSync(path.join(laneDir, 'HANDOFF.md')));
-    const doneTxtExists = !!(runDir && fs.existsSync(path.join(runDir, 'DONE.txt')));
-    const progressEnded = /^DONE\b/.test(lastProgressLine);
-    const runCompleted = /^(?:completed|finished|done)$/i.test(String(runJson?.status ?? ''));
-    const hasTerminalArtifact = handoffExists || doneTxtExists || progressEnded || runCompleted;
+    // Only what was written during this turn counts: a lane folder reused from an earlier turn, or a lane that ran
+    // before it was tied, must not adopt or end the new turn with its old PROGRESS.log, HANDOFF.md or DONE.txt.
+    const since = Number.isFinite(turn.startedAt) ? turn.startedAt - 1000 : null;
+    const writtenThisTurn = (p) => { if (!p) return false; try { return since == null || fs.statSync(p).mtimeMs >= since; } catch { return false; } };
+    const progressFresh = !!progressTail && (since == null || progressTail.mtimeMs >= since);
+    const ridOwned = !!activeTurnId && parsedLine1.jobId === job.id && parsedLine1.turnId === activeTurnId;
+    const doneTxtExists = !!runDir && writtenThisTurn(path.join(runDir, 'DONE.txt'));
+    const runCompleted = !!runDir && writtenThisTurn(path.join(runDir, 'run.json')) && /^(?:completed|finished|done)$/i.test(String(runJson?.status ?? ''));
+    // A lane under the R-ID protocol (line 1 carries this job and turn) writes HANDOFF.md or a DONE line once, at its
+    // end. An AgentOps lane tied by name keeps HANDOFF.md current after every item (LANE-RULES v2 E4), so there the
+    // file says nothing about its end; its last PROGRESS.log line does: a closing word, or a closing STATE followed
+    // by a full interval of silence.
+    const handoffEnded = ridOwned && !!laneDir && writtenThisTurn(path.join(laneDir, 'HANDOFF.md'));
+    const progressEnded = ridOwned && progressFresh && /^DONE\b/.test(lastProgressLine);
+    const lastState = laneLineState(lastProgressLine);
+    // How long the lane has written nothing at all this turn (PROGRESS.log, HANDOFF.md, its out/ files...).
+    const activityMs = laneDir ? Math.max(progressTail?.mtimeMs ?? 0, laneActivityMs(laneDir) ?? 0) : 0;
+    const activityAgeSec = progressFresh && activityMs > 0 ? Math.max(0, Math.floor((nowMs - activityMs) / 1000)) : progressAgeSec;
+    const quiet = activityAgeSec !== null && activityAgeSec >= SWEEP_INTERVAL_MS / 1000;
+    const pidGone = pidAlive === 'measured:dead' || pidAlive === 'measured:pid-reused';
+    // HANDOFF.md written this turn after the last PROGRESS line: under E4 a lane refreshes it after an item and then
+    // starts the next one, so with nothing after it for a full interval (or its process gone) the lane handed off.
+    let handoffLast = false;
+    if (laneDir && progressFresh) { try { const m = fs.statSync(path.join(laneDir, 'HANDOFF.md')).mtimeMs; handoffLast = m >= since && m >= progressTail.mtimeMs - 1000; } catch {} }
+    const laneClosed = !ridOwned && progressFresh && !lastState.paused
+      && (lastState.final || ((lastState.closing || handoffLast) && (quiet || pidGone)));
+    const lanePaused = !ridOwned && progressFresh && lastState.paused;
+    const hasTerminalArtifact = handoffEnded || doneTxtExists || progressEnded || runCompleted || laneClosed;
 
     // Step 4: diff acMovedSinceLastSweep
     const units = countProgressUnits(laneDir, progressTail?.text ?? '');
@@ -411,9 +513,15 @@ export function createGoalLockSweep({
       }
     }
 
+    // A lane tied by name has started once its PROGRESS.log, written this turn, names it: "[<lane>]" at the start of
+    // one of its first lines (some CLIs put a greeting first), in any case (lane folders are matched the same way).
+    const laneTag = laneDir ? `[${path.basename(laneDir).toLowerCase()}]` : null;
+    const laneNamed = !!(laneTag && progressFresh && !parsedLine1.jobId
+      && (headLines ?? []).slice(0, 5).some((l) => l.trim().toLowerCase().startsWith(laneTag)));
+    const laneOwned = !!(activeTurnId && laneDir && (ridOwned || laneNamed));
     let unadopted = false;
     if (!collisionDetected && activeTurnId && laneDir) {
-      const idMatches = parsedLine1.jobId === job.id && parsedLine1.turnId === activeTurnId;
+      const idMatches = laneOwned;
       if (idMatches) {
         if (!turn.adopted) {
           if (job.state === 'dispatched_cli' || job.state === 'dispatched_manual') {
@@ -435,7 +543,8 @@ export function createGoalLockSweep({
         const elapsed = nowMs - startedAt;
         if (elapsed > ADOPTION_GRACE_MS) {
           unadopted = true;
-          if (!alertedUnadopted.has(turnKey)) {
+          // Journaled once per turn, also across restarts (the reducer keeps activeTurn.unadopted).
+          if (!alertedUnadopted.has(turnKey) && !turn.unadopted) {
             alertedUnadopted.add(turnKey);
             goalLock.recordEvent(job.id, {
               type: 'turn.unadopted',
@@ -451,28 +560,52 @@ export function createGoalLockSweep({
       }
     }
 
+    // What was last said about this turn. After a restart, the journal's last check of this same turn says it, so an
+    // unchanged stall or missing start is not announced again.
+    const firstSight = !prevVerdictByTurn.has(turnKey);
+    let prevVerdict = prevVerdictByTurn.get(turnKey);
+    const journaledSweep = activeTurnId && job.latestSweep?.turnId === activeTurnId ? job.latestSweep : null;
+    // A journaled ended/crashed with the turn still open means its end was never recorded: that one alerts again.
+    if (prevVerdict === undefined && journaledSweep && journaledSweep.verdict !== 'ended' && journaledSweep.verdict !== 'crashed') {
+      prevVerdict = journaledSweep.verdict;
+      if (prevVerdict === 'stalled' && !consecutiveSilentByTurn.has(turnKey)) consecutiveSilentByTurn.set(turnKey, STALL_CONSECUTIVE_SWEEPS - 1);
+    }
+
+    // Evidence that the lane ended outranks a missing start: only ended/crashed hands the job back.
     let verdict = 'not measured';
-    if (unadopted) {
-      verdict = 'unadopted';
-    } else if (hasTerminalArtifact) {
+    if (hasTerminalArtifact) {
       verdict = 'ended';
-      consecutiveSilentByTurn.set(turnKey, 0);
+      resetSilent(turnKey);
+    } else if (lanePaused && !unadopted) {
+      // Waiting for the operator's answers: neither working nor silent, so not measured; said once, below. A lane that
+      // pauses may exit (a headless run ends on QUESTIONS) and goes on later in a new process: a pause is never a crash,
+      // and a process id only seen by lanes.reconcile is dropped once it is gone, so the next process can be seen.
+      resetSilent(turnKey);
+      if (pidGone && recordedPid == null) observedPidByTurn.delete(turnKey);
+      verdict = 'not measured';
     } else if (pidAlive === 'measured:dead' || pidAlive === 'measured:pid-reused') {
       verdict = 'crashed';
-      consecutiveSilentByTurn.set(turnKey, 0);
+      resetSilent(turnKey);
+    } else if (unadopted) {
+      verdict = 'unadopted';
     } else if (pidAlive === 'measured:alive') {
       const isSilentZeroAc = acMovedSinceLastSweep === 0
         && (progressAgeSec === null || progressAgeSec >= SWEEP_INTERVAL_MS / 1000);
       if (isSilentZeroAc) {
-        const nextCount = (consecutiveSilentByTurn.get(turnKey) ?? 0) + 1;
-        consecutiveSilentByTurn.set(turnKey, nextCount);
-        verdict = nextCount >= STALL_CONSECUTIVE_SWEEPS ? 'stalled' : 'alive';
+        verdict = countSilent(turnKey, nowMs) >= STALL_CONSECUTIVE_SWEEPS ? 'stalled' : 'alive';
       } else {
-        consecutiveSilentByTurn.set(turnKey, 0);
+        resetSilent(turnKey);
         verdict = 'alive';
       }
-    } else if (parsedLine1.jobId === job.id && parsedLine1.turnId === activeTurnId && progressAgeSec !== null && progressAgeSec < SWEEP_INTERVAL_MS / 1000) {
+    } else if (ridOwned && progressAgeSec !== null && progressAgeSec < SWEEP_INTERVAL_MS / 1000) {
+      resetSilent(turnKey);
       verdict = 'alive';
+    } else if (pidAlive === 'not measured' && laneOwned && progressFresh && activityAgeSec !== null) {
+      // No process to look at (a lane started by hand): how long it has written nothing decides, which neither a
+      // restart nor an extra file-change check can shift. Wrote in the last interval: alive; silent two: stalled.
+      if (activityAgeSec < SWEEP_INTERVAL_MS / 1000) verdict = 'alive';
+      else if (activityAgeSec >= STALL_CONSECUTIVE_SWEEPS * SWEEP_INTERVAL_MS / 1000) verdict = 'stalled';
+      else verdict = 'not measured';
     } else {
       verdict = 'not measured';
     }
@@ -494,18 +627,34 @@ export function createGoalLockSweep({
       missed: !!missed,
     };
 
-    appendLineFsync(sweepsPath, JSON.stringify(row));
-    goalLock.recordEvent(job.id, {
-      type: 'sweep.recorded',
-      actor: 'goallock-sweep',
-      data: { row },
-    });
+    // A pause line is said once: not again on later checks, nor after a restart (the journaled check names it).
+    const pauseKey = `${turnKey}|${lastProgressLine}`;
+    const saidBefore = firstSight && journaledSweep && journaledSweep.lastProgressLine === lastProgressLine;
+    const sayPause = lanePaused && laneOwned && !alertedPauses.has(pauseKey) && !saidBefore;
 
-    const prevVerdict = prevVerdictByTurn.get(turnKey);
+    // Every check appends its row to sweeps.jsonl (a cheap local line). It goes into the job's journal only when it is
+    // a catch-up, its verdict changed, it says a pause, or most of an interval passed since the last journaled one,
+    // whatever started it (the timer or a lane file change): a busy lane costs about one journal event per 15 minutes.
+    let lastAt = lastRecordedAt.get(turnKey);
+    if (lastAt === undefined && journaledSweep) lastAt = journaledSweep.at;
+    const record = !!missed || sayPause || verdict !== prevVerdict || !Number.isFinite(lastAt) || nowMs - lastAt >= SWEEP_INTERVAL_MS * 0.9;
+    appendLineFsync(sweepsPath, JSON.stringify(row));
+    if (record) {
+      goalLock.recordEvent(job.id, {
+        type: 'sweep.recorded',
+        actor: 'goallock-sweep',
+        data: { row },
+      });
+      lastRecordedAt.set(turnKey, nowMs);
+    }
     prevVerdictByTurn.set(turnKey, verdict);
     const shouldAlert = prevVerdict === undefined
       ? ACTIONABLE_INITIAL_VERDICTS.has(verdict)
       : verdict !== prevVerdict;
+    if (lanePaused && laneOwned) {
+      if (sayPause) emitAlert({ kind: 'paused', jobId: job.id, turnId: activeTurnId, verdict, row, at: nowMs });
+      alertedPauses.add(pauseKey);
+    }
     if (shouldAlert) {
       emitAlert({
         kind: verdict,
@@ -522,10 +671,14 @@ export function createGoalLockSweep({
   }
 
   async function sweepAll({ missed = false } = {}) {
+    try { beforeSweepAll(); } catch (e) { report(e, null); }
     const rows = [];
     for (const job of openSweepJobs()) {
-      const row = await sweepJob(job.id, { missed });
-      if (row) rows.push(row);
+      // One job's failure (a locked journal, an odd lane file) never stops the checks of the jobs after it.
+      try {
+        const row = await sweepJob(job.id, { missed });
+        if (row) rows.push(row);
+      } catch (e) { report(e, job.id); }
     }
     return rows;
   }
@@ -535,7 +688,7 @@ export function createGoalLockSweep({
     if (prev != null) clearTimeoutFn(prev);
     const handle = setTimeoutFn(() => {
       debounceTimers.delete(jobId);
-      void sweepJob(jobId, { missed: false });
+      void sweepJob(jobId, { missed: false }).catch((e) => report(e, jobId));
     }, WATCH_DEBOUNCE_MS);
     debounceTimers.set(jobId, handle);
   }
@@ -547,6 +700,9 @@ export function createGoalLockSweep({
       if (!dir) return;
       try {
         const w = watchFn(dir, (_eventType, filename) => {
+          // The folder itself was deleted or moved: this handle is dead (on Windows it floods events), so the folder
+          // is waited for again and the lane checked once.
+          if (!fs.existsSync(dir)) { watchLane(jobId, { laneDir, runDir }); scheduleDebouncedSweep(jobId); return; }
           const base = filename ? path.basename(String(filename)).toLowerCase() : '';
           if (base && !allowedFiles.has(base)) return;
           scheduleDebouncedSweep(jobId);
@@ -555,8 +711,24 @@ export function createGoalLockSweep({
         handles.push(w);
       } catch {}
     };
-    attach(laneDir, WATCHED_LANE_FILES);
-    attach(runDir, WATCHED_RUN_FILES);
+    // A folder that does not exist yet (a brief shipped before its lane starts): its parent is watched until it appears,
+    // then the folder itself, and it is checked at once.
+    const waitFor = (dir) => {
+      try {
+        const want = path.basename(dir).toLowerCase();
+        const w = watchFn(path.dirname(dir), (_eventType, filename) => {
+          if (filename && path.basename(String(filename)).toLowerCase() !== want) return;
+          if (!fs.existsSync(dir)) return;
+          watchLane(jobId, { laneDir, runDir });
+          scheduleDebouncedSweep(jobId);
+        });
+        w?.unref?.();
+        handles.push(w);
+      } catch {}
+    };
+    const watchDir = (dir, files) => { if (dir) (fs.existsSync(dir) ? attach(dir, files) : waitFor(dir)); };
+    watchDir(laneDir, WATCHED_LANE_FILES);
+    watchDir(runDir, WATCHED_RUN_FILES);
     watchersByJob.set(jobId, handles);
   }
 
@@ -602,6 +774,13 @@ export function createGoalLockSweep({
   function onLaneEvent(event) {
     const owner = findJobForLane(event);
     if (!owner) return { handled: false, jobId: null };
+    // The lane's process id as the ledger measured it: the check can then tell a lane that died from one still working.
+    const pid = Number(event?.pid);
+    const tKey = owner.activeTurn?.turnId ? `${owner.id}|${owner.activeTurn.turnId}` : null;
+    const rawStart = event?.lane?.process?.startedAt;
+    const started = rawStart == null ? NaN : Number(rawStart); // the ledger writes null for an unknown start
+    const liveThisTurn = !event?.ended && !event?.lane?.ended && !(Number.isFinite(started) && Number.isFinite(owner.activeTurn?.startedAt) && started < owner.activeTurn.startedAt - 1000);
+    if (tKey && liveThisTurn && Number.isInteger(pid) && pid > 0 && !owner.activeTurn.pid && observedPidByTurn.get(tKey)?.pid !== pid) observedPidByTurn.set(tKey, { pid, seenAt: now() });
     if (event?.immediate === true) {
       return { handled: true, jobId: owner.id, promise: sweepJob(owner.id, { missed: false }) };
     }
@@ -616,23 +795,28 @@ export function createGoalLockSweep({
     let missedCount = 0;
     let catchUpRows = [];
 
+    // The 15-minute check is armed first: nothing in the catch-up below can leave it unarmed.
+    if (intervalHandle == null) {
+      intervalHandle = setIntervalFn(() => {
+        void sweepAll({ missed: false }).catch((e) => report(e, null));
+      }, SWEEP_INTERVAL_MS);
+      intervalHandle?.unref?.();
+    }
+
     if (lastSweepAt > 0 && nowMs - lastSweepAt >= SWEEP_INTERVAL_MS) {
       missedCount = Math.floor((nowMs - lastSweepAt) / SWEEP_INTERVAL_MS);
       for (const job of openSweepJobs()) {
-        goalLock.recordEvent(job.id, {
-          type: 'sweep.missed',
-          actor: 'goallock-sweep',
-          data: { missedCount, fromAt: lastSweepAt, toAt: nowMs },
-        });
+        try {
+          goalLock.recordEvent(job.id, {
+            type: 'sweep.missed',
+            actor: 'goallock-sweep',
+            data: { missedCount, fromAt: lastSweepAt, toAt: nowMs },
+          });
+        } catch (e) { report(e, job.id); }
       }
       catchUpRows = await sweepAll({ missed: true });
-    }
-
-    if (intervalHandle == null) {
-      intervalHandle = setIntervalFn(() => {
-        void sweepAll({ missed: false });
-      }, SWEEP_INTERVAL_MS);
-      intervalHandle?.unref?.();
+    } else {
+      try { beforeSweepAll(); } catch (e) { report(e, null); }
     }
 
     return { missedCount, catchUpRows };
@@ -650,9 +834,13 @@ export function createGoalLockSweep({
     }
   }
 
+  /** The next check of this turn alerts again (its last alert could not be acted on, e.g. a locked journal). */
+  function forgetVerdict(jobId, turnId) { prevVerdictByTurn.set(`${jobId}|${turnId ?? 'none'}`, 'retry'); }
+
   return {
     sweepsPath,
     sweepJob,
+    forgetVerdict,
     sweepAll,
     watchLane,
     unwatchLane,

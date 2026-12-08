@@ -57,6 +57,7 @@ import { cancelPendingAsks } from './goallock-confirm.mjs';
 import { createGoalLock } from './goallock.mjs';
 import { pruneAcceptOrphans } from './goallock-accept.mjs';
 import { goalJobRows } from './goallock-view.mjs';
+import { createGoalLockLanes } from './goallock-lanes.mjs';
 import { listenThenAsk } from './areaask.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream, ThoughtFilter } from './reply.mjs';
@@ -954,6 +955,13 @@ const AGENTOPS_RUNS_DIR = process.env.JARVIS_AGENTOPS_RUNS_DIR || agentOps.runsD
 const AGENTOPS_EXTRA_RUNS_DIRS = LEGACY_AGENTOPS_RUNS_DIR && path.resolve(LEGACY_AGENTOPS_RUNS_DIR) !== path.resolve(AGENTOPS_RUNS_DIR)
   ? [LEGACY_AGENTOPS_RUNS_DIR]
   : [];
+// Goal Lock lane check: the lanes tied to jobs (goal_lock link / ship_brief job_id), looked at every 15 minutes and on
+// lane file changes; Jarvis says once when one stalls, doesn't start or ends. Started on ui_ready (say/logLine below).
+let goalLockLanes = null;
+try {
+  if (goalLock) goalLockLanes = createGoalLockLanes({ goalLock, lanesRoot: path.join(LEGACY_AGENTOPS_ROOT, 'lanes'), say: (text) => { say(text, 'concerned'); panelNote(text); }, log: (k, d) => logLine(k, d), onChange: goalChanged });
+} catch (e) { const error = String(e?.message ?? e); setTimeout(() => logLine('goallock_lanes_off', { error }), 0); }
+let goalLockLanesStarted = false;
 let agentMonitorTimer = null;
 const agentMonitor = createAgentMonitor({
   runsDir: AGENTOPS_RUNS_DIR,
@@ -1021,7 +1029,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   askShell: (msg) => shellCall(msg),
   workdir: WORKDIR, fileDir: brainDir, readOnly: lockedDirs,
   selfDirs: () => SELF_DIRS, sourceDirs: () => SOURCE_DIRS, allowSelfEdit: () => !!config.allowSelfEdit, operatorDirect: () => currentDirectApproval, onExternalContent: noteExternalContent,
-  agentPolicies, agentMonitor, agentOps, goalLock, onGoalChange: goalChanged, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
+  agentPolicies, agentMonitor, agentOps, goalLock, goalLockLanes, onGoalChange: goalChanged, agentRunsDir: AGENTOPS_RUNS_DIR, allowPolicyMutate: true, policyConfirmInteractive: true, policyActor: 'chat',
   resolveToolBin: (name) => capabilities.resolveBin(name), capabilityRegistry: capabilities, projectMap,
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
@@ -1097,7 +1105,7 @@ tools.push(...projects.tools);
 // The lanes on the same ledger (lanes.mjs): every agent, AgentOps run and Claude Code session that works somewhere,
 // on record from its start (the agents manager's hooks above), looked at again with the projects, and told once
 // when it ends. Read-only, no network; nothing is ever typed into a session. Behind the same setting.
-lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, noTouch: () => config.ctxNoTouch, onDeadLaneNotification: (msg) => ui({ kind: 'say', text: msg }), onStaleBriefAlert: (alert) => { logLine('stale_brief_alert', alert); ui({ kind: 'say', text: alert.reason }); }, onDelivered: (lane) => closeByRef(lane, { reason: 'notify.delivered' }).catch(() => {}), log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false });
+lanes = createLanes({ ledger, agentsManager: agents, agentsDir: path.join(agentsRoot(), 'Agents'), userName, home: HOME, runsDir: AGENTOPS_RUNS_DIR, extraRunsDirs: AGENTOPS_EXTRA_RUNS_DIRS, noTouch: () => config.ctxNoTouch, onDeadLaneNotification: (msg) => ui({ kind: 'say', text: msg }), onStaleBriefAlert: (alert) => { logLine('stale_brief_alert', alert); ui({ kind: 'say', text: alert.reason }); }, onDelivered: (lane) => closeByRef(lane, { reason: 'notify.delivered' }).catch(() => {}), log: (kind, data) => logLine(kind, data), enabled: () => config.ledger !== false, goalLockSweep: goalLockLanes?.sweep ?? null });
 tools.push(...lanes.tools);
 // The ledger's side of the visible to-do (plan_steps) and of the news. Each is wrapped: a ledger in trouble adds
 // nothing and never stops a request, and with the ledger off these are exactly what was there before.
@@ -4571,6 +4579,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     agentMonitor.poll({ forceEmit: true });
     offerResume('launch').catch((e) => console.error('resume', e));
     if (!windowsWatched) { windowsWatched = true; watchWindows(); }
+    if (!goalLockLanesStarted && goalLockLanes) { goalLockLanesStarted = true; goalLockLanes?.start().then((r) => logLine('goallock_lanes_start', { missed: r.missedCount, caughtUp: r.catchUpRows.length })).catch((e) => logLine('goallock_lanes_error', { error: String(e?.message ?? e) })); }
   } else if (m.type?.startsWith('ob_') || m.type?.startsWith('chat_') || m.type === 'set_keys' || m.type === 'set_actions' || m.type === 'set_login' || m.type === 'keybind_error') onGuide(m).catch((e) => console.error('guide', e));
   else if (m.type?.startsWith('voice')) onVoice(m);
   else if (m.type === 'snap') areaSnap();

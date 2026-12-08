@@ -2,6 +2,78 @@
 
 ## Unreleased
 
+### Jarvis Goal Lock: the lane check runs, tied to the lanes doing each job's work (2026-12-07)
+- **The illness:** Goal Lock's lane check (its "hooks") never fired, for three reasons:
+  1. Nothing tied a job to the lane working on it. No `turn.dispatched` was ever written.
+  2. The 15-minute check (`goallock-sweep`) was never started inside Jarvis.
+  3. AgentOps lanes never echo a job or turn id, so adoption could never match.
+- **Design** (approved by Xel, 6 points):
+  - `goal_lock link {job_id, lane}`, and ship_brief's new `job_id`, tie a lane folder to a job as its next turn. This only observes.
+  - The check runs on linked jobs only:
+    - at boot, with catch-up;
+    - every 15 minutes;
+    - on lane file changes;
+    - from `lanes.reconcile`.
+  - Jarvis says once when a lane stalls, does not start, pauses, or ends. A note goes on the panel and a line goes in the day log.
+  - An ended lane moves the job to `waiting_operator_notice`, where `goal_lock verify` runs the proof.
+  - An unlinked job's lane status reads "not measured".
+- **Corrected from evidence:** HANDOFF.md is not a lane's end.
+  - The first build ended a lane when HANDOFF.md existed.
+  - Measured on a copy of the live Goal Lock data with the real Kompas lane: it said "finished" while the lane was still running (last line `18:01 STILL ...`).
+  - LANE-RULES v2 E4 has lanes keep HANDOFF.md current after every item.
+  - A lane tied by name now ends only on its PROGRESS.log grammar:
+    - A bare `DONE` / `PARTIAL`, or an `END` with no step, ends it at once.
+    - `DONE item N` / `END verify:` end it only when nothing at all is written for 15 minutes. "Anything" includes HANDOFF.md and the out/ files.
+    - A HANDOFF.md written after the last line, followed by 15 quiet minutes, also ends it.
+  - `PARKED item N: wrote QUESTIONS.md ...` (the pause word every real paused lane wrote, read from the 73 lane folders), `QUESTIONS` / `BLOCKED` / `ERROR item N: BLOCKED` are a pause: said once (also across a restart), never an end, never a stall, and never a crash when the paused run exits.
+  - The R-ID protocol keeps its old HANDOFF rule, so the T4 tests are unchanged.
+- **Built:**
+  - New file `goallock-lanes.mjs`: link, release, end-of-turn, resume of a half-done end, alerts, and the brief's lane read from its own `<LANE>=`.
+  - `goallock-sweep.mjs`:
+    - only files written since the link count, so a reused lane folder neither adopts nor ends the new turn;
+    - the lane tag `[lane]` matches in any case, in the first 5 lines;
+    - an end outranks a missing start;
+    - alive and stalled are judged by how long the lane wrote nothing, so a restart or an extra check cannot shift them;
+    - every check (timer or file change) goes into the journal only on a catch-up, a verdict change, a pause said, or once most of an interval has passed: about 1 event per 15 minutes per busy lane instead of 1 per line (or 2 per interval);
+    - a ledger lane whose start is unknown (`startedAt: null`) still gives its process id;
+    - after a restart, nothing already said is repeated, and an end that was not recorded is retried;
+    - a check made stale by a link or end during its process lookup acts on nothing;
+    - the interval is armed before the catch-up;
+    - one job's failure never stops the other jobs;
+    - a deleted lane folder is waited for, not flooded by Windows events.
+  - `goallock.mjs`: the `turn.ended` event and `lastTurn` (`STATE_DERIVATION` 3).
+  - `goallock-view.mjs` and `goal_lock status`, per job:
+    - which lane works on it;
+    - its last check;
+    - "Lane working / silent / waiting for answers / started · activity not measured";
+    - "Lane finished · proof not run yet".
+  - `goal_lock verify` and `link` on a job whose lane is not measured working first end that observation, decided by the check made right then (not the journal's older line), so a link never blocks the proof and never cuts off a lane that works.
+  - `ship_brief` reads the lane from the same resolved file the brief gate checked (a relative `brief_path` named the wrong lane before).
+  - One lane serves one job.
+  - `sidekick.mjs` starts the check on ui_ready (log lines `goallock_lanes_start`, `goallock_lane_alert`, `goallock_lane_error`).
+- **P6:**
+  - With Xel's approval, `link` was added to the guarded action list in `goallock-core.test.mjs`, marked observation only.
+  - close, pause, abandon and goal change stay forbidden.
+  - The model still cannot close a job (tested).
+- **Reviews:** three independent review rounds, each finding adversarially verified:
+  - round 1: 20 confirmed;
+  - round 2: 18 confirmed;
+  - round 3: 9 confirmed (7 distinct), all fixed.
+  - Every confirmed finding was fixed with a test.
+  - 31 targeted mutations, one per mechanism, all turn `test/goallock-lanes.test.mjs` red.
+- **Measured on a copy of the live data, real Kompas lane, read only:**
+  - Before the fix: `link` gave "finished" while the lane ran.
+  - After the fix: `link` gave `not measured`, job `dispatched_manual`, with the note "its PROGRESS.log was last written before this link".
+  - The lane's next real line (`18:12 START item 8`) gave `alive`, job `running_turn`, and nothing was said.
+- **Tests:**
+  - Targeted, green: goallock-accept, agentops, card-wire, core, honest, lanes, panel, recover, sweep, ctx-deep, lanes.
+  - Full suite: `node test/run.mjs` 223/223 files passed (rerun after a machine restart cut off the first run partway; no test had failed).
+- **Not built / not measured:**
+  - Not built: T5 autonomous wake turns, routing, review rotation.
+  - No test: the stale-check guard (a timing race). It is covered by reading the code only.
+  - A lane's process id is known only when `lanes.reconcile` reports a ledger lane whose folder is the lane folder. Lanes pasted into a terminal have none, so "crashed" stays rare and silence decides.
+  - What a lane's final message says is not visible to Jarvis. An end read from silence is said as measured ("then nothing written for at least 15 minutes").
+
 ### Jarvis Goal Lock: no job hangs without a way out, and Jarvis says in words what each job waits for (2026-12-07)
 - **What the user saw:** asked whether Goal Lock's hooks fired on the last locked job, Jarvis said "no card, record and card diverged", and said the imaclown 06:33 and photo 07:02 locks hang.
 - **Measured in the day log and the live Goal Lock journals (read only):**

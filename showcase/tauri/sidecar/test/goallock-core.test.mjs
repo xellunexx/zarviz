@@ -454,7 +454,9 @@ function driveToAwaitingCloseout(gl, jobId, oracle = SAMPLE_ORACLE) {
     assert.equal(goalTool.name, 'goal_lock', 'the only Goal Lock tool is goal_lock');
     const shape = goalTool.parameters.shape;
     // verify added 2026-12-07 (Xel D4): it runs the locked proof; only a measured pass raises the closeout card.
-    assert.deepEqual([...shape.action.options].sort(), ['show', 'start', 'status', 'verify'], 'goal_lock can only start, verify, show and status');
+    // link added 2026-12-07 (Xel): observation only, it ties a lane to a job for the lane check; never a close/pause/
+    // abandon/change of the job or its goal.
+    assert.deepEqual([...shape.action.options].sort(), ['link', 'show', 'start', 'status', 'verify'], 'goal_lock can only start, verify, show, status and link');
     for (const k of ['kind', 'choice', 'nonce', 'card_id', 'trusted', 'passed', 'result']) assert.equal(k in shape, false, `goal_lock takes no ${k}`);
   }
 

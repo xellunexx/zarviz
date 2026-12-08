@@ -404,7 +404,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, onGoalChange = () => {}, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false, goalLock = null } = {}) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onWindowRead = () => {}, onFacts = () => {}, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], selfDirs = () => [], sourceDirs = () => [], selfWriteWaitMs = () => 30_000, allowSelfEdit = () => false, agentPolicies = null, onGoalChange = () => {}, agentMonitor = null, agentOps = null, agentRunsDir = '', allowPolicyMutate = true, policyConfirmInteractive = true, policyActor = 'chat', runPolicyLaunch = executePolicyLaunch, resolveToolBin = null, capabilityRegistry = null, projectMap = null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, holoKeys = async () => ({}), operatorDirect = () => null, onExternalContent = () => {}, getActiveIntents = () => [], recordGateResult = () => {}, briefGate = {}, hands: handsOverride = null, getRequiredSkills = () => [], isSkillUsed = () => false, goalLock = null, goalLockLanes = null } = {}) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -599,6 +599,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       // Left running by a Jarvis that stopped mid-proof: recorded as a failed run, then run again.
       job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.failed', data: { exitCode: null, timedOut: false, matched: false, headSha: null, error: 'cut off: Jarvis restarted while the proof ran' } });
     }
+    // A linked lane not measured working (never started, silent, gone, or its last line closes its work): after a
+    // fresh lane check its observation ends, so a link never blocks the proof; a lane measured working is not cut off.
+    // A lane end recorded but not parked is parked first.
+    if (['dispatched_cli', 'dispatched_manual', 'running_turn'].includes(job.state) && job.activeTurn?.laneDir && goalLockLanes) {
+      try { job = await goalLockLanes.release(jobId, 'superseded_by_verify'); }
+      catch (e) { throw new Error(`${String(e?.message ?? e)} goal_lock verify runs once it ends.`); }
+    }
+    if (job.state === 'turn_ended') job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'job.parked_notice', data: { reason: 'turn_ended' } });
     if (!VERIFIABLE.has(job.state)) throw new Error(`Job ${jobId} is ${job.state}; it can be verified only when locked or waiting.`);
     if (job.state === 'oracle_locked') job = goalLock.transition(jobId, 'waiting_operator_notice', { type: 'accept.requested', data: { origin: 'attended' } });
     job = goalLock.transition(jobId, 'accept_running', { type: 'accept.started' });
@@ -648,13 +656,17 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       const waitingCards = [...goalCards.values()];
       const lines = jobs.map((j) => {
         const row = goalJobRows([j], { waiting: waitingCards.filter((c) => c.jobId === j.id), who: userName, isProofRunning: (id) => proofsRunning.has(id) })[0];
-        const sweep = j.latestSweep ? ` | last lane check: ${j.latestSweep.verdict ?? 'not measured'}` : '';
-        return `${j.id}: ${j.state}${j.corrupt ? ' (read-only: journal corrupt)' : ''}${j.goal?.oracle?.goalSentence ? ` | goal: ${j.goal.oracle.goalSentence}` : ''} | now: ${row.label}; ${row.next}${sweep}`;
+        // Per job, which lane works on it and what its last check measured; a locked job with no lane: not measured.
+        const open = !j.corrupt && !['closed', 'abandoned'].includes(j.state);
+        const lane = !open ? ''
+          : j.activeTurn?.laneDir ? ` | lane ${path.basename(j.activeTurn.laneDir)}, last lane check: ${j.latestSweep?.turnId === j.activeTurn.turnId ? j.latestSweep.verdict : 'not run yet'}`
+          : j.goal?.oracle?.sha256 ? ` | lane: none tied, so whether its work moves is not measured${j.lastTurn?.laneDir ? ` (last lane ${path.basename(j.lastTurn.laneDir)}: ${j.lastTurn.outcome})` : ''}` : '';
+        return `${j.id}: ${j.state}${j.corrupt ? ' (read-only: journal corrupt)' : ''}${j.goal?.oracle?.goalSentence ? ` | goal: ${j.goal.oracle.goalSentence}` : ''} | now: ${row.label}; ${row.next}${lane}`;
       });
       const waiting = waitingCards.map((c) => `${c.cardId} ${c.kind} for ${c.jobId}`);
       const open = jobs.filter((j) => !j.corrupt && !['closed', 'abandoned'].includes(j.state));
-      const unchecked = open.length && !open.some((j) => j.latestSweep)
-        ? '\nLane check: no Goal Lock lane check has run for any open job, so whether their work is moving is not measured.'
+      const unchecked = open.some((j) => j.goal?.oracle?.sha256 && !j.activeTurn)
+        ? (goalLockLanes ? '\nLane check: goal_lock link (or ship_brief\'s job_id) ties a lane to a job.' : '\nLane check: off in this Jarvis, so whether any job\'s work moves is not measured.')
         : '';
       return `${lines.length ? lines.join('\n') : 'No Goal Lock jobs.'}${waiting.length ? `\nCards waiting for ${userName}: ${waiting.join('; ')}` : ''}${unchecked}`;
     }
@@ -679,6 +691,13 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, onW
       const out = [];
       for (const c of toRaise) out.push(await raiseGoalCard(c, ctx));
       return out.join('\n');
+    }
+    if (a.action === 'link') {
+      if (!goalLockLanes) throw new Error('The Goal Lock lane check is off in this Jarvis; say so instead of guessing.');
+      if (!a.job_id) throw new Error('goal_lock action "link" needs job_id and lane.');
+      const { job, row, notes = [] } = await goalLockLanes.link(a.job_id, { lane: a.lane, origin: 'linked' });
+      const t = job.activeTurn ?? job.lastTurn ?? {};
+      return `Lane ${path.basename(t.laneDir ?? String(a.lane))} is now tied to ${job.id} (turn ${t.turnId ?? '?'}); the lane check looks at it every 15 minutes and says when it stalls, doesn't start or ends. First lane check: ${row?.verdict ?? 'not measured'}${row?.lastProgressLine ? ` (last line: ${String(row.lastProgressLine).slice(0, 160)})` : ''}. Job is now ${job.state}.${notes.length ? ` ${notes.join(' ')}` : ''}`;
     }
     if (a.action === 'verify') return verifyGoal(a.job_id, ctx);
     // Design P6: the model may only open a job and raise its goal-lock card; close, pause, abandon and goal change
@@ -1794,17 +1813,19 @@ Never embed a file's bytes; local picture: draw photo path.`,
     },
     {
       name: 'ship_brief',
-      description: 'Validate a v4 delegation brief with check-brief-v4 (CANON OK), copy emitted .worker.md to clipboard (UTF-8 round-trip), file to Desktop/PROMPTS/<agent>/, and record sha256 in brief-ledger.',
+      description: 'Validate a v4 brief (check-brief-v4 CANON OK), copy its .worker.md to the clipboard, file it to Desktop/PROMPTS/<agent>/, log its sha256; job_id ties its lane to a Goal Lock job.',
       parameters: z.object({
         brief_path: z.string().min(1),
         agent: z.string().min(1).max(60),
         issue: z.string().min(1).max(80),
         turn: z.number().int().min(1).optional(),
+        job_id: z.string().max(120).optional(),
       }),
       executionMode: 'sequential',
-      execute: async ({ brief_path, agent, issue, turn = 1 }) => {
+      execute: async ({ brief_path, agent, issue, turn = 1, job_id }) => {
+        const briefFile = at(brief_path); // the file the gate checks is the file the lane is read from
         const res = shipBrief({
-          briefPath: at(brief_path),
+          briefPath: briefFile,
           agent,
           issue,
           turn,
@@ -1816,7 +1837,22 @@ Never embed a file's bytes; local picture: draw photo path.`,
           execFn: briefGate?.execFn,
         });
         recordGateResult({ gate: 'ship_brief', tool: 'ship_brief', ok: true, sha256: res.sha256, filedPath: res.filedPath });
-        return JSON.stringify(res, null, 2);
+        // The brief is shipped either way; tying its lane to a Goal Lock job is reported, never a failure of the ship.
+        let tied = '';
+        if (job_id) {
+          if (!goalLockLanes) tied = '\nGoal Lock: the lane check is off in this Jarvis, so the lane is not tied to the job.';
+          else {
+            try {
+              const lane = goalLockLanes.laneOfBrief(briefFile); // the very file that passed the gate
+              if (!lane) tied = `\nGoal Lock: the brief's name does not say its lane, so it is not tied to ${job_id}; goal_lock link (job_id, lane) ties it.`;
+              else {
+                const { job, row, notes = [] } = await goalLockLanes.link(job_id, { lane, origin: agent, briefSha256: res.sha256 ?? null });
+                tied = `\nGoal Lock: lane ${lane} tied to ${job.id} (turn ${(job.activeTurn ?? job.lastTurn)?.turnId ?? '?'}); first lane check: ${row?.verdict ?? 'not measured'}.${notes.length ? ` ${notes.join(' ')}` : ''}`;
+              }
+            } catch (e) { tied = `\nGoal Lock: the lane was not tied to ${job_id} (${String(e?.message ?? e)}).`; }
+          }
+        }
+        return JSON.stringify(res, null, 2) + tied;
       },
     },
     ...(agentPolicies ? [{
@@ -2268,10 +2304,11 @@ Never embed a file's bytes; local picture: draw photo path.`,
     },
     {
       name: 'goal_lock',
-      description: `Goal Lock: before project work ${userName} gives you, lock its goal with a card. action "start" opens a job and raises the goal card (needs goal_sentence, command, expected, cwd, target_type: the proof command and what it must print when the work is done); "verify" (job_id) runs the locked proof on a frozen copy of the work: only a measured pass raises the closeout card, a fail tells you what is missing; never say a locked job is done before verify passed; "show" raises again a card still waiting; "status" lists jobs and waiting cards. Only ${userName}'s own click decides a card; you never answer, click or type on it. You cannot close, pause, abandon or change a locked goal.`,
+      description: `Goal Lock: before project work ${userName} gives you, lock its goal with a card. action "start" opens a job and raises the goal card (needs goal_sentence, command, expected, cwd, target_type: the proof command and what it must print when the work is done); "verify" (job_id) runs the locked proof on a frozen copy of the work: only a measured pass raises the closeout card, a fail tells you what is missing; never say a locked job is done before verify passed; "show" raises again a card still waiting; "status" lists jobs and waiting cards; "link" (job_id, lane): the lane check watches that lane. Only ${userName}'s own click decides a card; you never answer, click or type on it. You cannot close, pause, abandon or change a locked goal.`,
       parameters: z.object({
-        action: z.enum(['start', 'verify', 'show', 'status']),
+        action: z.enum(['start', 'verify', 'show', 'status', 'link']),
         job_id: z.string().optional(),
+        lane: z.string().max(260).optional(),
         slug: z.string().optional(),
         goal_sentence: z.string().optional(),
         command: z.string().optional(),
