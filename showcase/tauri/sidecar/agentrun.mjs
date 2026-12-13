@@ -9,6 +9,7 @@ import { pointScale, registerRuntimeModels } from '@kenkaiiii/gg-core';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { ClaudeCodeAgent } from './claudecode.mjs';
+import { boundWorkspaceFetch } from './anthropicorg.mjs';
 import { CodexAgent } from './codex.mjs';
 import { DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
@@ -99,7 +100,9 @@ export function claudeOwnOptions({ a, md, common, home = os.homedir() }) {
   return {
     ...common, model: md.model ?? undefined, maxTurns: undefined, transformContext: undefined,
     system: claudeCodeNote({ userName: a.userName, project: cwd, access }), executable: md.cc.executable, cwd,
-    own: { access, trusted: !!md.own?.trusted, guard: preToolUseHook({ home, cwd, project: cwd, access, readOnly: a.readOnly ?? [] }) },
+    own: {
+      access, trusted: !!md.own?.trusted, guard: preToolUseHook({ home, cwd, project: cwd, access, readOnly: a.readOnly ?? [] }),
+    },
   };
 }
 /** Claude Code ended without finish: its last words as the result (an outcome under 90 characters, a report under
@@ -151,7 +154,7 @@ async function run({ agent: a, model: md, content }) {
       if (md.provider !== 'anthropic') return null;
       if (route === 'claude-code') return { cc: md.cc, cwd: a.dir };
       const c = await request({ t: 'creds' });
-      return c?.apiKey ? { apiKey: c.apiKey, baseUrl: md.baseUrl } : null;
+      return c?.apiKey ? { apiKey: c.apiKey, baseUrl: md.baseUrl, ...(c.workspaceId ? { workspaceId: c.workspaceId } : {}) } : null;
     },
   });
   const tools = [
@@ -196,15 +199,22 @@ async function run({ agent: a, model: md, content }) {
   // our tools, so writes go through write_file and safety.mjs for every type.
   else if (route === 'devin') agent = new DevinAgent({ ...common, devin: md.devin, cwd: a.dir });
   else {
-    assertLauncherRoute({ provider: md.provider, model: md.model, route });
+    assertLauncherRoute({ provider: md.provider, model: md.model, route, ...(md.org ? { org: md.org } : {}) });
+    // An organization account (anthropicorg.mjs): the workspace of the key each attempt was given goes on that attempt.
+    // Functions can't cross the IPC channel, so the sidecar sends the workspace as data and the fetch is built here.
+    let account = null;
     agent = new Agent({
       ...common, provider: md.provider, maxTurnExtensions: 0, baseUrl: md.baseUrl, transportSessionId: a.id ? `jarvis-agent-${a.id}` : undefined,
+      ...(md.provider === 'anthropic' && md.org ? { fetch: boundWorkspaceFetch(() => account) } : {}),
       resolveCredentials: async () => {
         const c = await request({ t: 'creds' });
         if (!c?.apiKey) throw new Error(c?.error || 'No sign-in for this model.');
+        const onRateLimit = c.slot ? (r) => send({ t: 'cool', slot: c.slot, message: '429 rate limit', status: 429, retryAfter: r.headers?.get?.('retry-after') ?? null }) : null;
+        account = c.workspaceId ? { slot: c.slot ?? null, workspaceId: c.workspaceId, baseUrl: c.baseUrl ?? md.baseUrl, onRateLimit } : null;
         return { apiKey: c.apiKey, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) };
       },
     });
+    agent._orgSlot = () => account?.slot ?? null;
   }
 
   let lastTick = 0, outOfTurns = false;
@@ -218,7 +228,11 @@ async function run({ agent: a, model: md, content }) {
       else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
       else if (e.type === 'max_turns') outOfTurns = true;
       else if (e.type === 'agent_done' && typeof e.costUsd === 'number') send({ t: 'cost', usd: e.costUsd });
-      else if (e.type === 'error') throw e.error;
+      else if (e.type === 'error') {
+        const slot = agent?._orgSlot?.();
+        if (slot) send({ t: 'cool', slot, message: String(e.error?.message ?? e.error), status: e.error?.statusCode ?? e.error?.status ?? null });
+        throw e.error;
+      }
     }
     // This turn was cancelled so the hand-in could be said (budget() above): it is said now, with whatever the user
     // said meanwhile, unless the result came in first.

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AUTH_PROVIDERS } from '@kenkaiiii/gg-core';
-import { applyEnvKeys, envName, envNamesWithValue, envTemplate, keySlots, parseEnv } from '../envkeys.mjs';
+import { applyEnvKeys, envName, envNamesWithValue, envTemplate, envValues, keySlots, parseEnv } from '../envkeys.mjs';
+import { BACKUP_KEY_SLOT, BACKUP_STORAGE_KEY, WORKSPACE_ENV, envWorkspaces } from '../anthropicorg.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-envkeys-test-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -68,6 +69,65 @@ assert.deepEqual(auth.data['kimi-code'], { accessToken: 'kc-1', refreshToken: ''
 
 assert.deepEqual(envNamesWithValue(file), ['KIMI_CODE_API_KEY']);
 assert.deepEqual(envNamesWithValue(path.join(TMP, 'none.env')), []);
+
+// The backup Anthropic account's key isn't a provider's: it comes in as an extra slot, goes to its own storage key,
+// and isn't reported as unknown. Same rules as a provider's key: unchanged, nothing written; changed, the .env wins.
+const extraSlots = [BACKUP_KEY_SLOT], workspaceNames = [WORKSPACE_ENV.primary, WORKSPACE_ENV.backup];
+fs.writeFileSync(file, 'ANTHROPIC_API_KEY=sk-ant-FAKE-1\nANTHROPIC_BACKUP_API_KEY=sk-ant-FAKE-backup\nANTHROPIC_WORKSPACE_ID=wrkspc_FAKEprimary01\n');
+auth = store();
+const rb = await applyEnvKeys({ file, auth, providers: AUTH_PROVIDERS, extraSlots });
+assert.deepEqual(rb, { applied: ['ANTHROPIC_API_KEY', 'ANTHROPIC_BACKUP_API_KEY'], unknown: [], created: false });
+assert.equal(auth.data[BACKUP_STORAGE_KEY].accessToken, 'sk-ant-FAKE-backup');
+assert.equal(auth.data[BACKUP_STORAGE_KEY].refreshToken, '');
+assert.ok(!('baseUrl' in auth.data[BACKUP_STORAGE_KEY]), 'the backup slot has no address of its own');
+assert.equal(auth.data.anthropic.accessToken, 'sk-ant-FAKE-1', 'the primary key is untouched by the backup');
+assert.ok(!JSON.stringify(rb).includes('FAKE'), 'names only, the backup key included');
+auth.writes.length = 0;
+assert.deepEqual((await applyEnvKeys({ file, auth, providers: AUTH_PROVIDERS, extraSlots })).applied, []);
+assert.deepEqual(auth.writes, [], 'an unchanged backup key is not rewritten');
+auth.data[BACKUP_STORAGE_KEY] = { accessToken: 'sk-ant-OLD' };
+assert.deepEqual((await applyEnvKeys({ file, auth, providers: AUTH_PROVIDERS, extraSlots })).applied, ['ANTHROPIC_BACKUP_API_KEY']);
+assert.equal(auth.data[BACKUP_STORAGE_KEY].accessToken, 'sk-ant-FAKE-backup', 'the .env wins for the backup too');
+
+// Without the extra slot (a caller that doesn't know the backup): reported as unknown, never stored, as before.
+auth = store();
+const ru = await applyEnvKeys({ file, auth, providers: AUTH_PROVIDERS });
+assert.deepEqual(ru, { applied: ['ANTHROPIC_API_KEY'], unknown: ['ANTHROPIC_BACKUP_API_KEY'], created: false });
+assert.equal(auth.data[BACKUP_STORAGE_KEY], undefined);
+assert.ok(!JSON.stringify(ru).includes('FAKE'));
+
+// An extra slot that names a provider's own key doesn't take it over: the provider's storage key keeps the name.
+auth = store();
+await applyEnvKeys({ file, auth, providers: AUTH_PROVIDERS, extraSlots: [{ name: 'ANTHROPIC_API_KEY', provider: 'anthropic', key: 'elsewhere' }, null, { name: 'NO_KEY_API_KEY' }] });
+assert.equal(auth.data.anthropic.accessToken, 'sk-ant-FAKE-1');
+assert.equal(auth.data.elsewhere, undefined);
+
+// The template: with no extras exactly what it always was; with them, the backup key's line, then the workspace IDs'
+// lines, still commented out (the template sets nothing), and a header line saying the file can hold them.
+assert.equal(envTemplate(slots, []), envTemplate(slots), 'existing callers get the same bytes');
+assert.doesNotMatch(envTemplate(slots), /workspace/i);
+const file2 = path.join(TMP, 'extras.env');
+auth = store();
+assert.deepEqual(await applyEnvKeys({ file: file2, auth, providers: AUTH_PROVIDERS, extraSlots, extraNames: workspaceNames }), { applied: [], unknown: [], created: true });
+const tpl2 = fs.readFileSync(file2, 'utf8');
+assert.equal(tpl2, envTemplate([...slots, BACKUP_KEY_SLOT], workspaceNames));
+assert.match(tpl2, /^# ANTHROPIC_BACKUP_API_KEY=$/m);
+assert.match(tpl2, /^# ANTHROPIC_WORKSPACE_ID=$/m);
+assert.match(tpl2, /^# ANTHROPIC_BACKUP_WORKSPACE_ID=$/m);
+assert.match(tpl2.split('\n\n')[0], /workspace IDs/, 'the header says the file can hold the workspace IDs');
+assert.ok(tpl2.indexOf('# ANTHROPIC_BACKUP_API_KEY=') < tpl2.indexOf('# ANTHROPIC_WORKSPACE_ID='), 'settings after the keys');
+assert.deepEqual([...parseEnv(tpl2)], [], 'the template with extras sets nothing either');
+assert.deepEqual(auth.writes, []);
+
+// envValues: only the names asked for, only those with a value; a key in the same file isn't returned unless asked.
+fs.writeFileSync(file2, 'ANTHROPIC_API_KEY=sk-ant-FAKE-1\nANTHROPIC_WORKSPACE_ID=wrkspc_abcdef12\nANTHROPIC_BACKUP_WORKSPACE_ID=\nOTHER=y\n');
+const vals = envValues(file2, workspaceNames);
+assert.deepEqual([...vals], [['ANTHROPIC_WORKSPACE_ID', 'wrkspc_abcdef12']]);
+assert.ok(!JSON.stringify([...vals]).includes('FAKE'), 'no key comes back when only settings are asked for');
+assert.deepEqual(envWorkspaces(vals), { workspaces: { primary: 'wrkspc_abcdef12' }, invalid: [] }, 'what anthropicorg.mjs reads it with');
+assert.deepEqual([...envValues(file2, [])], []);
+assert.deepEqual([...envValues(path.join(TMP, 'none.env'), workspaceNames)], [], 'no file: nothing');
+assert.deepEqual([...envValues(TMP, workspaceNames)], [], "a path that can't be read as a file: nothing");
 
 // Jarvis's own tools can't read the file: .env is a secret to safety.mjs.
 const { checkRead } = await import('../safety.mjs');

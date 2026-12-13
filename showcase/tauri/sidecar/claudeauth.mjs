@@ -5,6 +5,7 @@ import { claudeCodeBinaryPath, claudeCodeEnv, ensureClaudeCodeBinary, resolveCla
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, linkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { claudeCodeAccountEnv, stripWorkspaceHeader } from './anthropicorg.mjs';
 import { DATA_DIR } from './datadir.mjs';
 
 export const SIGNIN_DIR = path.join(DATA_DIR, 'signin');
@@ -90,7 +91,21 @@ export function jarvisClaudeOpts(opts = {}) {
 
 /** The environment for Jarvis's Claude Code child: gg-core strips provider overrides, then points at Jarvis's config. */
 export function jarvisClaudeEnv(base) {
-  return claudeCodeEnv({ home: CLAUDE_CODE_HOME }, base);
+  const env = claudeCodeEnv({ home: CLAUDE_CODE_HOME }, base);
+  // Strip only a stray anthropic-workspace-id line from inherited ANTHROPIC_CUSTOM_HEADERS, keeping other headers intact.
+  const kept = stripWorkspaceHeader(env.ANTHROPIC_CUSTOM_HEADERS);
+  if (kept) env.ANTHROPIC_CUSTOM_HEADERS = kept; else delete env.ANTHROPIC_CUSTOM_HEADERS;
+  return env;
+}
+
+/** The same environment for a run billed to one of Jarvis's Anthropic accounts ({ key, workspaceId, baseUrl? }): the
+ *  account's key and, for an organization key, its workspace header (claudeCodeAccountEnv), still on Jarvis's config
+ *  folder. Only for a run that is meant to be paid for by that account; the sign-in route uses jarvisClaudeEnv. Throws
+ *  when the account has no key. */
+export function jarvisClaudeAccountEnv(account, base) {
+  const env = jarvisClaudeEnv(base);
+  delete env.ANTHROPIC_CUSTOM_HEADERS;
+  return claudeCodeAccountEnv(env, account);
 }
 
 export function resolveJarvisClaudeBinary() {

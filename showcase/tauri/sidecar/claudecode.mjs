@@ -7,6 +7,7 @@ import { environmentSecrets, redactValue, resolveToolSchema } from '@kenkaiiii/g
 import { recordClaudeCodeRateLimit } from '@kenkaiiii/gg-core';
 import { ZodError, prettifyError } from 'zod';
 import crypto from 'node:crypto';
+import { stripWorkspaceHeader } from './anthropicorg.mjs';
 import { buildRollingState, renderRollingState } from './rolling.mjs';
 
 export const MCP_SERVER = 'gg';
@@ -187,7 +188,12 @@ class SdkMessageMapper {
     }
   }
   #system(m) {
-    if (m.subtype === 'init' && typeof m.session_id === 'string') this.o.onSessionId?.(m.session_id);
+    if (m.subtype === 'init') {
+      if (typeof m.session_id === 'string') this.o.onSessionId?.(m.session_id);
+      // Which credential Claude Code really used ('ANTHROPIC_API_KEY' on an account's key, 'none' on the sign-in) and
+      // the model, never the credential itself: for the logs. A callback that throws (or rejects) never breaks the run.
+      try { this.o.onInit?.({ apiKeySource: m.apiKeySource ?? null, model: m.model ?? null })?.catch?.(() => {}); } catch {}
+    }
     else if (m.subtype === 'status' && m.status === 'requesting') this.#startedAt ??= Date.now();
     else if (m.subtype === 'api_retry') {
       const reason = m.error_status === 429 ? 'rate_limit' : m.error_status === 529 ? 'overloaded' : 'provider_error';
@@ -447,10 +453,14 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'K
 // Refused outright (review fix, 29 Nov): an allow rule in the user's or a trusted project's settings decides before
 // canUseTool is asked. Both levels: the tools that set work going after the run.
 const LATER_TOOLS = ['CronCreate', 'CronDelete', 'RemoteTrigger', 'ScheduleWakeup'];
+// Strip credentials from Jarvis's environment; for ANTHROPIC_CUSTOM_HEADERS drop only a stray anthropic-workspace-id line.
 const NOT_PASSED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CONFIG_DIR'];
+// Own Claude Code runs only on the user's own Claude sign-in (Decision D1): never inject an org key or org workspace.
 export function ownSdkOptions({ access, cwd, model, append = '', trusted = false, guard = [], bridge, executable, abortController, stderr, resume }) {
   const env = { ...process.env };
   for (const k of NOT_PASSED) delete env[k];
+  const kept = stripWorkspaceHeader(env.ANTHROPIC_CUSTOM_HEADERS);
+  if (kept) env.ANTHROPIC_CUSTOM_HEADERS = kept; else delete env.ANTHROPIC_CUSTOM_HEADERS;
   const full = access === 'full';
   return {
     cwd,
@@ -580,7 +590,7 @@ async function* claudeCodeLoop(messages, o) {
       channel.push({ kind: 'error', error });
     }
   };
-  const mapper = new SdkMessageMapper({ messages, takeResult: (id) => run.bridge.takeResult(id), onSessionId: o.onSessionId, onRateLimit: o.onRateLimit });
+  const mapper = new SdkMessageMapper({ messages, takeResult: (id) => run.bridge.takeResult(id), onSessionId: o.onSessionId, onRateLimit: o.onRateLimit, onInit: o.onInit });
   void begin(o.keepWarm ? takeSpare(o, o.resume) : null);
 
   let killTimer;
@@ -753,7 +763,9 @@ export function resumeId(state, messages) {
 /**
  * prompt(content) → AgentStream, getMessages(), setSignal(), steer(msg), running, setUltracode(on). Options: model, system, priorMessages, tools, maxTurns,
  * thinking, signal, transformContext, executable, cwd, env, resume ({ sessionId, count, anchor } or null),
- * onResume(state), onRateLimit, query (test seam).
+ * onResume(state), onRateLimit, onInit({ apiKeySource, model }) (at each turn's init: which credential Claude Code
+ * used, never its value), own ({ access, trusted, guard, authEnv? }: Claude Code's own tools, ownSdkOptions),
+ * query (test seam).
  */
 export class ClaudeCodeAgent {
   #running = false;

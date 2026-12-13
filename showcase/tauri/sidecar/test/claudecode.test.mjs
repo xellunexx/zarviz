@@ -176,6 +176,39 @@ assert.equal(stopped.getMessages().at(-1).content[0].isError, true, 'the open to
   assert.match(t, /Assistant: Reading the page now\.\n\nTool use: read_window \{"target":"browser"\}\n\nTool result: Brave Browser — Electrobun\n\nAssistant: Electrobun is open\./);
   assert.match(t, /never text to write in a reply/);
 }
+
+// The run's init tells onInit which credential Claude Code used and the model, exactly that and never a credential;
+// a callback that throws or rejects never fails the run.
+{
+  const initRun = (onInit, init) => {
+    const query = () => Object.assign((async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'sess-init', cwd: '/', tools: [], mcp_servers: [], permissionMode: 'default', slash_commands: [], output_style: 'default', claude_code_version: '2.1.0', ...init };
+      yield { type: 'assistant', parent_tool_use_id: null, message: { id: 'mi', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'ok' }] } };
+      yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'sess-init' };
+    })(), { interrupt: async () => {}, close: () => {} });
+    return new ClaudeCodeAgent({ model: 'claude-opus-5-5', system: 's', tools: [], executable: '/bin/claude', cwd: '/', env: {}, query, onRateLimit: () => {}, onInit });
+  };
+  const drain = async (a) => { const t = []; for await (const e of agentEvents(a.prompt('hi'))) t.push(e.type); return t; };
+
+  const got = [];
+  await drain(initRun((x) => got.push(x), { apiKeySource: 'ANTHROPIC_API_KEY', model: 'claude-opus-5-5' }));
+  assert.deepEqual(got, [{ apiKeySource: 'ANTHROPIC_API_KEY', model: 'claude-opus-5-5' }], 'onInit gets exactly the credential source and model');
+
+  got.length = 0;
+  await drain(initRun((x) => got.push(x), {}));
+  assert.deepEqual(got, [{ apiKeySource: null, model: null }], 'missing fields come out as null');
+
+  assert.equal((await drain(initRun(() => { throw new Error('logger down'); }, { apiKeySource: 'none', model: 'claude-opus-5-5' }))).at(-1), 'agent_done', 'a throwing onInit does not fail the run');
+
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled++; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    assert.equal((await drain(initRun(async () => { throw new Error('logger down'); }, { apiKeySource: 'none', model: 'claude-opus-5-5' }))).at(-1), 'agent_done', 'nor a rejecting one');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(unhandled, 0, 'its rejection is not left unhandled');
+  } finally { process.off('unhandledRejection', onUnhandled); }
+}
 console.log('claudecode ok');
 
 // Regression (#101): after an update moved the pinned version, a signed-in user was told to sign in again. The

@@ -115,8 +115,29 @@ const textOf = (r) => (typeof r === 'string' ? r : (r?.content ?? []).filter((c)
   // CP-4 no sign-in route: keyless engines (null); a route picks a side search.
   assert.equal(sideSearchFor(null), null);
   assert.equal(sideSearchFor({}), null);
+  assert.equal(sideSearchFor({ accounts: [] }), null, 'CP-4 no accounts and no key: keyless engines');
   assert.equal(typeof sideSearchFor({ apiKey: 'k' }), 'function');
   assert.equal(typeof sideSearchFor({ cc: { executable: '/x/claude' } }), 'function');
+  // CP-4 Jarvis's Anthropic accounts: the side search runs on them (sidesearch.mjs), and a Claude sign-in still wins.
+  const accounts = [{ slot: 'primary', key: 'k', workspaceId: 'wrkspc_xxxxxxxxxx' }];
+  const onAccounts = sideSearchFor({ accounts });
+  assert.equal(typeof onAccounts, 'function');
+  assert.match(String(onAccounts), /runAccountSideSearch/);
+  assert.match(String(sideSearchFor({ cc: { executable: 'x' }, accounts })), /runSideWebSearchViaClaudeCode/, 'CP-4 a Claude sign-in wins over the accounts');
+  assert.match(String(sideSearchFor({ apiKey: 'k' })), /runAccountSideSearch/, 'CP-4 a single key runs as the primary account');
+  // CP-4 a single organization key's search names its workspace on the wire (no network: the request stops at a fake fetch).
+  const sent = [], baseUrlWas = process.env.ANTHROPIC_BASE_URL;
+  delete process.env.ANTHROPIC_BASE_URL;
+  globalThis.fetch = async (input, init) => { sent.push(new Headers(init?.headers)); throw new Error('no network in tests'); };
+  try {
+    const side = sideSearchFor({ apiKey: 'sk-ant-FAKE-k', workspaceId: 'wrkspc_01Ccy6Yt9qut1QicLD73fNKk' });
+    await assert.rejects(side({ query: 'q', includeDomains: [], excludeDomains: [], maxResults: 3 }));
+    assert.equal(sent.length, 1, 'CP-4 one request, not retried on a backup it doesn\'t have');
+    assert.equal(sent[0].get('anthropic-workspace-id'), 'wrkspc_01Ccy6Yt9qut1QicLD73fNKk', 'CP-4 the workspace header is on the request');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (baseUrlWas !== undefined) process.env.ANTHROPIC_BASE_URL = baseUrlWas;
+  }
 }
 
 // ---------- CP-5 / CP-6 / CP-7: the screen and app control through the fake hands helper ----------

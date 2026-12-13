@@ -8,7 +8,8 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
+import { createWebFetchTool, createWebSearchTool, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
+import { runAccountSideSearch } from './sidesearch.mjs';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, OP_SELF_EXEC_RO, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isJarvisSourcePath, isRiskyClick, isSafetyPolicyPath, isYes, riskyKind } from './safety.mjs';
@@ -289,11 +290,15 @@ export const copyText = (text, askShell) => (LINUX ? askShell({ type: 'clipboard
 
 // askShell: Linux asks the app itself for screenshots and copying ({type:'screenshot'|'clipboard', …} → its answer).
 /** GG Coder's side search for the sign-in in use, so a search's result pages never fill the main model's context: Claude
- *  Code's WebSearch on a Claude sign-in ({ cc, cwd }), Anthropic's server search on an Anthropic key ({ apiKey, baseUrl }),
- *  else null, and web_search uses its keyless engines (DuckDuckGo, Brave, Bing, Google). */
+ *  Code's WebSearch on a Claude sign-in ({ cc, cwd }; it wins when the route has accounts too), else Anthropic's server
+ *  search on Jarvis's Anthropic accounts (sidesearch.mjs): { accounts, onCool? } tries them in order, each with its own
+ *  workspace, and the next takes over when one is out of credit or at its limit (onCool hears which, to rest it); a
+ *  single key ({ apiKey, workspaceId?, baseUrl?, onCool? }) runs as the primary account. Else null, and web_search uses
+ *  its keyless engines (DuckDuckGo, Brave, Bing, Google). */
 export function sideSearchFor(route) {
   if (route?.cc?.executable) return (req) => runSideWebSearchViaClaudeCode(req, { executable: route.cc.executable, env: route.cc.env ?? {}, cwd: route.cwd ?? HOME });
-  if (route?.apiKey) return (req) => runSideWebSearch(req, { apiKey: route.apiKey, ...(route.baseUrl ? { baseUrl: route.baseUrl } : {}) });
+  if (route?.accounts?.length) return (req) => runAccountSideSearch(req, { accounts: route.accounts, ...(route.onCool ? { onCool: route.onCool } : {}) });
+  if (route?.apiKey) return (req) => runAccountSideSearch(req, { accounts: [{ slot: 'primary', key: route.apiKey, workspaceId: route.workspaceId ?? null, ...(route.baseUrl ? { baseUrl: route.baseUrl } : {}) }], ...(route.onCool ? { onCool: route.onCool } : {}) });
   return null;
 }
 // Every request and redirect hop of web_fetch goes through safety.mjs, by name and by the addresses it resolves to.

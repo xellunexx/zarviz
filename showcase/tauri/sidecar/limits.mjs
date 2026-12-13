@@ -30,16 +30,44 @@ function textOf(err) {
 
 const UNIT = (u) => (/^h/i.test(u) ? HOUR : /^m(?!s|illi)/i.test(u) ? MIN : /^(ms|milli)/i.test(u) ? 1 : 1000);
 
-/** When the platform says it resets (epoch ms), or null: a retry-after header, "try again in 20 minutes", "resets 3pm". */
+// The errors in the chain, outermost first, as far as textOf reads it (four deep).
+function chainOf(err) {
+  const out = [];
+  for (let e = err, n = 0; e != null && typeof e === 'object' && n < 4; e = e.cause, n++) out.push(e);
+  return out;
+}
+// One error's retry-after: on its headers (a fetch Headers or a plain object), its response's, or its own field.
+function retryAfterOf(e) {
+  const h = e?.headers ?? e?.response?.headers;
+  return (typeof h?.get === 'function' ? h.get('retry-after') : h?.['retry-after']) ?? e?.retryAfter;
+}
+// A retry-after as epoch ms: seconds to wait, or an HTTP date; null when it's neither.
+function fromRetryAfter(ra, now) {
+  if (ra == null || ra === '') return null;
+  const n = Number(ra);
+  if (Number.isFinite(n)) return now + n * 1000;
+  const d = Date.parse(String(ra));
+  return Number.isFinite(d) ? d : null;
+}
+// A reset time given as a field (gg-ai's ProviderError.resetsAt, Claude Code's rate_limit_info.resetsAt) as epoch ms.
+// Those are unix seconds, but a number this size can't be ms of any real date (1e12 ms is 2001), so ms are taken too.
+function epochMs(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? (n < 1e12 ? n * 1000 : n) : null;
+}
+// Kept sane: a cool-down of at least 30 s (so the next request doesn't hit the same wall) and at most a day.
+const keep = (at, now) => Math.min(now + 24 * HOUR, Math.max(now + 30_000, at));
+
+/**
+ * When the platform says it resets (epoch ms), or null: a retry-after header, "try again in 20 minutes", "resets 3pm",
+ * a resetsAt field. In that order: the failed request's own retry-after, then the words, then what the errors it wraps
+ * carry. gg-ai wraps the Anthropic SDK's error, which holds the response headers, in its own ProviderError, so for an
+ * Anthropic 429 the retry-after is on the cause (and a usage stop's reset is on the wrapper, as resetsAt); a
+ * retry-after (the platform's "wait this long") comes before a resetsAt (when a whole usage window ends).
+ */
 export function resetAt(err, text, now = Date.now()) {
-  const h = err?.headers ?? err?.response?.headers;
-  const ra = (typeof h?.get === 'function' ? h.get('retry-after') : h?.['retry-after']) ?? err?.retryAfter;
-  if (ra != null && ra !== '') {
-    const n = Number(ra);
-    if (Number.isFinite(n)) return now + n * 1000;
-    const d = Date.parse(String(ra));
-    if (Number.isFinite(d)) return d;
-  }
+  const own = fromRetryAfter(retryAfterOf(err), now);
+  if (own != null) return own;
   let m = /try again in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b/i.exec(text);
   if (m) return now + Number(m[1]) * UNIT(m[2]);
   m = /retry[- ]after[:=\s]+(\d+)/i.exec(text);
@@ -57,6 +85,9 @@ export function resetAt(err, text, now = Date.now()) {
       return d.getTime();
     }
   }
+  const chain = chainOf(err);
+  for (const e of chain.slice(1)) { const at = fromRetryAfter(retryAfterOf(e), now); if (at != null) return at; }
+  for (const e of chain) { const at = epochMs(e.resetsAt); if (at != null) return at; }
   return null;
 }
 
@@ -71,7 +102,7 @@ export function limitFrom(err, now = Date.now()) {
   const kind = CREDIT.test(text) ? 'credit' : LIMIT.test(text) ? 'limit' : BUSY.test(text) ? 'busy' : AUTH.test(text) ? 'auth' : MISSING.test(text) ? 'missing' : DOWN.test(text) ? 'down' : null;
   if (!kind) return null;
   const at = resetAt(err, text, now) ?? now + COOLDOWN[kind];
-  return { kind, until: Math.min(now + 24 * HOUR, Math.max(now + 30_000, at)) };
+  return { kind, until: keep(at, now) };
 }
 
 /** Why, in a few words, for telling the user (and the model taking over). */
@@ -98,6 +129,34 @@ export function planOutSwitch({ dual, route, accountId, hasKey, err }) {
   const out = /usage limit reached/i.test(msg) || err.statusCode === 402
     || (err.statusCode === 403 && /ChatGPT plan use isn't available/i.test(msg));
   return out ? { oauthKey: dual.oauthKey, resetsAt: err.resetsAt } : null;
+}
+
+const HARD_STOP = /usage limit reached|hit your (?:[\w-]+\s+)?limit/i;
+/**
+ * Jarvis's Anthropic credentials, in the order a request tries them: the Claude sign-in (the subscription Claude Code
+ * runs on), then the primary organization account, then the backup (anthropicorg.mjs). When a request fails, this says
+ * whether the credential that served it should cool down so the next one takes over: → { source, kind, until } to mark
+ * (createLimits, keyed by source; until: epoch ms, kept between 30 s and a day), or null to handle the error as usual.
+ * - 'signin': only a hard usage stop counts (Claude Code's rate-limit info says rejected, or the error says the usage
+ *   limit is reached). A plain 429 doesn't: it may be a short rate limit and must not move anyone onto a billed key
+ *   (the same rule as planOutSwitch). It cools until the subscription resets, when that's known.
+ * - 'primary' / 'backup': both are billed keys, so out of credit or at the rate limit moves on (anthropicorg.mjs's
+ *   ACCOUNT_FAILOVER_KINDS). A key Anthropic refuses, a missing model, an overloaded or unreachable API is the same on
+ *   the other account, so those stay with the usual handling.
+ * Any other source isn't one of these credentials: null.
+ * rateLimit: Claude Code's latest rate_limit_info for the sign-in ({ status, resetsAt: unix seconds }), if any.
+ */
+export function accountSwitch({ source, err, rateLimit = null, now = Date.now() } = {}) {
+  if (source === 'signin') {
+    if (rateLimit?.status !== 'rejected' && !HARD_STOP.test(textOf(err))) return null;
+    const at = epochMs(rateLimit?.resetsAt) ?? limitFrom(err, now)?.until ?? now + COOLDOWN.limit;
+    return { source, kind: 'limit', until: keep(at, now) };
+  }
+  if (source === 'primary' || source === 'backup') {
+    const lim = limitFrom(err, now);
+    return lim && isQuota(lim.kind) ? { source, kind: lim.kind, until: lim.until } : null;
+  }
+  return null;
 }
 
 /** The platforms (key: the provider) and single models (key: 'provider:model') that can't be used now, until when. */

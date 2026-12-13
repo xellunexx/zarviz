@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { trustedByClaudeCode } from './claudecode.mjs';
+import { ACCOUNT_SLOTS, normWorkspaceId } from './anthropicorg.mjs';
 import { askedLine, exactWords, userWordsBlock, withWords } from './quote.mjs';
 import { READ_ONLY_REASON, checkProjectFolder, namedReadOnly } from './safety.mjs';
 import { jarvisRoot } from './store.mjs';
@@ -39,14 +40,22 @@ export const SCREEN_TOOLS = ['take_screenshot', 'list_windows', 'read_window', '
 /** The tools an agent of this type gets, from the full set createTools made. */
 export const toolsFor = (type, all) => all.filter((t) => (TYPE_TOOLS[type] ?? []).includes(t.name) && (type === 'operator' || !SCREEN_TOOLS.includes(t.name)));
 
-/** Hard guardrail: metered Anthropic API (`provider === 'anthropic'` with `route === 'api'` or unset) is forbidden
- *  in every agent launcher path. Claude may only run via signed-in Claude Code desktop/CLI sessions (`claude-code` /
- *  `claude-own` / `claude-cli`). Throws if violated. */
+/** Whether md names the organization account a metered run bills (anthropicorg.mjs): { org: { slot, workspaceId } },
+ *  its slot one of the two accounts and its workspace a real workspace ID. Names only, never the key: the worker checks
+ *  it again with the same md. */
+export const orgAccountOf = (md) => {
+  const org = md?.org;
+  return org && ACCOUNT_SLOTS.includes(org.slot) && normWorkspaceId(org.workspaceId) ? { slot: org.slot, workspaceId: normWorkspaceId(org.workspaceId) } : null;
+};
+/** Hard guardrail: metered Anthropic API (`provider === 'anthropic'` with `route === 'api'` or unset) is allowed in an
+ *  agent launcher path only through an organization account set up on the Model page (an API key and the workspace it
+ *  bills: md.org); a bare API key is still refused. Otherwise Claude runs only via signed-in Claude Code desktop/CLI
+ *  sessions (`claude-code` / `claude-own` / `claude-cli`). Throws if violated. */
 export function assertLauncherRoute(md) {
   const provider = String(md?.provider ?? '').trim().toLowerCase();
   const route = String(md?.route ?? 'api').trim().toLowerCase();
-  if (provider === 'anthropic' && (!route || route === 'api')) {
-    throw new Error('Metered Anthropic API (provider=anthropic, route=api) is forbidden in agent launcher paths. Use a signed-in Claude Code session or a non-metered CLI lane (Devin / Gemini agy).');
+  if (provider === 'anthropic' && (!route || route === 'api') && !orgAccountOf(md)) {
+    throw new Error('Metered Anthropic API (provider=anthropic, route=api) is forbidden in agent launcher paths without an organization account (an API key and its workspace ID on the Model page). Use a signed-in Claude Code session, an organization account, or a non-metered CLI lane (Devin / Gemini agy).');
   }
   return md;
 }
@@ -521,7 +530,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     // Its budget, as the settings say now; a saved value that can't be used is logged and the default stands in.
     const budget = agentBudget(config.agentLimits?.());
     if (budget.ignored.length) log('agent_limits', { ignored: budget.ignored, using: { turns: budget.turns, minutes: budget.minutes } });
-    Object.assign(a, { state: 'working', told: true, started: now(), workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, ask: null, model: { provider: md.provider, model: md.model, route: md.route }, budget: { turns: budget.turns, minutes: budget.minutes }, left: null });
+    Object.assign(a, { state: 'working', told: true, started: now(), workMs: 0, workFrom: now(), turns: 0, tokens: { in: 0, out: 0 }, ask: null, model: { provider: md.provider, model: md.model, route: md.route, ...(orgAccountOf(md) ? { org: orgAccountOf(md) } : {}) }, budget: { turns: budget.turns, minutes: budget.minutes }, left: null });
     const images = [], given = [];
     for (const item of (Array.isArray(inputs) ? inputs : []).slice(0, 10)) {
       if (item === 'snap') {
@@ -566,8 +575,8 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
   const ACCESS = { edit: 'Edit files (no commands)', full: "Full access (commands aren't limited to the folder)" };
   async function claudeCodeReady() {
     const c = await config.claudeCode?.();
-    if (!c?.loggedIn) throw new Error(`Claude Code isn't installed or signed in on this computer. Tell ${userName}: install Claude Code and sign in to it (claude auth login in a terminal), then ask again.`);
-    return c;
+    if (c?.loggedIn) return c;
+    throw new Error(`Claude Code isn't installed or signed in on this computer. Tell ${userName}: install Claude Code and sign in to it (claude auth login in a terminal), then ask again.`);
   }
   async function askClaudeCode({ title, brief, folder, access = 'edit', modelName, cont, returns, scheduled }) {
     if (scheduled) throw new Error(`A Claude Code run can't be scheduled: each one needs ${userName}'s yes when it starts.`);
@@ -719,8 +728,15 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       tell('ask', a); saveState(a);
     } else if (m.t === 'ask_cancel') { if (a.ask?.id === m.id) resume(a); }
     else if (m.t === 'creds') {
-      Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId }), (e) => ({ error: String(e?.message ?? e) }))
+      // An organization account's workspace, slot and baseUrl go with its key (data only: the worker builds the fetch that sends it).
+      Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId, ...(c?.workspaceId ? { workspaceId: c.workspaceId } : {}), ...(c?.slot ? { slot: c.slot } : {}), ...(c?.baseUrl ? { baseUrl: c.baseUrl } : {}) }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
+    } else if (m.t === 'cool' && m.slot) {
+      const err = Object.assign(new Error(String(m.message ?? '')), {
+        ...(m.status != null ? { status: m.status, statusCode: m.status } : {}),
+        ...(m.retryAfter ? { headers: { 'retry-after': m.retryAfter } } : {}),
+      });
+      config.coolAccount?.(m.slot, err);
     } else if (m.t === 'finish') a.result = m.result;
     else if (m.t === 'cost' && typeof m.usd === 'number') a.costUsd = (a.costUsd ?? 0) + m.usd;
     // The worker says its agent is out of turns and is getting its last one, to hand in.

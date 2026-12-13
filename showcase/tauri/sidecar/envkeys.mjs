@@ -3,7 +3,9 @@
 // 401, so a key saved once on the Model page could be gone after the next run of either app. At launch and whenever
 // sign-ins are checked, a key in the .env that's missing from the store, or different, is written back; the .env wins.
 // The names come from the providers themselves (<storage key>_API_KEY: ANTHROPIC_API_KEY, OPENAI_API_KEY,
-// KIMI_CODE_API_KEY...), so a new provider needs no change here. Values are never logged, and Jarvis's own tools can't
+// KIMI_CODE_API_KEY...), so a new provider needs no change here. A key no provider declares (the backup Anthropic
+// account's ANTHROPIC_BACKUP_API_KEY) comes in as an extra slot from the caller, and settings that aren't keys (the
+// Anthropic workspace IDs) are read by name with envValues(). Values are never logged, and Jarvis's own tools can't
 // read the file (safety.mjs keeps .env files as secrets).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -32,23 +34,34 @@ export function parseEnv(text) {
   return out;
 }
 
-export function envTemplate(slots) {
+/** A new .env: every key slot, then every extra name (settings that aren't keys, such as ANTHROPIC_WORKSPACE_ID), each
+ *  commented out. With no extra names the text is what it always was, so nothing that compares against it changes. */
+export function envTemplate(slots, extraNames = []) {
+  const extras = [...(extraNames ?? [])];
   return [
     '# Jarvis API keys. Put a key after its = and remove the # in front of the line.',
     '# Jarvis reads this file when it starts and whenever it checks its sign-ins, and puts back any key that went',
     '# missing. A key here wins over one saved on the Model page. Keep this file to yourself: never commit or share it.',
+    ...(extras.length ? ["# It can also hold settings that aren't keys, such as the Anthropic workspace IDs (wrkspc_...)."] : []),
     '',
     ...slots.map((s) => `# ${s.name}=`),
+    ...extras.map((n) => `# ${n}=`),
     '',
   ].join('\n');
 }
 
 /** Applies the .env to the key store: { applied: [names], unknown: [names], created } (names only, never values).
- *  auth: gg-core's AuthStorage (getCredentials, setCredentials). With no file there, a template is written. */
-export async function applyEnvKeys({ file, auth, providers, template = true }) {
-  const slots = keySlots(providers);
+ *  auth: gg-core's AuthStorage (getCredentials, setCredentials). With no file there, a template is written.
+ *  extraSlots: keys no provider declares, in keySlots' shape ({ name, provider, key, baseUrl? }); a name that matches
+ *  one is applied exactly like a provider's key and is never reported as unknown. extraNames: settings that aren't
+ *  keys, only listed in a new template (read them with envValues). */
+export async function applyEnvKeys({ file, auth, providers, extraSlots = [], extraNames = [], template = true }) {
+  // One slot per name, the provider's own first: if gg-core ever declares a name a caller also passes, the provider's
+  // storage key keeps it.
+  const slots = [...keySlots(providers), ...(extraSlots ?? []).filter((s) => s?.name && s?.key)]
+    .filter((s, i, all) => all.findIndex((t) => t.name === s.name) === i);
   if (!existsSync(file)) {
-    if (template) { try { writeFileSync(file, envTemplate(slots), { flag: 'wx', mode: 0o600 }); return { applied: [], unknown: [], created: true }; } catch {} }
+    if (template) { try { writeFileSync(file, envTemplate(slots, extraNames), { flag: 'wx', mode: 0o600 }); return { applied: [], unknown: [], created: true }; } catch {} }
     return { applied: [], unknown: [], created: false };
   }
   const vars = parseEnv(readFileSync(file, 'utf8')), byName = new Map(slots.map((s) => [s.name, s]));
@@ -69,4 +82,15 @@ export async function applyEnvKeys({ file, auth, providers, template = true }) {
  *  kept in the .env comes back). */
 export function envNamesWithValue(file) {
   try { return [...parseEnv(readFileSync(file, 'utf8'))].filter(([, v]) => v).map(([k]) => k); } catch { return []; }
+}
+
+/** The values of the named settings the .env fills in (ANTHROPIC_WORKSPACE_ID...): a Map of name → value, only those
+ *  asked for and only those with a value. No file, or one that can't be read: an empty Map. Nothing is logged, so a key
+ *  asked for by mistake doesn't end up in a log; the caller decides what's safe to show. */
+export function envValues(file, names) {
+  let vars;
+  try { vars = parseEnv(readFileSync(file, 'utf8')); } catch { return new Map(); }
+  const out = new Map();
+  for (const n of names ?? []) { const v = vars.get(n); if (v) out.set(n, v); }
+  return out;
 }

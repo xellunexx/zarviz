@@ -39,6 +39,9 @@ const AREAS = {
     unknown: () => 'Something went wrong (E20). Ask me again.',
     known: [
       ['E21', /Claude Code is updating/i, () => 'Claude Code is updating. Ask me again in a minute.'],
+      // An Anthropic organization key with no workspace (400 "not scoped to a workspace") or one from another
+      // organization (404 "Workspace not found"): the fix is the workspace ID on the Model page, not signing in again.
+      ['E2B', /not scoped to a workspace|anthropic-workspace-id|workspace not found/i, () => "Check this Anthropic key's workspace ID on the Model page.", false, 'model'],
       ['E22', /not logged in|NotLoggedIn|\b401\b|unauthori[sz]ed|invalid_grant|token refresh failed|authentication_error|(?:invalid|incorrect).{0,6}api.?key/i, (c) => `My ${c.who} login stopped working. Sign in again.`, false, 'model'],
       ['E23', /insufficient_quota|credit balance|billing|payment required|\b402\b/i, () => 'This account is out of credit. Top up or switch model.', false, 'model'],
       ['E24', /usage.?limit|quota|rate.?limit|\b429\b|too many requests/i, () => "I've hit this model's usage limit. Pick another model.", false, 'model'],

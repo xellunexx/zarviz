@@ -183,6 +183,8 @@
     if (s < 86400) return `${Math.round(s / 3600)}h`;
     return new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
   };
+  // A time of day, written as the panel's other "until" lines write it ("3:40 PM").
+  const hhmm = (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)');
   const tokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
   // Why pick each voice model: a line under the choice, and more in its tooltip with the cost.
@@ -627,16 +629,22 @@
   // ---------------------------------------------------------------- Settings
   // A masked key field that opens in place. id: a provider, or a voice service ('fish', 'gemini'). kinds: the kinds of key it takes
   // (Kimi and Xiaomi: a plan key or a pay-per-token key), picked above the field; onsave gets the kind's id.
-  // extra: a second, plain field saved with the key ({ placeholder, aria }: Microsoft's region).
-  function keyForm(id, label, onsave, kinds = null, extra = null) {
+  // extra: a second, plain field saved with the key ({ placeholder, aria }: Microsoft's region; an Anthropic account's
+  // workspace, which also has optional: it may be left empty, value: what it starts with, max: its longest).
+  // keepKey: a key is saved already, so the key field may stay empty once the extra field has changed (onsave gets '').
+  function keyForm(id, label, onsave, kinds = null, extra = null, { keepKey = false } = {}) {
     const kind = kinds?.find((x) => x.id === ui.kind[id]) ?? kinds?.[0];
     const name = kind?.label ?? label;
     const input = el('input', { type: 'password', id: `key-${id}`, autocomplete: 'off', spellcheck: false, placeholder: `${name} key`, 'aria-label': `${name} API key`, maxLength: 1000 });
-    const more = extra ? el('input', { type: 'text', id: `key-${id}-extra`, autocomplete: 'off', spellcheck: false, placeholder: extra.placeholder, 'aria-label': extra.aria, maxLength: 60 }) : null;
+    const more = extra ? el('input', { type: 'text', id: `key-${id}-extra`, autocomplete: 'off', spellcheck: false, placeholder: extra.placeholder, 'aria-label': extra.aria, maxLength: extra.max ?? 60, value: extra.value ?? null }) : null;
+    let closed = false;
     const save = () => {
+      if (closed) return;
       const v = input.value.trim(), x = more?.value.trim() ?? null;
-      if (!v) return input.focus();
-      if (more && !x) return more.focus();
+      // No key: refused, unless the saved one may stay and the extra field says something new.
+      if (!v && !(keepKey && more && x !== (extra.value ?? ''))) return input.focus();
+      if (more && !x && !extra.optional) return more.focus();
+      closed = true;
       onsave(v, kind?.id, x); input.value = ''; if (more) more.value = ''; closeKey();
     };
     more?.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') { e.stopPropagation(); closeKey(); } });
@@ -657,6 +665,47 @@
   // A connected account's key: replace it (saving under the same kind overwrites it), or add one next to a sign-in.
   const changeKey = (p) => link(ui.key === p.id ? 'Cancel' : p.keySaved ? 'Change key' : 'Add key', () => toggleKey(p.id),
     { k: `addkey:${p.id}`, aria: `${p.keySaved ? 'Change the' : 'Add a'} ${p.label} API key` });
+
+  // Anthropic accounts on API keys, sent as org on the Anthropic entry by a sidecar that has them (an older one sends
+  // none, and the row stays as it was). An organization key (one not scoped to a workspace) must name the workspace it
+  // bills on every request, so each account is a key and a workspace: the main one, on the Anthropic row, and a backup
+  // that requests move to while the main one is out of credit or at its limit. The backup has a row of its own, so
+  // removing it dissolves only that row.
+  const BACKUP = 'anthropic-backup';
+  const orgOf = (p) => (p.id === 'anthropic' && p.org ? p.org : null);
+  // Under an account's name: whether requests use it now, the workspace it bills (an ID, not a secret; "(from .env)"
+  // when the .env sets it) and until when it's paused at its limit; then how the last check of key and workspace went,
+  // in red when it failed. a: { workspaceId, source, check }; cooled: when its pause ends (epoch ms) or null; idle: the
+  // line when there's nothing else to say.
+  function orgLines(a, cooled, inUse, idle = null) {
+    const line = [inUse ? 'In use' : null, a?.workspaceId ? `Workspace ${a.workspaceId}${a.source === 'env' ? ' (from .env)' : ''}` : null,
+      typeof cooled === 'number' && cooled > Date.now() ? `Paused until ${hhmm(cooled)}` : null].filter(Boolean).join(' · ') || idle;
+    // One line each, cut with an ellipsis in a narrow panel: the whole text on hover (a workspace ID is ~31 characters).
+    return [line ? el('small', { textContent: line, title: line }) : null,
+      a?.check?.text ? el('small', { className: a.check.ok ? '' : 'late', textContent: a.check.text, title: a.check.text }) : null];
+  }
+  // An account's key form: the key and the workspace, saved together. The workspace starts as the saved one and may be
+  // left empty (a key scoped to one workspace needs none); with a key saved, the key may stay empty to change only the
+  // workspace, and the sidecar keeps the saved key for ''.
+  const orgKeyForm = (id, label, slot, a, keySaved, field) => keyForm(id, label, (key, kind, workspaceId) => send({ type: 'panel_orgkey', slot, key, workspaceId }), null,
+    { ...field, optional: true, value: a?.savedWorkspaceId !== undefined ? (a.savedWorkspaceId ?? '') : (a?.source === 'env' ? '' : (a?.workspaceId ?? '')), max: 80 }, { keepKey: !!keySaved });
+  // The Anthropic row's name, with the main account's lines under it.
+  const primaryName = (p, name) => {
+    const o = orgOf(p);
+    return o ? el('span', {}, name, ...orgLines(o, o.cooled?.primary, o.active === 'primary')) : name;
+  };
+  function backupRow(o) {
+    const b = o.backup ?? {}, open = ui.key === BACKUP;
+    return el('li', { className: `acct${open ? ' open' : ''}` },
+      el('div', { className: 'setting' },
+        el('span', {}, el('span', { className: 'acct-name' }, 'Anthropic backup'),
+          ...orgLines(b, o.cooled?.backup, o.active === 'backup', b.keySaved ? null : 'Used when the main key runs out of credit or hits its limit.')),
+        el('span', { className: 'row-btns' },
+          link(open ? 'Cancel' : b.keySaved ? 'Change backup key' : 'Add backup key', () => toggleKey(BACKUP),
+            { k: `addkey:${BACKUP}`, aria: `${b.keySaved ? 'Change the' : 'Add a'} backup Anthropic API key` }),
+          b.keySaved && !open ? armed('Remove', 'Confirm', `${BACKUP}-remove`, 'anthropic_backup_remove', 'Remove the backup Anthropic key and its workspace') : null)),
+      orgKeyForm(BACKUP, 'Anthropic backup', 'backup', b, b.keySaved, { placeholder: 'Backup workspace ID (wrkspc_…)', aria: 'Anthropic backup workspace ID' }));
+  }
 
   // Settings, one page per concern.
   const SIZE_TIPS = { default: 'My full size.', small: 'Half my size, so I take less of your screen.', cursor: 'I become a little arrow pointer, like your cursor.' };
@@ -716,23 +765,27 @@
       el('select', { 'aria-label': 'Model', 'data-k': 'model', on: { change: (e) => act(`model:${e.target.value}`) } },
         model ? null : el('option', { value: '', textContent: 'Pick a model', disabled: true, selected: true }),
         modelOptgroups(model))) : null;
-    // The accounts, then each local server (Ollama, LM Studio, the ones added) and the Add a server row.
+    // The accounts (the backup Anthropic account right under Anthropic, when there's org), then each local server
+    // (Ollama, LM Studio, the ones added) and the Add a server row.
     const servers = state.localServers ?? [];
     if (ui.addSent != null && servers.length > ui.addSent) { ui.addSent = null; ui.add = { label: '', url: '', key: '', images: false }; if (ui.key === ADD) ui.key = null; }
-    const accounts = [...state.providers.filter((p) => p.id !== 'local' && (p.on || p.method)), ...servers.map((x) => ({ ...x, server: true })), { id: ADD, add: true }];
-    const { box, nav } = paged('accounts', accounts, (p) => (p.add ? addServerRow() : p.server ? serverRow(p) : el('li', { className: `acct${ui.key === p.id ? ' open' : ''}` },
+    const accounts = [...state.providers.filter((p) => p.id !== 'local' && (p.on || p.method)).flatMap((p) => (orgOf(p) ? [p, { id: BACKUP, orgBackup: orgOf(p) }] : [p])),
+      ...servers.map((x) => ({ ...x, server: true })), { id: ADD, add: true }];
+    const { box, nav } = paged('accounts', accounts, (p) => (p.add ? addServerRow() : p.server ? serverRow(p) : p.orgBackup ? backupRow(p.orgBackup) : el('li', { className: `acct${ui.key === p.id ? ' open' : ''}` },
       el('div', { className: 'setting' },
         // Connected: a lit dot by the name, its word in a tooltip (and for screen readers).
-        el('span', { className: 'acct-name' }, p.label, p.on ? el('span', { className: 'led on', role: 'img', 'aria-label': p.method === 'local' ? 'Connected' : 'Signed in', 'data-tip': p.method === 'local' ? 'Connected' : 'Signed in' }) : null),
+        primaryName(p, el('span', { className: 'acct-name' }, p.label, p.on ? el('span', { className: 'led on', role: 'img', 'aria-label': p.method === 'local' ? 'Connected' : 'Signed in', 'data-tip': p.method === 'local' ? 'Connected' : 'Signed in' }) : null)),
         p.on ? el('span', { className: 'row-btns' },
           p.key ? changeKey(p) : null,
-          p.method === 'devin' || ui.key === p.id ? null : armed(p.signedIn && !p.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from Jarvis`))
+          p.method === 'devin' || ui.key === p.id ? null : armed(p.signedIn && !p.keySaved && !orgOf(p)?.backup?.keySaved ? 'Sign out' : 'Remove', 'Confirm', `signout:${p.id}`, `signout:${p.id}`, `Remove ${p.label} from Jarvis`))
           // Devin signs in on its own (devin auth login): no button here, just why it isn't ready.
           : p.method === 'devin' ? el('small', { className: 'why wrap', textContent: p.note ?? 'Checking for the Devin CLI…' })
           : state.loggingIn === p.id ? el('span', { className: 'waiting', textContent: 'Signing in…' })
           : p.method === 'oauth' ? (p.key ? el('span', { className: 'links' }, signIn(p), addKey(p)) : signIn(p))
           : addKey(p)),
-      p.method === 'key' || p.key ? keyForm(p.id, p.label, (key, kind) => send({ type: 'panel_key', provider: p.id, kind, key }), p.kinds) : null)),
+      p.method === 'key' || p.key ? (orgOf(p)
+        ? orgKeyForm(p.id, p.label, 'primary', orgOf(p), p.keySaved, { placeholder: 'Workspace ID (wrkspc_…), for an organization key', aria: 'Anthropic workspace ID' })
+        : keyForm(p.id, p.label, (key, kind) => send({ type: 'panel_key', provider: p.id, kind, key }), p.kinds)) : null)),
     { label: 'Accounts', pin: accounts.findIndex((p) => p.id === ui.key) });
     // Tabs, so each part fits the window: the model you talk to, hybrid models, subagents, backups and the accounts. The
     // middle three need a signed-in account; with none, the page opens on Accounts.
@@ -1515,7 +1568,10 @@
       status: { state: 'ready', text: 'Ready' }, busy: false, canNew: true,
       model: { provider: 'anthropic', id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', providerLabel: 'Anthropic' },
       providers: [
-        { id: 'anthropic', label: 'Anthropic', on: true, method: 'oauth', key: true, signedIn: true, models: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', levels: CLAUDE_LEVELS }, { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', levels: CLAUDE_LEVELS }] },
+        { id: 'anthropic', label: 'Anthropic', on: true, method: 'oauth', key: true, keySaved: true, signedIn: true, models: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', levels: CLAUDE_LEVELS }, { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', levels: CLAUDE_LEVELS }],
+          // Its accounts on API keys: an organization key on its workspace, in use and working; no backup yet.
+          org: { workspaceId: 'wrkspc_01Example', source: null, check: { ok: true, text: 'Works.' }, active: 'primary', cooled: { primary: null, backup: null },
+            backup: { keySaved: false, workspaceId: null, source: null, check: null } } },
         { id: 'openai', label: 'OpenAI', on: false, method: 'oauth', key: true, models: [] },
         { id: 'gemini', label: 'Gemini', on: true, method: 'key', key: true, keySaved: true, models: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', levels: ['high'] }] },
         { id: 'moonshot', label: 'Kimi (Moonshot)', on: false, method: 'key', models: [], kinds: [
@@ -1660,6 +1716,20 @@
       }
       if (sbm?.type === 'secondbrain' && (sbm.op === 'save' || sbm.op === 'create')) {
         s.secondBrain = { saved: { ...sbm.form }, using: { ...sbm.form }, missing: false, found: ['raw', 'context (wiki)', 'projects', 'skills'] };
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
+      }
+      // An Anthropic account's key and workspace, answered as the sidecar does: a key typed in is kept (none: the saved
+      // one stays), the workspace is set (or cleared) and checked, and a note says so. Removing the backup empties it.
+      const anth = s.providers.find((p) => p.id === 'anthropic'), om = args.msg;
+      if (om?.type === 'panel_orgkey' && anth?.org) {
+        const backup = om.slot === 'backup', acc = backup ? anth.org.backup : anth.org;
+        if (om.key) (backup ? acc : anth).keySaved = true;
+        Object.assign(acc, { workspaceId: om.workspaceId || null, source: om.workspaceId ? 'panel' : null, check: { ok: true, text: 'Works.' } });
+        setTimeout(() => { window.__panel({ kind: 'state', state: s }); window.__panel({ kind: 'note', text: backup ? 'Saved the backup Anthropic account.' : 'Saved the Anthropic account.' }); }, 120);
+      }
+      if (id === 'anthropic_backup_remove' && anth?.org) {
+        anth.org.backup = { keySaved: false, workspaceId: null, source: null, check: null };
+        if (anth.org.active === 'backup') anth.org.active = null;
         setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
       }
       if (id === 'lite') { s.lite = !s.lite; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }

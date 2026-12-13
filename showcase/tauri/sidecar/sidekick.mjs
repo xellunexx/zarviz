@@ -6,7 +6,8 @@
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, JARVIS_DIR } from './datadir.mjs';
 import { pickMain, savedMain } from './mainmodel.mjs';
-import { applyEnvKeys, envName, envNamesWithValue, keySlots } from './envkeys.mjs';
+import { applyEnvKeys, envName, envNamesWithValue, envValues, keySlots } from './envkeys.mjs';
+import { ACCOUNT_SLOTS, BACKUP_KEY_SLOT, BACKUP_STORAGE_KEY, WORKSPACE_ENV, boundWorkspaceFetch, checkAccount, claudeCodeAccountEnv, describeAccounts, envWorkspaces, hasOrgAccount, normWorkspaceId, pickAccount, readAccounts } from './anthropicorg.mjs';
 import { Agent } from '@kenkaiiii/gg-agent';
 import { ClaudeCodeAgent, LEGACY_MAX_SEED_CHARS, MAX_SEED_CHARS, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { codexModels, probeCodex, resolveCodex } from './codex.mjs';
@@ -25,7 +26,7 @@ import { agentEvents, longCallWatch, modelWatch, retryAfterSilentModel } from '.
 import { CATALOG_PROVIDERS, createCatalogs } from './catalogs.mjs';
 import {
   AUTH_PROVIDERS, AuthStorage, OPENAI_CHATGPT_KEY, apiKeyStorageKeys, dualAuthProvider, getAuthStorageKeys, getContextWindow, getDefaultModel, getModel,
-  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, registerRuntimeModels, clearRuntimeModels, revokeChatGPTSignIn, storageKeyProvider,
+  getModelsForProvider, getSupportedThinkingLevels, loginChatGPT, ollamaServedContext, parseLocalModelId, pointScale, recordClaudeCodeRateLimit, registerRuntimeModels, clearRuntimeModels, revokeChatGPTSignIn, storageKeyProvider,
 } from '@kenkaiiii/gg-core';
 import { execFile, execFileSync, fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -72,7 +73,7 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
-import { becauseOf, createLimits, firstFree, isQuota, limitFrom, planOutSwitch, untilWords } from './limits.mjs';
+import { accountSwitch, becauseOf, createLimits, firstFree, isQuota, limitFrom, planOutSwitch, untilWords } from './limits.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
@@ -95,7 +96,7 @@ import { createActivity } from './activity.mjs';
 import { ACTIVITY_TICK_MS, MODEL_ABORT_MS, MODEL_WAIT_AMBER_MS, MODEL_WAIT_SPEAK_MS, createActivityStream } from './activitystream.mjs';
 import { canCircle, canSnap, cleanMics, highlightChord, talkChords, hasHands, hasHotkeys, hasVoice, hasWakeWord, linuxSession, micTrouble, needsVoiceModel, platformLine, samePair, seesPointer, writeChord, writeChords } from './platform.mjs';
 import { openAuth, accountKeys, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from './providers.mjs';
-import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
+import { ensureJarvisClaudeBinary, inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeAccountEnv, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, resolveJarvisClaudeBinary, signInJarvisClaude, signOutJarvisClaude } from './claudeauth.mjs';
 import { OLLAMA, connectLocal, contextNote, downNote, forgetLocal, isSmallModel, newServer, noModelsNote, serverFor, serverList, syncLocal as syncServers, withWindow } from './local.mjs';
 import { activityLogs, buildReport, redact, reportDir, reportName, reveal, run, scrubConfig, tail } from './diagnostics.mjs';
 import { detailsText, explain } from './errors.mjs';
@@ -181,6 +182,9 @@ const DEFAULTS = {
   crew: {}, // the model picked for each specialist ('provider:model'); one with none follows hybrid models if they are on
   backups: false, // the master switch for backup models when one is at its limit or unavailable
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
+  // The workspace each Anthropic API key bills (an organization key needs one: anthropicorg.mjs). Flat, because loading
+  // the settings merges only one level; ANTHROPIC_WORKSPACE_ID / ANTHROPIC_BACKUP_WORKSPACE_ID in ~/Jarvis/.env win.
+  anthropicWorkspaceId: '', anthropicBackupWorkspaceId: '',
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
   onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: DEFAULT_LOOK, introDone: false,
@@ -578,11 +582,21 @@ function refreshAuth({ cached = false } = {}) {
 // API keys kept in ~/Jarvis/.env (envkeys.mjs) are put back before every check: names only in the log, never values.
 const ENV_FILE = path.join(JARVIS_DIR, '.env');
 let envSeen = '';
+// The workspace IDs ~/Jarvis/.env gives the Anthropic accounts ({ primary?, backup? }, anthropicorg.mjs), read with the
+// keys on every check and kept in memory only: the .env stays their home, and like the keys they win over the Model page.
+let envWs = {}, lastClaudeSigninFp = null;
 async function envKeys() {
   try {
-    const r = await applyEnvKeys({ file: ENV_FILE, auth, providers: AUTH_PROVIDERS });
-    const sig = JSON.stringify(r);
-    if ((r.applied.length || r.unknown.length || r.created) && sig !== envSeen) { envSeen = sig; logLine('env_keys', r); }
+    // The backup Anthropic key (ANTHROPIC_BACKUP_API_KEY) is put back like any provider's key; the workspace names are
+    // offered in a new .env's template.
+    const r = await applyEnvKeys({ file: ENV_FILE, auth, providers: AUTH_PROVIDERS, extraSlots: [BACKUP_KEY_SLOT], extraNames: Object.values(WORKSPACE_ENV) });
+    if (r.applied.includes('ANTHROPIC_API_KEY')) { accountLimits.clear('primary'); accountChecks.primary = null; }
+    if (r.applied.includes(BACKUP_KEY_SLOT.name)) { accountLimits.clear('backup'); accountChecks.backup = null; }
+    const ws = envWorkspaces(await envValues(ENV_FILE, Object.values(WORKSPACE_ENV)));
+    envWs = ws.workspaces;
+    const rec = ws.invalid.length ? { ...r, badWorkspace: ws.invalid } : r; // names only, never values
+    const sig = JSON.stringify(rec);
+    if ((r.applied.length || r.unknown.length || r.created || ws.invalid.length) && sig !== envSeen) { envSeen = sig; logLine('env_keys', rec); }
   } catch (e) { logLine('env_keys', { error: String(e?.message ?? e).slice(0, 160) }); }
 }
 const envMs = (name, fallback) => {
@@ -597,8 +611,15 @@ async function refreshAuthNow() {
   await repairClaudeMarker(auth);
   const set = (map, k) => (ok) => { map.set(k, ok); };
   const jobs = [];
-  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push((p === 'anthropic' ? jarvisAnthropicAuth(auth) : auth.hasProviderAuth(p).catch(() => false)).then(set(signedIn, p)));
+  // Anthropic also runs on a backup key alone (anthropicorg.mjs): credsFor then serves it.
+  const anthropicOn = () => jarvisAnthropicAuth(auth).then(async (ok) => ok || !!(await anthropicAccounts()).backup);
+  for (const p of MENU_PROVIDERS) if (p !== DEVIN_PROVIDER) jobs.push((p === 'anthropic' ? anthropicOn() : auth.hasProviderAuth(p).catch(() => false)).then(set(signedIn, p)));
   signedIn.set(DEVIN_PROVIDER, !!devinState.ok); // its own sign-in (devin auth login), checked by refreshDevin
+  {
+    const fp = inspectClaudeSignin().fingerprint ?? null;
+    if (lastClaudeSigninFp !== null && fp !== lastClaudeSigninFp) accountLimits.clear('signin');
+    lastClaudeSigninFp = fp;
+  }
   for (const p of Object.keys(OAUTH)) {
     const check = p === 'anthropic' ? Promise.resolve(inspectClaudeSignin().signedIn) : auth.hasCredentials(dualAuthProvider(p)?.oauthKey ?? p);
     jobs.push(check.catch(() => false).then(set(oauthOn, p)));
@@ -609,6 +630,7 @@ async function refreshAuthNow() {
     for (const k of apiKeyStorageKeys(meta.value)) jobs.push(auth.hasCredentials(k).catch(() => false).then((ok) => { if (ok) storedKeys.add(k); else storedKeys.delete(k); }));
   }
   for (const k of servers().map((x) => `local:${x.id}`)) jobs.push(auth.hasCredentials(k).catch(() => false).then((ok) => { if (ok) storedKeys.add(k); else storedKeys.delete(k); }));
+  jobs.push(anthropicAccounts().then((a) => { accountsSeen = describeAccounts(a); }).catch(() => {}));
   await Promise.all(jobs);
 }
 // Anthropic's effective sign-in: Jarvis's Claude store first, else an API key. Fingerprints are hashes, never values.
@@ -636,12 +658,19 @@ async function logStartupSignin() {
 }
 async function noteClaudeSigninWorked() {
   if (config.provider !== 'anthropic') return;
+  if (agentRoute === 'claude-code' && chatAuth && chatAuth !== 'signin') return; // it ran on an organization account, not the sign-in
   const state = await anthropicSigninState();
   if (state.signedIn) markSigninWorked('anthropic', state);
 }
 const signinRefusals = new Set();
 function claudeRefusalLine(p) {
   if (p?.code !== 'E22' || config.provider !== 'anthropic' || agentRoute !== 'claude-code') return null;
+  // Claude Code on an organization account (the sign-in was used up): it's that key or workspace that was refused.
+  if (chatAuth && chatAuth !== 'signin') {
+    if (signinRefusals.has(`E22:org:${chatAuth}`)) return null;
+    signinRefusals.add(`E22:org:${chatAuth}`);
+    return `Anthropic refused the ${chatAuth} organization key or its workspace ID. Check them on the Model page in ${PANEL}.`;
+  }
   const state = inspectClaudeSignin();
   const key = `${p.code}:${state.fingerprint ?? 'none'}`;
   if (signinRefusals.has(key)) return null;
@@ -772,6 +801,12 @@ function setMain({ provider, model }, why) {
 const STICKY_MS = 3 * 60_000;
 let stickyUntil = 0, stickyPick = null, restoreTimer = null;
 const limits = createLimits();
+// The Anthropic accounts at their limit or out of credit, apart from the models' (anthropicorg.mjs, limits.mjs
+// accountSwitch): 'signin' (Jarvis's Claude sign-in), 'primary' and 'backup' (API keys). In memory, like the models'.
+const accountLimits = createLimits();
+// The last check of each account's key and workspace ({ ok, text, at }), and the accounts' names for the panel.
+const accountChecks = { primary: null, backup: null };
+let accountsSeen = describeAccounts(null);
 let turnNamed = null; // the model they named this turn: a background agent started this turn follows it
 let retryInfo = null; // a request being retried on the next model after a limit: { sent, from, untilText, count }
 let retryNext = null;
@@ -905,8 +940,53 @@ function noteTool(name) {
   stickyPick = { ...pickOf(p.provider, p.model, p.kind), why: 'job' }; stickyUntil = Date.now() + STICKY_MS;
   if (routed) armRestore();
 }
+// ---------- Anthropic accounts (anthropicorg.mjs) ----------
+// Up to two Anthropic API accounts: the primary (the 'anthropic' key) and a backup ('anthropic-backup'), each with the
+// workspace an organization key bills (one not scoped to a workspace must name it on every request, or Anthropic
+// answers 400). The workspace comes from ~/Jarvis/.env first, else the Model page.
+const workspaceSaved = (slot) => normWorkspaceId(slot === 'backup' ? config.anthropicBackupWorkspaceId : config.anthropicWorkspaceId);
+const workspaceOf = (slot) => normWorkspaceId(envWs[slot]) ?? workspaceSaved(slot);
+const workspaceSource = (slot) => normWorkspaceId(envWs[slot]) ? 'env' : workspaceSaved(slot) ? 'panel' : null;
+const anthropicAccounts = () => readAccounts({ auth, workspaces: { primary: workspaceOf('primary'), backup: workspaceOf('backup') } });
+/** The account an Anthropic API request uses now: the first that isn't at its limit or out of credit; when every one
+ *  is, still the first (its refusal then hands the request to the backup models, as any unavailable platform does).
+ *  needWorkspace: organization accounts only (Claude Code runs and background agents, which a bare key never pays for). */
+async function activeAccount({ needWorkspace = false } = {}) {
+  const accs = await anthropicAccounts();
+  return pickAccount(accs, accountLimits, { needWorkspace }) ?? pickAccount(accs, null, { needWorkspace });
+}
+/** One failed request on an account: if it says the account is used up (limits.mjs accountSwitch: out of credit or at
+ *  its limit), it rests until its reset. Only names and times reach the log. */
+function coolAccount(slot, err, rateLimit = null) {
+  const sw = accountSwitch({ source: slot, err, rateLimit });
+  if (!sw) return null;
+  accountLimits.mark(slot, sw.until, sw.kind);
+  logLine('account_cool', { slot, kind: sw.kind, until: sw.until });
+  return sw;
+}
+/** A fetch for gg-ai requests on the Anthropic accounts: the workspace of the account current() names goes on each
+ *  request (boundWorkspaceFetch), and a 429 rests that account at once, so gg-agent's next attempt (it asks for
+ *  credentials before each one) goes to the other account instead of waiting out up to ten retries on this one. */
+function accountFetch(current) {
+  const f = boundWorkspaceFetch(current);
+  return Object.assign(async (input, init) => {
+    const acc = current(), r = await f(input, init);
+    if (acc?.slot && r.status === 429) coolAccount(acc.slot, Object.assign(new Error('429 rate limit'), { status: 429, headers: r.headers }));
+    return r;
+  }, { Response: f.Response });
+}
 // Which of the provider's stored credentials this model uses (gemini-api, kimi-code, the ChatGPT plan before an OpenAI key…).
-const credsFor = (provider = config.provider, model = config.model) => auth.resolveCredentials(provider, { storageKeys: getAuthStorageKeys(provider, model) });
+// Anthropic: the account picked now (activeAccount), with its workspace and slot, and org when the accounts include an
+// organization account (callers then send each request's workspace); with no API key, gg-core's own lookup as before.
+async function credsFor(provider = config.provider, model = config.model, { needWorkspace = false } = {}) {
+  if (provider === 'anthropic') {
+    const accs = await anthropicAccounts();
+    const a = pickAccount(accs, accountLimits, { needWorkspace }) ?? pickAccount(accs, null, { needWorkspace });
+    if (a) return { accessToken: a.key, ...(a.baseUrl ? { baseUrl: a.baseUrl } : {}), workspaceId: a.workspaceId, slot: a.slot, org: hasOrgAccount(accs) };
+    if (needWorkspace) throw new Error('No Anthropic organization account (an API key and its workspace ID) is set up on the Model page.');
+  }
+  return auth.resolveCredentials(provider, { storageKeys: getAuthStorageKeys(provider, model) });
+}
 
 const userName = (() => {
   try {
@@ -1035,12 +1115,17 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, holo, nex
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
   // web_search's side search runs on the chat's own Anthropic sign-in; other providers use the keyless engines.
+  // On the API: the accounts free now, in order (the next takes over when one is out of credit or at its limit), each
+  // with its workspace (sidesearch.mjs); when every one rests, still the first.
   sideSearch: async () => {
     if (config.provider !== 'anthropic') return null;
     const cc = await claudeCodeRoute();
     if (cc) return { cc, cwd: WORKDIR };
+    const accs = await anthropicAccounts();
+    const free = ACCOUNT_SLOTS.map((sl) => accs[sl]).filter((a) => a && !accountLimits.isLimited(a.slot));
+    if (free.length) return { accounts: free, onCool: (slot, until, kind) => { accountLimits.mark(slot, until, kind); logLine('account_cool', { slot, kind, until }); } };
     const c = await credsFor();
-    return c?.accessToken ? { apiKey: c.accessToken, baseUrl: c.baseUrl } : null;
+    return c?.accessToken ? { apiKey: c.accessToken, baseUrl: c.baseUrl, workspaceId: c.workspaceId ?? null } : null;
   },
 });
 // The app's own manual, read when they ask about Jarvis rather than sent with every request.
@@ -1071,7 +1156,7 @@ const agents = createAgents({
     model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, requestTurn: () => requestNo,
     // A Claude Code run starts on the user's yes: its row's Start, or their own words in a request of theirs, said after its
     // question (never a system turn, never a Live call, where the row is the way).
-    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage, verifiedTreeStop: () => config.verifiedTreeStop !== false,
+    claudeCode: () => findClaudeCode(), userYes: (askedAt) => busy && !!turnWords && !turnFromInk && turnAt > (askedAt ?? 0) && (isYes(turnWords) || /^\s*start\b/i.test(turnWords)), openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model, { needWorkspace: !!m?.org }), coolAccount: (slot, err) => coolAccount(slot, err), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: lockedDirs, image: () => turnImage, verifiedTreeStop: () => config.verifiedTreeStop !== false,
     agentPolicies: { dataDir: agentPolicies.dataDir, storeFile: agentPolicies.storeFile, auditFile: agentPolicies.auditFile, agentOpsRoot: AGENTOPS_CODE_ROOT, runsDir: AGENTOPS_RUNS_DIR },
     // How long a background agent may work: "agentLimits": { "turns": 250, "minutes": 120 } in the settings. agents.mjs
     // checks the values and uses its default for any it can't use. Read when a run starts.
@@ -1598,10 +1683,25 @@ let ccResume = null;
 const claudeCode = claudeCodeInstaller({
   resolve: () => resolveJarvisClaudeBinary(), ensure: () => ensureJarvisClaudeBinary(), log: (r) => logLine('claude_code_install', r),
 });
-// The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider).
+// The Claude Code process when Anthropic is signed in with Claude (else null: the API, with a key or another provider),
+// and whose account it runs on (auth, slot: names only). Jarvis's Claude sign-in first; once that is at its usage limit
+// (accountLimits 'signin'), an organization account (an API key and its workspace, anthropicorg.mjs: the primary, then
+// the backup) carries the same Claude Code on, billed to that workspace. With neither free, the sign-in again: its
+// refusal then hands the request to the backup models.
 async function claudeCodeRoute(provider = config.provider) {
   if (provider !== 'anthropic' || !inspectClaudeSignin().signedIn) return null;
-  return { executable: claudeCode.binary(), env: jarvisClaudeEnv() };
+  const executable = claudeCode.binary();
+  if (accountLimits.isLimited('signin')) {
+    const acc = pickAccount(await anthropicAccounts(), accountLimits, { needWorkspace: true });
+    if (acc) return { executable, env: jarvisClaudeAccountEnv(acc), auth: 'org', slot: acc.slot, workspaceId: acc.workspaceId };
+  }
+  return { executable, env: jarvisClaudeEnv(), auth: 'signin', slot: 'signin' };
+}
+/** The account the chat would use for its next request, or null when none is free: the source accountOut moves to. */
+async function nextAccountSource() {
+  const cc = await claudeCodeRoute();
+  if (cc) return accountLimits.isLimited(cc.slot) ? null : cc.slot;
+  return pickAccount(await anthropicAccounts(), accountLimits)?.slot ?? null;
 }
 // What a new agent runs on: the provider, model and route picked right now, with the chat's thinking level.
 // Never routes an agent onto the metered Anthropic API (provider=anthropic, route=api); Claude lanes require a
@@ -1641,16 +1741,21 @@ async function agentModel(override, meta = null) {
   // The first model in line that can actually start: one whose route fails (Claude Code missing, say) is skipped, so a
   // background agent still starts on the next model instead of failing the launch. Metered Anthropic API is forbidden.
   const order = [want, ...chainOrder()];
-  let use = null, slot = null, cc = null, failure = null;
+  let use = null, slot = null, cc = null, org = null, failure = null;
   for (let tries = 0; tries < 6 && !use; tries++) {
     const { pick } = firstFree(order, limits), cand = pick ?? (tries === 0 || !failure ? defaultSpecPick() : null);
     if (!cand) break;
     const sl = want && cand.spec === want.spec ? (want.slot ?? slotOf(want.spec)) : cand.slot;
     try {
       cc = await claudeCodeRoute(cand.provider);
+      org = null;
+      // Not signed in to Claude: the metered API only through an organization account (an API key and the workspace it
+      // bills, anthropicorg.mjs); a bare key is still refused (agents.mjs assertLauncherRoute).
       if (cand.provider === 'anthropic' && !cc) {
-        throw new Error('Metered Anthropic API is forbidden in agent launcher paths; Claude requires a signed-in Claude Code desktop session.');
-      }
+        const acc = await activeAccount({ needWorkspace: true });
+        if (!acc) throw new Error('Metered Anthropic API is forbidden in agent launcher paths without an organization account; Claude requires a signed-in Claude Code desktop session, or an API key and its workspace ID on the Model page.');
+        org = { slot: acc.slot, workspaceId: acc.workspaceId };
+      } else if (cc?.auth === 'org') org = { slot: cc.slot, workspaceId: cc.workspaceId };
       use = cand; slot = sl;
     } catch (e) {
       failure = e;
@@ -1664,10 +1769,10 @@ async function agentModel(override, meta = null) {
   if (viaCli) return viaCli;
   const provider = use.provider, model = use.model;
   const route = cc ? 'claude-code' : 'api';
-  assertLauncherRoute({ provider, model, route });
-  const m = getModel(model), c = cc ? {} : await credsFor(provider, model).catch(() => ({}));
+  assertLauncherRoute({ provider, model, route, ...(org ? { org } : {}) });
+  const m = getModel(model), c = cc ? {} : await credsFor(provider, model, { needWorkspace: !!org }).catch(() => ({}));
   return {
-    provider, model, route, cc: cc ?? undefined,
+    provider, model, route, cc: cc ?? undefined, ...(org ? { org } : {}),
     thinking: thinkingFor(slot, provider, model),
     baseUrl: c.baseUrl, modelInfo: provider === 'local' ? m : undefined, budget: Math.round(getContextWindow(model, { provider }) * 0.6),
   };
@@ -1706,6 +1811,7 @@ function makeAgent(cc) {
   const prior = forProvider(session?.messages ?? [], session?.provider, config.provider);
   if (session) { session.provider = config.provider; session.model = config.model; }
   agentRoute = config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api';
+  chatAuth = cc ? cc.slot ?? 'signin' : null; chatAccount = null; chatRateLimit = null;
   if (agentRoute !== 'devin') closeDevinChat(); // another model now: the chat's Devin isn't needed
   const handoffState = prepareAgentHandoff({
     enabled: config.ctxHandoff !== 'off',
@@ -1750,6 +1856,7 @@ function makeAgent(cc) {
       compactTools: config.ctxReseed !== 'off',
       maxSeedChars: config.ctxReseed === 'off' ? LEGACY_MAX_SEED_CHARS : MAX_SEED_CHARS,
       resume: ccResume?.session === sid ? ccResume.state : validResume(session?.ccResume),
+      onRateLimit: (info) => { chatRateLimit = info; void recordClaudeCodeRateLimit(info).catch(() => {}); },
       onResume: (state) => { ccResume = { session: sid, state }; if (session && session.id === sid) session.ccResume = state; },
       onResumeFailed: (err) => { logLine('cc_resume_failed', { error: String(err?.message ?? err).slice(0, 200) }); ccResume = null; if (session && session.id === sid) delete session.ccResume; },
     });
@@ -1766,14 +1873,21 @@ function makeAgent(cc) {
     promptCacheKey: session?.id ? `jarvis-${session.id}` : undefined,
     transportSessionId: session?.id ? `jarvis-${session.id}` : undefined, // OpenCode Go routes and caches by it
     // No native search: the web_search tool works on every provider, and its results don't fill the context.
+    // Anthropic accounts that include an organization account: each request carries the workspace of the key its attempt
+    // was given (chatAccount, set just before), and a 429 moves the next attempt to the other account (accountFetch).
+    ...(config.provider === 'anthropic' && credsOrg ? { fetch: accountFetch(() => chatAccount) } : {}),
     resolveCredentials: async () => {
       const c = await credsFor();
+      if (config.provider === 'anthropic') chatAccount = c?.slot ? c : null;
       return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) };
     },
     baseUrl: credsBaseUrl,
   });
 }
-let credsBaseUrl;
+let credsBaseUrl, credsOrg = false;
+// Which Anthropic account the chat's agent runs on: chatAuth for a Claude Code agent ('signin', 'primary' or 'backup',
+// fixed when it is made), chatAccount for an API one (the account its last attempt was given). Names only.
+let chatAuth = null, chatAccount = null, chatRateLimit = null, agentKey = null;
 
 // What is running, on disk (inflight.mjs): written when a request starts and removed when it ends by itself, so a
 // request that was cut off (Jarvis stopped, closed or crashed, or typed text interrupted it) is still on record and
@@ -2089,7 +2203,7 @@ const devinChatModel = (slot = 'default') => `${DEVIN_PREFIX}${devinVariant(devi
 // Facts come only from here: what the fold call returns, and a pass over a conversation as it ends.
 // On Devin, a side call is a one-off Devin turn (brain.mjs): devin is the CLI to run.
 async function sideRoute() {
-  return { provider: config.provider, model: config.provider === DEVIN_PROVIDER ? devinChatModel() : config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), cwd: WORKDIR, chatThinking: CHAT_THINKING,
+  return { provider: config.provider, model: config.provider === DEVIN_PROVIDER ? devinChatModel() : config.model, cc: await claudeCodeRoute(), credsFor: (m) => credsFor(config.provider, m), onCool: (slot, err) => coolAccount(slot, err), cwd: WORKDIR, chatThinking: CHAT_THINKING,
     ...(config.provider === DEVIN_PROVIDER ? { devin: resolveDevin() } : {}) };
 }
 // Automatic memory never writes trusted memory by itself: its candidates wait in the review queue. Callers pass
@@ -2314,6 +2428,19 @@ async function pruneUsage() {
     await fs.rename(tmp, USAGE_FILE);
   } catch {}
 }
+// A failed chat request on an Anthropic account: the account that served it (chatAuth on Claude Code, chatAccount on
+// the API) rests if the error says it's used up; the switch is returned when another account can take the request now
+// (logged with names only), else null.
+async function accountOut(err, { maySwitch = true } = {}) {
+  const source = agentRoute === 'claude-code' ? chatAuth : agentRoute === 'api' ? chatAccount?.slot ?? null : null;
+  if (!source) return null;
+  const sw = coolAccount(source, err, agentRoute === 'claude-code' && source === 'signin' ? chatRateLimit : null);
+  if (!sw || !maySwitch) return null;
+  const to = await nextAccountSource().catch(() => null);
+  if (!to || to === source) return null;
+  logLine('account_switch', { from: source, to, kind: sw.kind, until: sw.until });
+  return { ...sw, to };
+}
 let lastReply = '', lastFailed = false;
 // The agent for the next request, made or rebuilt if needed: null when ready, else what to tell the user.
 async function readyAgent() {
@@ -2335,10 +2462,16 @@ async function readyAgent() {
   agentStale = false;
   let cc;
   try { cc = await claudeCodeRoute(); } catch (e) { return aloud(problem('reply', e, { who: PROVIDER_LABELS[config.provider] })); }
-  if (agent && agentRoute !== (config.provider === DEVIN_PROVIDER ? 'devin' : cc ? 'claude-code' : 'api')) agent = null; // signed in or out of Claude meanwhile, or Devin picked
+  // Signed in or out of Claude meanwhile, Devin picked, or another Anthropic account now (a Claude Code agent keeps the
+  // environment it was started with; an API one gains or loses the workspace fetch).
+  const org = config.provider === 'anthropic' && !cc && hasOrgAccount(await anthropicAccounts());
+  const key = `${config.provider === DEVIN_PROVIDER ? 'devin' : cc ? `claude-code:${cc.slot ?? 'signin'}` : 'api'}:${org ? 'org' : ''}`;
+  if (agent && agentKey !== key) agent = null;
   if (!agent) {
     try { const c = await credsFor(); credsBaseUrl = c.baseUrl; credsAccountId = c.accountId; } catch { credsBaseUrl = undefined; credsAccountId = undefined; }
+    credsOrg = org;
     makeAgent(cc);
+    agentKey = key;
   }
   return null;
 }
@@ -2413,7 +2546,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   nextMessageLearn(turnWords);
   skillsUsed.clear();
   // Retrying after a usage limit: the unanswered message is dropped from the conversation, and the next model is told.
-  const retrying = retryInfo && (retryInfo.text === text || retryInfo.requestText === text) ? retryInfo : null, retryCount = retrying?.count ?? 0;
+  const retrying = retryInfo && (retryInfo.text === text || retryInfo.requestText === text) ? retryInfo : null, retryCount = retrying?.count ?? 0, accountHops = retrying?.accountHops ?? 0;
   if (retrying) { retryInfo = retrying; if (session?.messages?.at(-1)?.role === 'user') session.messages.pop(); agent = null; }
   const handoff = routeForTurn(turnWords || '(system)');
   if (retrying) retryInfo = null;
@@ -2422,7 +2555,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
   if (notReady) return say(notReady, 'concerned');
-  busy = true; quiet = false; stoppedBy = null; autoTurn = null; clearTimeout(memoryTimer); memoryTimer = null;
+  busy = true; quiet = false; stoppedBy = null; autoTurn = null; chatRateLimit = null; clearTimeout(memoryTimer); memoryTimer = null;
   jobSteers = []; steerSaid.reset();
   // A request of theirs (not a system turn) goes on record before any work is done (inflight.mjs), and is what a
   // spoken aside is told about while it runs (sidelane.mjs).
@@ -2734,7 +2867,18 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
     }
     if (stalled && retryCount === 0 && ownRequest && !retryNext) retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount + 1 } };
-    const lim = out || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
+    // An Anthropic account used up (anthropicorg.mjs: the Claude sign-in at its usage limit, an API key out of credit or
+    // at its limit): exactly the account that served this request rests until its reset, and the request runs again,
+    // quietly, on the next one free (sign-in, then the primary, then the backup). The same model answers, so this doesn't
+    // wait for backup models to be on; only when no account is free does the platform below hand over to them.
+    const acctOut = !out && !retryNext && !controller.signal.aborted && !stalled && config.provider === 'anthropic'
+      ? await accountOut(err, { maySwitch: accountHops < ACCOUNT_SLOTS.length }) : null;
+    if (acctOut) {
+      agent?.steeringQueue?.splice(0);
+      planOutSteers = jobSteers.slice();
+      retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, quiet: true, count: retryCount, accountHops: accountHops + 1 } };
+    }
+    const lim = out || acctOut || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
       // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
       limits.mark(lim.kind === 'missing' ? `${config.provider}:${config.model}` : config.provider, lim.until, lim.kind);
@@ -2900,6 +3044,7 @@ async function oauthLogin(provider, id = `l${++loginSeq}`) {
     if (!live()) return;
     // Claude Code keeps Claude's token itself (signInWithClaudeCode saved the marker).
     if (provider !== 'anthropic') await auth.setCredentials(dualAuthProvider(provider)?.oauthKey ?? provider, creds);
+    else accountLimits.clear('signin');
     await refreshAuth();
     ensureModel();
     agent = null;
@@ -2932,6 +3077,7 @@ async function apiKeyLogin(id, given) {
   if (!key?.trim()) return;
   const baseUrl = variant?.baseUrl ?? meta.apiKeyBaseUrl;
   await auth.setCredentials(variant?.key ?? provider, { accessToken: key.trim(), refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5, ...(baseUrl ? { baseUrl } : {}) });
+  if (provider === 'anthropic') { accountLimits.clear('primary'); accountChecks.primary = null; }
   await refreshAuth(); ensureModel(); agent = null;
   if (CATALOG_PROVIDERS.includes(provider)) refreshCatalogs(provider);
   // A Gemini key for the AI speaks too, unless the voice has a key of its own.
@@ -2964,6 +3110,14 @@ async function signOut(provider) {
       if (provider === 'anthropic') await signOutJarvisClaude(auth);
       const plan = provider === 'openai' ? await auth.getCredentials(OPENAI_CHATGPT_KEY).catch(() => null) : null;
       for (const k of accountKeys(provider)) await auth.clearCredentials(k);
+      // Anthropic: the backup key and both workspaces go too (anthropicorg.mjs), so nothing keeps it signed in.
+      if (provider === 'anthropic') {
+        await auth.clearCredentials(BACKUP_STORAGE_KEY);
+        config.anthropicWorkspaceId = ''; config.anthropicBackupWorkspaceId = '';
+        chatAccount = null; chatAuth = null;
+        accountLimits.clear('signin');
+        for (const sl of ACCOUNT_SLOTS) { accountChecks[sl] = null; accountLimits.clear(sl); }
+      }
       if (plan) revokeChatGPTSignIn(plan).catch(() => {});
     }
   } catch (e) {
@@ -2976,10 +3130,76 @@ async function signOut(provider) {
   if (chosen?.provider === provider) chosen = null;
   if (config.provider === provider) setMain({ provider: null, model: null }, 'signed out');
   ensureModel(); saveConfig();
-  const inEnv = keySlots(AUTH_PROVIDERS).filter((k) => k.provider === provider).map((k) => k.name).filter((n) => envNamesWithValue(ENV_FILE).includes(n));
+  const envExtra = provider === 'anthropic' ? [BACKUP_KEY_SLOT.name, ...Object.values(WORKSPACE_ENV)] : [];
+  const inEnv = [...keySlots(AUTH_PROVIDERS).filter((k) => k.provider === provider).map((k) => k.name), ...envExtra].filter((n) => envNamesWithValue(ENV_FILE).includes(n));
   if (inEnv.length) panelNote(`${inEnv.join(', ')} is still in ${ENV_FILE}, so the key comes back. Remove it there too.`, true);
   agent = null; menu();
   say(`${label} is removed.`, 'happy'); panelNote(`${label} is removed.`);
+}
+
+// ---------- the Model page's Anthropic accounts (anthropicorg.mjs) ----------
+/** The Anthropic row's organization part of the panel state: workspaces (and whether the .env set them), last checks,
+ *  which account the chat runs on now and until when one rests. Names only: a key is only ever "saved". */
+function orgPanelState() {
+  const active = agentRoute === 'claude-code' ? chatAuth : agentRoute === 'api' && config.provider === 'anthropic' ? chatAccount?.slot ?? null : null;
+  const check = (sl) => (accountChecks[sl] ? { ok: accountChecks[sl].ok, text: accountChecks[sl].text } : null);
+  return {
+    workspaceId: workspaceOf('primary'), savedWorkspaceId: workspaceSaved('primary'), source: workspaceSource('primary'), check: check('primary'), active,
+    cooled: { primary: accountLimits.until('primary'), backup: accountLimits.until('backup') },
+    backup: { keySaved: !!accountsSeen.backup?.saved, workspaceId: workspaceOf('backup'), savedWorkspaceId: workspaceSaved('backup'), source: workspaceSource('backup'), check: check('backup') },
+  };
+}
+const savingOrg = new Set();
+/** The Model page saves an Anthropic account: its key (empty: keep the saved one) and the workspace an organization key
+ *  bills (empty: none). One free request (checkAccount: GET /v1/models) checks the two together first: a key or
+ *  workspace Anthropic refuses is not saved; when Anthropic couldn't be asked, it is saved and the reason shown. */
+async function saveOrgAccount({ slot, key, workspaceId }) {
+  if (savingOrg.has(slot)) return;
+  savingOrg.add(slot);
+  try {
+    const ws = workspaceId ? normWorkspaceId(workspaceId) : null;
+    if (workspaceId && !ws) return panelNote("A workspace ID starts with wrkspc_. It's on the workspace's page in the Claude Console.", true);
+    const label = slot === 'backup' ? 'The Anthropic backup' : 'Anthropic';
+    const saved = (await anthropicAccounts())[slot];
+    const useKey = key || saved?.key;
+    if (!useKey) return panelNote(`Paste ${slot === 'backup' ? 'the backup' : 'the Anthropic'} key first.`, true);
+    const envKeyName = slot === 'backup' ? BACKUP_KEY_SLOT.name : 'ANTHROPIC_API_KEY';
+    const envKeyVal = (await envValues(ENV_FILE, [envKeyName])).get(envKeyName) ?? null;
+    const envWsVal = normWorkspaceId(envWs[slot]);
+    const effectiveKey = envKeyVal || useKey;
+    const effectiveWs = envWsVal ?? ws;
+    const r = await checkAccount({ key: effectiveKey, workspaceId: effectiveWs, baseUrl: envKeyVal ? null : (saved?.baseUrl ?? null) });
+    accountChecks[slot] = { ok: r.ok, text: r.message, at: Date.now() };
+    logLine('account_check', { slot, ok: r.ok, status: r.status, workspace: !!effectiveWs });
+    if ([400, 401, 403, 404].includes(r.status)) { panel(); return panelNote(`${r.message} Nothing was saved.`, true); }
+    // A new key keeps the address the old one had (a proxy, say): that's where it was just checked.
+    if (key) await auth.setCredentials(slot === 'backup' ? BACKUP_STORAGE_KEY : 'anthropic', { accessToken: key, refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5, ...(saved?.baseUrl ? { baseUrl: saved.baseUrl } : {}) });
+    config[slot === 'backup' ? 'anthropicBackupWorkspaceId' : 'anthropicWorkspaceId'] = ws ?? '';
+    saveConfig();
+    accountLimits.clear(slot);
+    await refreshAuth(); ensureModel(); agent = null;
+    menu();
+    const envKeyWins = envKeyVal && key && envKeyVal !== key ? ` ${envKeyName} in ${ENV_FILE} still wins over the typed key.` : '';
+    const envWsWins = envWsVal && envWsVal !== ws ? ` ${WORKSPACE_ENV[slot]} in ${ENV_FILE} still wins over it.` : '';
+    const envWins = envKeyWins + envWsWins;
+    panelNote(r.ok ? `${label} is connected${effectiveWs ? ` (workspace ${effectiveWs})` : ''}.${envWins}` : `Saved, but it isn't checked: ${r.message}${envWins}`, !r.ok);
+  } finally {
+    savingOrg.delete(slot);
+  }
+}
+/** The backup row's Remove: the backup key and its workspace. */
+async function removeBackupAccount() {
+  try { await auth.clearCredentials(BACKUP_STORAGE_KEY); } catch (e) {
+    console.error('remove backup', e);
+    return panelNote("I couldn't remove the backup key. Try again in a moment.", true);
+  }
+  config.anthropicBackupWorkspaceId = ''; saveConfig();
+  accountChecks.backup = null; accountLimits.clear('backup');
+  if (chatAccount?.slot === 'backup') chatAccount = null;
+  if (chatAuth === 'backup') chatAuth = null;
+  await refreshAuth(); ensureModel(); agent = null; menu();
+  const inEnv = [BACKUP_KEY_SLOT.name, WORKSPACE_ENV.backup].filter((n) => envNamesWithValue(ENV_FILE).includes(n));
+  panelNote(inEnv.length ? `${inEnv.join(', ')} is still in ${ENV_FILE}, so it comes back. Remove it there too.` : 'The Anthropic backup is removed.', !!inEnv.length);
 }
 
 function openUrl(url) {
@@ -3523,6 +3743,7 @@ function panelState() {
         // Kimi and Xiaomi: which kind of key is being added (plan or pay-per-token).
         note: p === DEVIN_PROVIDER && !devinState.ok ? devinState.reason : null,
         kinds: meta && keyKinds(meta).length > 1 ? keyKinds(meta).map(([id, label, billing]) => ({ id, label, billing })) : null,
+        ...(p === 'anthropic' ? { org: orgPanelState() } : {}),
         models: on ? runnable(p).map((mm) => ({ id: mm.id, name: mm.name, levels: mm.supportsThinking ? levelsOf(p, mm.id) : [] })) : [],
       };
     }),
@@ -3926,6 +4147,7 @@ async function onMenu(id, via) {
   } else if (id.startsWith('login:')) oauthLogin(id.slice(6));
   else if (id.startsWith('key:')) apiKeyLogin(id.slice(4));
   else if (id.startsWith('signout:')) signOut(id.slice(8));
+  else if (id === 'anthropic_backup_remove') removeBackupAccount();
   else if (id.startsWith('local:connect:')) connectServer(id.slice(14));
   else if (id.startsWith('local:remove:')) removeServer(id.slice(13));
   else if (id.startsWith('size:') && SIZES.some(([s]) => s === id.slice(5))) { config.size = id.slice(5); saveConfig(); ui({ kind: 'size', size: config.size }); menu(); }
@@ -4540,6 +4762,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const label = PROVIDER_LABELS[m.provider] ?? m.provider;
     if (storageKeyProvider(id) !== m.provider) return;
     apiKeyLogin(id, m.key.slice(0, 1000)).then(() => panelNote(signedIn.get(m.provider) ? `${label} is connected.` : `That ${label} key didn't work.`, !signedIn.get(m.provider)))
+      .catch((e) => { const p = problem('key', e, { store: KEY_STORE }); panelNote(p.text, true, p); });
+  } else if (m.type === 'panel_orgkey' && ACCOUNT_SLOTS.includes(m.slot) && typeof m.key === 'string') {
+    saveOrgAccount({ slot: m.slot, key: m.key.trim().slice(0, 1000), workspaceId: String(m.workspaceId ?? '').trim().slice(0, 80) })
       .catch((e) => { const p = problem('key', e, { store: KEY_STORE }); panelNote(p.text, true, p); });
   } else if (m.type === 'panel_local_add' && typeof m.label === 'string' && typeof m.baseUrl === 'string') {
     addServer({ label: m.label.slice(0, 200), baseUrl: m.baseUrl.slice(0, 500), key: typeof m.key === 'string' ? m.key.trim().slice(0, 1000) : '', images: m.images === true }).catch((e) => console.error('add server', e));

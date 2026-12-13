@@ -14,7 +14,7 @@ const fakeClaude = fileURLToPath(new URL('./cp13-fakeclaude.mjs', import.meta.ur
 
 const {
   CLAUDE_CODE_HOME, CLAUDE_CONFIG_DIR, CLAUDE_CREDENTIALS_FILE, CLAUDE_SOURCE, SIGNIN_STATE_FILE,
-  inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
+  inspectClaudeSignin, jarvisAnthropicAuth, jarvisClaudeAccountEnv, jarvisClaudeEnv, lastWorkingSignin, markSigninWorked, repairClaudeMarker, signInJarvisClaude, signOutJarvisClaude,
 } = await import('../claudeauth.mjs');
 const { openAuth } = await import('../providers.mjs');
 const { ownSdkOptions } = await import('../claudecode.mjs');
@@ -28,9 +28,10 @@ assert.equal(CLAUDE_CONFIG_DIR, path.join(CLAUDE_CODE_HOME, 'config'));
   const env = jarvisClaudeEnv({
     ANTHROPIC_API_KEY: 'stray-key', ANTHROPIC_AUTH_TOKEN: 'stray-token', ANTHROPIC_BASE_URL: 'https://stray.example',
     CLAUDE_CODE_OAUTH_TOKEN: 'stray-oauth', CLAUDE_CODE_OAUTH_REFRESH_TOKEN: 'stray-refresh', CLAUDE_CONFIG_DIR: 'stray-dir',
+    ANTHROPIC_CUSTOM_HEADERS: 'anthropic-workspace-id: wrkspc_stray0000',
     PATH: 'x',
   });
-  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN']) assert.equal(env[k], undefined, k);
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS']) assert.equal(env[k], undefined, k);
   assert.equal(env.CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR, 'Jarvis alone chooses the config directory');
   assert.equal(env.PATH, 'x', 'ordinary environment is kept');
   assert.ok(!JSON.stringify(env).includes('stray'), 'no inherited secret or endpoint survives');
@@ -38,7 +39,7 @@ assert.equal(CLAUDE_CONFIG_DIR, path.join(CLAUDE_CODE_HOME, 'config'));
 
 // The separate claude_code agent path gets the same protection.
 {
-  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CONFIG_DIR'];
+  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_CUSTOM_HEADERS'];
   const old = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) process.env[k] = 'stray';
   try {
@@ -47,6 +48,59 @@ assert.equal(CLAUDE_CONFIG_DIR, path.join(CLAUDE_CODE_HOME, 'config'));
   } finally {
     for (const k of keys) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; }
   }
+}
+
+// Extra headers set in the OS environment (base left out: process.env) never reach a sign-in run, and reading the
+// environment never changes it.
+{
+  const saved = { ...process.env };
+  process.env.ANTHROPIC_CUSTOM_HEADERS = 'anthropic-workspace-id: wrkspc_stray0000';
+  try {
+    const env = jarvisClaudeEnv();
+    assert.equal('ANTHROPIC_CUSTOM_HEADERS' in env, false, 'a header from the OS environment is not passed on');
+    assert.equal(process.env.ANTHROPIC_CUSTOM_HEADERS, 'anthropic-workspace-id: wrkspc_stray0000', 'process.env is untouched');
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); }
+}
+
+// A run billed to an Anthropic account: its key and workspace header, on Jarvis's own config folder, and nothing of
+// the sign-in's or the environment's credentials.
+{
+  const stray = {
+    ANTHROPIC_API_KEY: 'stray-key', ANTHROPIC_AUTH_TOKEN: 'stray-token', ANTHROPIC_BASE_URL: 'https://stray.example',
+    CLAUDE_CODE_OAUTH_TOKEN: 'stray-oauth', CLAUDE_CODE_OAUTH_REFRESH_TOKEN: 'stray-refresh', CLAUDE_CONFIG_DIR: 'stray-dir',
+    ANTHROPIC_CUSTOM_HEADERS: 'anthropic-workspace-id: wrkspc_stray0000\nX-Stray: 1', PATH: 'x',
+  };
+  const org = { slot: 'primary', key: 'sk-ant-FAKE-primary', workspaceId: 'wrkspc_01AbCdEfGh23' };
+  const env = jarvisClaudeAccountEnv(org, stray);
+  assert.equal(env.ANTHROPIC_API_KEY, 'sk-ant-FAKE-primary', "the account's key");
+  assert.equal(env.ANTHROPIC_CUSTOM_HEADERS, 'anthropic-workspace-id: wrkspc_01AbCdEfGh23', 'its workspace header, and only it');
+  assert.equal(env.CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR, "still Jarvis's config folder");
+  for (const k of ['ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']) assert.equal(k in env, false, k);
+  assert.equal(env.PATH, 'x', 'ordinary environment is kept');
+  assert.ok(!JSON.stringify(env).includes('stray'), 'no inherited secret, header or endpoint survives');
+
+  // A key scoped to one workspace needs no header: none is sent, not even the environment's.
+  const scoped = jarvisClaudeAccountEnv({ slot: 'backup', key: 'sk-ant-FAKE-backup', workspaceId: null }, stray);
+  assert.equal(scoped.ANTHROPIC_API_KEY, 'sk-ant-FAKE-backup');
+  assert.equal('ANTHROPIC_CUSTOM_HEADERS' in scoped, false);
+
+  // No key: refused, never a run on the sign-in by accident.
+  for (const bad of [null, { slot: 'primary', key: null, workspaceId: 'wrkspc_01AbCdEfGh23' }, { slot: 'primary', key: '', workspaceId: null }]) {
+    assert.throws(() => jarvisClaudeAccountEnv(bad, stray), /No Anthropic account/);
+  }
+
+  // From the OS environment (base left out): process.env is read, never written.
+  const saved = { ...process.env };
+  Object.assign(process.env, { ANTHROPIC_API_KEY: 'stray-key', CLAUDE_CODE_OAUTH_TOKEN: 'stray-oauth', ANTHROPIC_CUSTOM_HEADERS: 'X-Stray: 1' });
+  try {
+    const before = { ...process.env };
+    const fromOs = jarvisClaudeAccountEnv(org);
+    assert.deepEqual({ ...process.env }, before, 'process.env is untouched');
+    assert.equal(fromOs.ANTHROPIC_API_KEY, 'sk-ant-FAKE-primary');
+    assert.equal(fromOs.ANTHROPIC_CUSTOM_HEADERS, 'anthropic-workspace-id: wrkspc_01AbCdEfGh23');
+    assert.equal(fromOs.CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR);
+    assert.equal('CLAUDE_CODE_OAUTH_TOKEN' in fromOs, false);
+  } finally { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); }
 }
 
 const auth = openAuth(path.join(tmp, 'gg', 'auth.json'));

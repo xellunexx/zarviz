@@ -154,6 +154,94 @@ assert.equal(untilWords(NaN, now), '');
   assert.equal(planOutSwitch({ ...plan, err: undefined }), null);
 }
 
+// gg-ai wraps the Anthropic SDK's error, which holds the response headers, in its own ProviderError (with resetsAt, unix
+// seconds, when a usage stop says when it ends): the reset is read through the chain, so an Anthropic 429 waits as long
+// as Anthropic says instead of a guessed 5 minutes.
+{
+  const wrapped = (headers, extra = {}) => err('rate_limit_error: This request would exceed the rate limit for your organization', { statusCode: 429, ...extra, cause: err('429 rate limited', { status: 429, headers }) });
+  assert.equal(resetAt(wrapped({ 'retry-after': '45' }), 'x', now), now + 45_000, 'a plain-object header on the cause');
+  assert.equal(resetAt(wrapped({ get: (k) => (k === 'retry-after' ? '20' : null) }), 'x', now), now + 20_000, 'a header with get() on the cause');
+  assert.equal(resetAt(wrapped(new Headers({ 'retry-after': '75' })), 'x', now), now + 75_000, 'a fetch Headers on the cause (the SDK\'s own)');
+  assert.equal(resetAt(err('a', { cause: err('b', { cause: err('c', { response: { headers: { 'retry-after': '60' } } }) }) }), 'x', now), now + 60_000, 'deeper, on a response');
+  assert.equal(resetAt(err('a', { cause: err('b', { cause: err('c', { cause: err('d', { cause: err('e', { retryAfter: 60 }) }) }) }) }), 'x', now), null, 'no further than textOf reads (four deep)');
+  // resetsAt: unix seconds below 1e12, epoch ms otherwise; on the error or one it wraps
+  const at = now + 2 * HOUR;
+  assert.equal(resetAt(err('x', { resetsAt: at / 1000 }), 'x', now), at, 'unix seconds');
+  assert.equal(resetAt(err('x', { resetsAt: at }), 'x', now), at, 'epoch ms');
+  assert.equal(resetAt(err('x', { cause: err('y', { resetsAt: at / 1000 }) }), 'x', now), at, 'on a cause');
+  for (const none of [0, -5, null, '', 'soon', NaN]) assert.equal(resetAt(err('x', { resetsAt: none }), 'x', now), null, `no reset in ${String(none)}`);
+  // What already had a reset keeps it: the error's own header first, then the words, then the chain
+  assert.equal(resetAt(err('x', { headers: { 'retry-after': '90' }, cause: err('y', { headers: { 'retry-after': '10' } }) }), 'x', now), now + 90_000, "the error's own header first");
+  assert.equal(resetAt(err('x', { retryAfter: 90, resetsAt: at / 1000 }), 'x', now), now + 90_000, 'its own retry-after before its resetsAt');
+  assert.equal(resetAt(wrapped({ 'retry-after': '45' }), 'try again in 20 minutes', now), now + 20 * MIN, 'the words before the chain');
+  assert.equal(resetAt(wrapped({ 'retry-after': '45' }, { resetsAt: at / 1000 }), 'x', now), now + 45_000, 'a retry-after before a resetsAt');
+  assert.equal(resetAt(wrapped({ 'retry-after': 'soon' }, { resetsAt: at / 1000 }), 'x', now), at, 'an unreadable retry-after is passed over');
+  // limitFrom cools for that long, within its 30 s to a day
+  assert.deepEqual(limitFrom(wrapped(new Headers({ 'retry-after': '600' })), now), { kind: 'limit', until: now + 10 * MIN });
+  assert.deepEqual(limitFrom(err('Claude usage limit reached', { statusCode: 429, resetsAt: at / 1000 }), now), { kind: 'limit', until: at });
+  assert.equal(limitFrom(err('Claude usage limit reached', { resetsAt: (now + 7 * 24 * HOUR) / 1000 }), now).until, now + 24 * HOUR, 'a week off: a day at most');
+}
+
+// Which Anthropic credential cools when a request fails, so the next takes over: the Claude sign-in, then the primary
+// organization account, then the backup. The sign-in moves on only at a hard usage stop (never a plain 429: that must
+// not move anyone onto a billed key); the two keys, both billed, move on when out of credit or at the rate limit.
+{
+  const { accountSwitch } = await import('../limits.mjs');
+  const resetsAt = (now + 2 * HOUR) / 1000;
+  // The sign-in
+  assert.deepEqual(accountSwitch({ source: 'signin', err: err('Request failed'), rateLimit: { status: 'rejected', resetsAt }, now }),
+    { source: 'signin', kind: 'limit', until: resetsAt * 1000 }, 'the subscription is used up: cool it until it resets');
+  assert.deepEqual(accountSwitch({ source: 'signin', err: err('Claude AI usage limit reached'), now }),
+    { source: 'signin', kind: 'limit', until: now + COOLDOWN.limit }, 'a hard usage stop in the words');
+  assert.deepEqual(accountSwitch({ source: 'signin', err: err("You've hit your limit · resets 4pm"), now }),
+    { source: 'signin', kind: 'limit', until: new Date(2026, 10, 16, 16, 0).getTime() }, 'its words say when');
+  assert.deepEqual(accountSwitch({ source: 'signin', err: err('Claude usage limit reached', { statusCode: 429, resetsAt }), now }),
+    { source: 'signin', kind: 'limit', until: resetsAt * 1000 }, "gg-ai's ProviderError carries the reset");
+  assert.deepEqual(accountSwitch({ source: 'signin', err: null, rateLimit: { status: 'rejected' }, now }),
+    { source: 'signin', kind: 'limit', until: now + COOLDOWN.limit }, 'rejected, no reset given: the usual cool-down');
+  assert.equal(accountSwitch({ source: 'signin', err: err('Claude AI usage limit reached'), rateLimit: { status: 'rejected', resetsAt: (now - HOUR) / 1000 }, now }).until,
+    now + 30_000, 'a reset already past: 30 s, not none');
+  assert.equal(accountSwitch({ source: 'signin', err: err('429 Too Many Requests', { statusCode: 429 }), now }), null, 'a plain 429 never moves the user onto a billed key');
+  assert.equal(accountSwitch({ source: 'signin', err: err('Rate limit exceeded', { statusCode: 429 }), rateLimit: { status: 'allowed_warning', resetsAt }, now }), null, 'nor does a warning');
+  assert.equal(accountSwitch({ source: 'signin', err: err('Your credit balance is too low'), now }), null, 'only a usage stop counts for the sign-in');
+  // The organization accounts
+  assert.deepEqual(accountSwitch({ source: 'primary', err: err('Your credit balance is too low to access the Anthropic API'), now }),
+    { source: 'primary', kind: 'credit', until: now + 60 * MIN }, 'out of credit');
+  assert.deepEqual(accountSwitch({ source: 'backup', err: wrappedRetry(30), now }),
+    { source: 'backup', kind: 'limit', until: now + 30_000 }, 'a 429: as long as its retry-after');
+  assert.deepEqual(accountSwitch({ source: 'primary', err: wrappedRetry(120), now }),
+    { source: 'primary', kind: 'limit', until: now + 120_000 }, 'the header, not the 30 s floor');
+  assert.deepEqual(accountSwitch({ source: 'primary', err: err('429 Too Many Requests', { status: 429 }), now }),
+    { source: 'primary', kind: 'limit', until: now + COOLDOWN.limit }, 'a 429 that says nothing more');
+  assert.equal(accountSwitch({ source: 'primary', err: err('Request failed', { status: 401 }), now }), null, 'a key Anthropic refuses');
+  assert.equal(accountSwitch({ source: 'primary', err: err('Overloaded', { status: 529 }), now }), null, 'overloaded');
+  assert.equal(accountSwitch({ source: 'backup', err: err('fetch failed', { cause: err('getaddrinfo ENOTFOUND api.anthropic.com') }), now }), null, "can't be reached");
+  assert.equal(accountSwitch({ source: 'backup', err: err('model_not_found'), now }), null, 'a missing model');
+  assert.equal(accountSwitch({ source: 'primary', err: null, now }), null, 'no error');
+  // Anything else
+  assert.equal(accountSwitch({ source: 'openai', err: err('429 Too Many Requests'), now }), null, 'not one of these credentials');
+  assert.equal(accountSwitch({ err: err('Claude AI usage limit reached'), rateLimit: { status: 'rejected', resetsAt }, now }), null, 'no source');
+  assert.equal(accountSwitch(), null);
+  // The answer marks the tracker by source, so pickAccount (anthropicorg.mjs) skips that one until it resets
+  {
+    let t = now;
+    const lim = createLimits({ now: () => t });
+    const out = accountSwitch({ source: 'primary', err: err('Your credit balance is too low'), now });
+    lim.mark(out.source, out.until, out.kind);
+    assert.equal(lim.isLimited('primary'), true); assert.equal(lim.kind('primary'), 'credit'); assert.equal(lim.isLimited('backup'), false);
+    t = out.until;
+    assert.equal(lim.isLimited('primary'), false, 'back once it resets');
+  }
+  // A key in the error's words never reaches the answer
+  for (const [source, msg] of [['primary', 'Your credit balance is too low (key sk-ant-FAKE-0001)'], ['signin', 'Claude AI usage limit reached for sk-ant-FAKE-0002']]) {
+    const out = accountSwitch({ source, err: err(msg), now });
+    assert.ok(out && !JSON.stringify(out).includes('FAKE'), source);
+  }
+  function wrappedRetry(seconds) {
+    return err('rate_limit_error: This request would exceed the rate limit for your organization', { statusCode: 429, cause: err('429', { status: 429, headers: new Headers({ 'retry-after': String(seconds) }) }) });
+  }
+}
+
 // sidekick.mjs runs at import, so its glue is read as text: on a failed turn the plan is marked used up and the turn is
 // retried once, quietly (the same model answers, so no "X hit its limit" handoff note), before backup models are tried.
 {

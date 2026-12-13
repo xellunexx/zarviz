@@ -2,6 +2,99 @@
 
 ## Unreleased
 
+### Jarvis: Anthropic organization keys work on every route, with a backup account (2026-12-13)
+- **The illness:** Jarvis never sent the `anthropic-workspace-id` header.
+  - An Anthropic organization key that isn't scoped to one workspace must name a workspace on every request.
+  - So every request on such a key failed: chat, brain, background agents, side search and Claude Code.
+  - There was nowhere to enter a workspace, and only one Anthropic key.
+  - Measured before, on the operator's two keys (free endpoints):
+    - no header → 400 "This API key is not scoped to a workspace";
+    - each key with its own workspace → 200;
+    - any other pairing → 404 "Workspace not found";
+    - `wrkspc_01Qr1e8…` → 404 with both keys.
+- **Design** (approved by Xel; routes "also agents / Agent SDK", "primary + automatic backup", ".env + Model page"):
+  - Two accounts, each a key plus the workspace it bills:
+    - the primary, `anthropic` in `~/.gg/auth.json`;
+    - a backup, `anthropic-backup`.
+  - Workspaces come from `~/Jarvis/.env` first (`ANTHROPIC_WORKSPACE_ID`, `ANTHROPIC_BACKUP_API_KEY`, `ANTHROPIC_BACKUP_WORKSPACE_ID`; kept in memory), else from the Model page.
+  - The Model page saves a key and its workspace together, after one free check (`GET /v1/models`). Anything Anthropic refuses is not saved.
+  - gg-ai routes (chat, brain, background agents, side search): a per-request fetch adds the header.
+    - Only toward api.anthropic.com or the account's own address, and never over an existing header.
+    - It is passed only when an organization account exists, so bare keys keep gg-ai's own transport.
+  - Claude Code: the account's key plus `ANTHROPIC_CUSTOM_HEADERS`.
+    - The Claude sign-in comes first. When it hits its usage limit, the primary, then the backup, carries the same Claude Code on.
+    - Decision D1: the user's own Claude Code (`claude-own`) is never billed to an organization key; it runs only on its own Claude sign-in (matching `0251587`), so its Bash/hooks/MCP servers and settings `env` blocks never see an org key. Jarvis's own Claude Code / Agent SDK route stays isolated (`settingSources: []`, no hooks, `strictMcpConfig: true`, no shell tools).
+  - Background agents without a sign-in: the API route, only on an organization account. A bare key stays refused.
+  - Failover: when an account is out of credit or at its limit, it rests (in memory) until its reset. The same request runs again, quietly, on the next free account (at most two hops). Only then do the model backups take over.
+- **Found while measuring, fixed for account runs** (illness: an account-billed run took its route and label from the environment Jarvis was started in):
+  - Claude Code on an org key answered 400 "Your credit balance is too low" while the same key and workspace answered 200 on the API.
+  - The relay showed the header and key were sent.
+  - A header bisect showed Anthropic counted the run as *Claude Code* because of `CLAUDE_CODE_ENTRYPOINT=claude-desktop` inherited from a Claude desktop session.
+  - The organization's promotional credit ("API credit (Ultra)", $199.99) covers the Agent SDK and API but not Claude Code, and its purchased balance is $0.
+  - With the Agent SDK's own label (`sdk-ts`) → 200.
+  - Account runs now drop the inherited label, the SDK version and all seven `CLAUDE_CODE_USE_<provider>` switches (`anthropicorg.mjs` `ACCOUNT_RUN_DROP`). A build checker also found that the Bedrock/Vertex/Foundry switches survived on their own route.
+  - Their own Claude Code now honours the account's own address instead of sending a gateway account's key to api.anthropic.com.
+  - Their own sign-in runs are unchanged.
+- **Built:**
+  - New `anthropicorg.mjs`: accounts, the workspace fetch, the picker, the Claude Code environment, the free check, `.env` workspaces.
+  - New `sidesearch.mjs`: Jarvis-side web search on the accounts, with the next one taking over.
+  - `envkeys.mjs`: extra slots and names, and `envValues`.
+  - `limits.mjs`:
+    - `accountSwitch`;
+    - reset times read from the error's cause chain and from `resetsAt`.
+  - `claudeauth.mjs`:
+    - `jarvisClaudeAccountEnv`;
+    - sign-in runs no longer carry a stray `ANTHROPIC_CUSTOM_HEADERS`.
+  - `claudecode.mjs`:
+    - the own route's `authEnv` allow-list;
+    - `onInit` (which credential Claude Code used, never its value).
+  - `agents.mjs` / `agentrun.mjs` / `brain.mjs`: the organization account on the API and Claude Code routes.
+  - `errors.mjs`: E2B, "Check this Anthropic key's workspace ID on the Model page."
+  - `sidekick.mjs`: account state, failover, the Model page handlers.
+  - `panel.js`: workspace fields, the backup row, status lines (full text on hover).
+  - `undici` 7.30.1 is a direct dependency (it was already the pinned override).
+- **Tests:**
+  - New:
+    - `anthropicorg.test.mjs`;
+    - `anthropic-org-wiring.test.mjs`: real gg-agent/gg-ai with a stubbed fetch;
+    - `anthropic-org-sidecar.test.mjs`: the real sidekick against a fake Anthropic that enforces the workspace rule. It covers before (E2B), a refused workspace not saved, saved, the header sent, primary out of credit → backup, and no key anywhere;
+    - `anthropic-org-panel.test.mjs`;
+    - `sidesearch.test.mjs`.
+  - Extended: envkeys, limits, claudeauth, claudecode, claudecodeown, regress-unit.
+  - `devinchat.test.mjs`'s source check follows the Anthropic sign-in line, which now also counts a backup key.
+- **Measured after** (live, the operator's two keys, Haiku 5.5, a few tokens each):
+  - gg-ai's real `stream()`, no workspace → 400 "not scoped"; with `boundWorkspaceFetch` → "OK" on both keys.
+  - Claude Code through `ClaudeCodeAgent` + `jarvisClaudeAccountEnv` → "OK" on both keys. `apiKeySource: ANTHROPIC_API_KEY`, and the header is on the wire.
+  - It runs inside the Claude desktop session's environment, where the same probe got 400 before the `ACCOUNT_RUN_DROP` fix.
+  - Full suite: 228/228 files.
+    - The first full run, before two follow-up fixes, was 226/228:
+      - E2B's reply was 76 characters, over the 60 cap;
+      - `devinchat.test.mjs` pinned the old Anthropic sign-in line.
+  - Bundle rebuilt with `bash ./bundle.sh`. On Windows `npm run build` can't start `./bundle.sh` from cmd.
+  - The bundle doesn't start, for a reason that predates this change (see Not built).
+- **Review fixes & Decision D1 (unreleased, not built or shipped yet):**
+  - **D1 (`secrets-1`, `secrets-2`, `secrets-4`, `failover-5`, `failover-6` retired):** removed org-key billing (`claudeOrgFor`, `authEnv`, "billed to" start prompt) from the user's own Claude Code route (`claude-own`).
+  - **Failover (`failover-1`, `failover-2`, `failover-3`, `failover-4`, `failover-7`):** `HARD_STOP` now matches real Claude Code limit lines (`5-hour`, `weekly`, `Opus`, `Sonnet` limits); `ClaudeCodeAgent`'s `onRateLimit` is wired into `coolAccount` / `accountSwitch`; account hops use their own counter (`accountHops`) so backup models still take over after sign-in -> primary -> backup and the last account is cooled; `acctOut` keeps `agent` until `finally`'s `syncSession()` so partial tool calls are not lost; background agents (via IPC `cool`) and `brain.mjs` (`onCool`) now cool org accounts on 429 and quota errors.
+  - **Panel & account state (`panel-flow-1`, `panel-flow-2`, `panel-flow-3`, `panel-flow-4`, `panel-flow-5`, `panel-flow-6`, `panel-flow-7`, `panel-flow-8`, `regressions-2`):** double-click guard in `panel.js` and in-flight guard in `saveOrgAccount`; `.env` key overrides are checked as the effective pair and reported in the panel note; `signOut`, `oauthLogin`, sign-in fingerprint changes, `apiKeyLogin`, and `.env` key changes clear stale cool-downs and checks; `orgPanelState` exposes `savedWorkspaceId` so `.env` workspaces stay in memory and are not pre-filled into the form; Anthropic row shows `Remove` when a backup key is saved; `removeBackupAccount` and `signOut` clear `chatAccount`/`chatAuth` so removed accounts stop showing `In use`; `checkAccount` rejects non-ASCII/control-character keys with 400 before fetch.
+  - **Compatibility & routing (`secrets-3`, `regressions-1`, `regressions-4`):** `boundWorkspaceFetch` rewrites request origin to the active account's `baseUrl` (or `api.anthropic.com`) on account switch and `agents.mjs` creds IPC includes `baseUrl`; `checkAccount` and `boundWorkspaceFetch` honour `process.env.ANTHROPIC_BASE_URL`; `jarvisClaudeEnv` and `ownSdkOptions` strip only `anthropic-workspace-id` lines from inherited `ANTHROPIC_CUSTOM_HEADERS`, preserving other headers.
+  - **Status:** not committed, not bundled, not released.
+- **Not built / to know:**
+  - Scheduled and unattended agents can now bill an organization account when no sign-in is there.
+  - Ultracode on an org-key Claude Code route is billed fan-out.
+  - A running Claude Code agent doesn't switch accounts mid-run.
+  - Resuming one Claude Code session across accounts is not measured.
+  - GG Coder shares the `anthropic` key but sends no workspace header.
+  - Onboarding's key step has no workspace field. An org key entered there gets E2B and is fixed on the Model page.
+  - Cooldowns are in memory: a restart tries every account again.
+  - **Predates this change, not fixed here:** a bundle built since `af61130` (2026-12-06) stops at launch when it is started with a plain path.
+    - Cause: `migrate-unify.mjs:502` (and `codemap.mjs:1718`) decide "am I the script being run?" by comparing `import.meta.url` with `argv[1]`.
+    - Bundled into `dist/sidekick.mjs`, both are the bundle.
+    - Measured on the new bundle with an empty home folder: `node dist/sidekick.mjs` prints migrate-unify's usage text and exits 2.
+    - The installed Windows app runs: its shell passes `\\?\C:\…\sidekick.mjs`, which doesn't string-match.
+    - The macOS and Linux resource paths are plain, so those builds most likely stop at launch (not measured).
+    - The test suite runs the source files, so it never sees this.
+  - Rotate both keys: they were pasted in a chat.
+
 ### Jarvis Goal Lock: the lane check runs, tied to the lanes doing each job's work (2026-12-07)
 - **The illness:** Goal Lock's lane check (its "hooks") never fired, for three reasons:
   1. Nothing tied a job to the lane working on it. No `turn.dispatched` was ever written.

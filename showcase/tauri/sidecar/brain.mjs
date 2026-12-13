@@ -6,6 +6,7 @@ import { Agent } from '@kenkaiiii/gg-agent';
 import { REDACTION_MARKER, environmentSecrets, redactText } from '@kenkaiiii/gg-ai';
 import { getLowestThinkingLevel, getModel, getSummaryModel } from '@kenkaiiii/gg-core';
 import { ClaudeCodeAgent } from './claudecode.mjs';
+import { boundWorkspaceFetch } from './anthropicorg.mjs';
 import { DEVIN_PROVIDER, DevinAgent } from './devin.mjs';
 import { agentEvents } from './agentstream.mjs';
 import { redactArgs } from './safety.mjs';
@@ -33,24 +34,50 @@ export function sideThinking(provider, model, cap) {
   return LEVELS.indexOf(cap) < LEVELS.indexOf(lowest) ? cap : lowest;
 }
 
-async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking, devin }) {
+// A side call on the API. When Jarvis's Anthropic accounts include an organization account (credsFor says org, and
+// gives each key's workspaceId: anthropicorg.mjs), every request needs the workspace of the key that attempt was given:
+// the fetch sends it, and nothing for a key without one. Every other setup keeps gg-ai's own transport, as before.
+async function apiAgent({ common, provider, model, credsFor, onCool }) {
+  const first = await credsFor(model).catch(() => null);
+  let account = first;
+  const f = first?.org ? boundWorkspaceFetch(() => account) : null;
+  const coolingFetch = f ? Object.assign(async (input, init) => {
+    const acc = account, r = await f(input, init);
+    if (acc?.slot && r.status === 429) onCool?.(acc.slot, Object.assign(new Error('429 rate limit'), { status: 429, headers: r.headers }));
+    return r;
+  }, { Response: f.Response }) : null;
+  const agent = new Agent({
+    ...common, provider,
+    ...(coolingFetch ? { fetch: coolingFetch } : {}),
+    resolveCredentials: async () => {
+      const c = await credsFor(model);
+      account = c;
+      return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) };
+    },
+    baseUrl: first?.baseUrl,
+  });
+  return { agent, slot: () => account?.slot ?? null };
+}
+
+async function once({ system, text, provider, model, cc, credsFor, cwd, signal, chatThinking, devin, onCool }) {
   const thinking = sideThinking(provider, model, chatThinking);
   const common = { model, system, tools: [], maxTurns: 1, thinking, signal };
   // Devin has no API to call: a side call is one turn of its own short-lived Devin session (devin.mjs), closed after.
+  const api = !cc && provider !== DEVIN_PROVIDER ? await apiAgent({ common, provider, model, credsFor, onCool }) : null;
   const agent = cc
     ? new ClaudeCodeAgent({ ...common, executable: cc.executable, env: cc.env, cwd })
     : provider === DEVIN_PROVIDER ? new DevinAgent({ ...common, cwd, devin })
-    : new Agent({
-      ...common, provider,
-      resolveCredentials: async () => { const c = await credsFor(model); return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) }; },
-      baseUrl: (await credsFor(model).catch(() => null))?.baseUrl,
-    });
+    : api.agent;
   let out = '';
   try {
     for await (const e of agentEvents(agent.prompt(text))) {
       if (e.type === 'text_delta') out += e.text;
       else if (e.type === 'error') throw e.error;
     }
+  } catch (err) {
+    const slot = api?.slot?.();
+    if (slot) onCool?.(slot, err);
+    throw err;
   } finally {
     agent.close?.(); // a Devin session's process ends with the call
   }
