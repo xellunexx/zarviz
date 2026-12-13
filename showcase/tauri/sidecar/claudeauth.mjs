@@ -147,7 +147,14 @@ export async function ensureJarvisClaudeBinary(opts = {}) {
 export async function signInJarvisClaude(auth, callbacks, opts = {}) {
   reuseSharedClaudeBinary(claudeCodeBinaryPath({ home: CLAUDE_CODE_HOME }));
   const binary = resolveJarvisClaudeBinary();
-  return signInWithClaudeCode(auth, callbacks, jarvisClaudeOpts({ ...(binary ? { binary } : {}), ...opts }));
+  try {
+    return await signInWithClaudeCode(auth, callbacks, jarvisClaudeOpts({ ...(binary ? { binary } : {}), ...opts }));
+  } catch (err) {
+    if (opts.signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+      throw new Error('Sign-in cancelled.', { cause: err });
+    }
+    throw err;
+  }
 }
 
 export async function signOutJarvisClaude(auth, opts = {}) {

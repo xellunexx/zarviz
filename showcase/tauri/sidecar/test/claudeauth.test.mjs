@@ -149,6 +149,17 @@ try {
   assert.equal(await auth.hasClaudeCodeLogin(), true, 'the foreign shared marker is not cleared behind another app');
   assert.equal(await jarvisAnthropicAuth(auth), false, 'a foreign marker alone is not enough to sign Jarvis in');
 
+  // An already-aborted AbortSignal on signInJarvisClaude normalizes raw Node AbortError to a /cancelled/i error.
+  {
+    const ctl = new AbortController();
+    ctl.abort();
+    await assert.rejects(
+      () => signInJarvisClaude(auth, { onStatus() {} }, { binary: process.execPath, binaryArgs: [fakeClaude], signal: ctl.signal }),
+      /cancelled/i,
+      'early-aborted sign-in must reject with a cancelled error, not raw AbortError',
+    );
+  }
+
   console.log('claudeauth tests: passed');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
