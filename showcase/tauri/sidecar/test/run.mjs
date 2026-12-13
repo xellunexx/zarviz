@@ -67,6 +67,8 @@ const allFiles = fs.readdirSync(dir)
 // --- Transitive ESM dependency-closure hashing (conservative, Rule I airtight) ---
 const fileHashCache = new Map();
 const fileTextCache = new Map();
+const fileDirectRefsCache = new Map();
+const resolveCache = new Map();
 const depClosureCache = new Map();
 
 function readFileCached(absPath) {
@@ -89,10 +91,13 @@ function hashFileCached(absPath) {
 }
 
 const IMPORT_RE = /(?:^|[\r\n;])\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
-const DYN_IMPORT_RE = /\bimport\(\s*(?!['"])/;
-const SPAWN_RE = /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|fork)\b/;
+const LITERAL_REF_RE = /['"`]([./\\a-zA-Z0-9_-]+\.(?:mjs|js|html|css|json|md|ps1))(?:\?[^'"`]*)?['"`]/g;
+const SCAN_RE = /\breaddirSync\s*\([^)]*(?:sidecar|__dirname|\.\.)/i;
+const BROAD_FILES = new Set(['codemap.mjs', 'codemap.test.mjs']);
+const panelRoot = path.resolve(sidecarRoot, '..', '..', 'panel');
+const jarvisWebRoot = path.resolve(sidecarRoot, '..', '..', 'jarvis');
 
-// Broad source hash of all top-level sidecar source files (used for files that spawn subprocesses or dynamic imports)
+// Broad source hash of all top-level sidecar source files (used ONLY for genuine whole-dir scanners)
 let cachedBroadHash = null;
 function getBroadSidecarHash() {
   if (cachedBroadHash) return cachedBroadHash;
@@ -111,44 +116,89 @@ function getBroadSidecarHash() {
   return cachedBroadHash;
 }
 
-function resolveLocalImport(fromFile, spec) {
-  if (!spec.startsWith('.')) return null;
-  const base = path.resolve(path.dirname(fromFile), spec);
-  const candidates = [base, base + '.mjs', base + '.js', path.join(base, 'index.mjs'), path.join(base, 'index.js')];
-  for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+function resolveCandidateFile(fromFile, ref) {
+  const cacheKey = fromFile + '\0' + ref;
+  if (resolveCache.has(cacheKey)) return resolveCache.get(cacheKey);
+  const clean = ref.replace(/\\/g, '/');
+  if (!clean || clean.includes('://')) { resolveCache.set(cacheKey, null); return null; }
+  const isAbs = path.isAbsolute(ref);
+  const bases = isAbs
+    ? [ref]
+    : clean.startsWith('.')
+      ? [path.resolve(path.dirname(fromFile), clean)]
+      : [
+          path.resolve(path.dirname(fromFile), clean),
+          path.resolve(sidecarRoot, clean),
+          path.resolve(dir, clean),
+          path.resolve(panelRoot, clean),
+          path.resolve(jarvisWebRoot, clean),
+        ];
+  const hasExt = /\.[a-z0-9]+$/i.test(clean);
+  let found = null;
+  for (const b of bases) {
+    const candidates = hasExt ? [b] : [b, b + '.mjs', b + '.js', path.join(b, 'index.mjs'), path.join(b, 'index.js')];
+    for (const c of candidates) {
+      try {
+        if (fs.existsSync(c) && fs.statSync(c).isFile()) { found = path.normalize(c); break; }
+      } catch {}
+    }
+    if (found) break;
   }
-  return null;
+  resolveCache.set(cacheKey, found);
+  return found;
+}
+
+function getDirectFileRefs(cur) {
+  let cached = fileDirectRefsCache.get(cur);
+  if (cached) return cached;
+  let needsBroad = BROAD_FILES.has(path.basename(cur));
+  const refs = [];
+  if (/\.(?:mjs|js)$/i.test(cur)) {
+    let txt = '';
+    try { txt = readFileCached(cur); } catch { needsBroad = true; }
+    if (txt) {
+      if (SCAN_RE.test(txt)) needsBroad = true;
+      IMPORT_RE.lastIndex = 0;
+      let m;
+      while ((m = IMPORT_RE.exec(txt)) !== null) {
+        const spec = m[1] || m[2];
+        if (!spec || !spec.startsWith('.')) continue;
+        const target = resolveCandidateFile(cur, spec);
+        if (target) refs.push(target);
+        else needsBroad = true;
+      }
+      LITERAL_REF_RE.lastIndex = 0;
+      while ((m = LITERAL_REF_RE.exec(txt)) !== null) {
+        const target = resolveCandidateFile(cur, m[1]);
+        if (target) refs.push(target);
+      }
+    }
+  }
+  cached = { refs: [...new Set(refs)], needsBroad };
+  fileDirectRefsCache.set(cur, cached);
+  return cached;
 }
 
 function computeClosure(entryAbs) {
   const visited = new Set();
-  const stack = [entryAbs];
+  const stack = [path.normalize(entryAbs)];
   let needsBroad = false;
+  let usesSidekick = false;
 
   while (stack.length > 0) {
     const cur = stack.pop();
     if (visited.has(cur)) continue;
     visited.add(cur);
+    if (path.basename(cur) === 'sidekick.mjs') usesSidekick = true;
 
-    let txt = '';
-    try { txt = readFileCached(cur); } catch { needsBroad = true; continue; }
-    if (DYN_IMPORT_RE.test(txt) || SPAWN_RE.test(txt)) {
-      needsBroad = true;
-    }
-
-    IMPORT_RE.lastIndex = 0;
-    let m;
-    while ((m = IMPORT_RE.exec(txt)) !== null) {
-      const spec = m[1] || m[2];
-      if (!spec || !spec.startsWith('.')) continue;
-      const target = resolveLocalImport(cur, spec);
-      if (target) stack.push(target);
-      else needsBroad = true;
+    const info = getDirectFileRefs(cur);
+    if (info.needsBroad) needsBroad = true;
+    for (const r of info.refs) {
+      if (!visited.has(r)) stack.push(r);
     }
   }
 
-  return { files: [...visited].sort(), needsBroad };
+  return { files: [...visited].sort(), needsBroad, usesSidekick };
 }
 
 function computeFileCacheKey(testFileName) {
@@ -159,7 +209,7 @@ function computeFileCacheKey(testFileName) {
     depClosureCache.set(abs, cl);
   }
   const h = crypto.createHash('sha256');
-  h.update(`node=${process.version}|platform=${process.platform}|arch=${process.arch}|file=${testFileName}\n`);
+  h.update(`v=2|node=${process.version}|platform=${process.platform}|arch=${process.arch}|file=${testFileName}\n`);
   const pkgPath = path.join(sidecarRoot, 'package.json');
   if (fs.existsSync(pkgPath)) h.update(`pkg=${hashFileCached(pkgPath)}\n`);
   if (cl.needsBroad) h.update(`broad=${getBroadSidecarHash()}\n`);
@@ -204,6 +254,10 @@ function runOne(testFileName) {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    // Keep desktop/UI/voice responsive under heavy parallel bursts without losing idle throughput.
+    if (child.pid && os.constants?.priority?.PRIORITY_BELOW_NORMAL !== undefined) {
+      try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
+    }
     const timer = testTimeoutMs > 0 ? setTimeout(() => {
       timedOut = true;
       try { child.kill('SIGKILL'); } catch {}
@@ -229,19 +283,31 @@ function runOne(testFileName) {
   });
 }
 
-async function runPool(queue, concurrency, onDone) {
-  let idx = 0;
-  async function worker() {
-    while (idx < queue.length) {
-      const item = queue[idx++];
-      const res = await runOne(item.file);
-      onDone(item, res);
+const maxHeavy = Math.max(1, Math.min(jobs, Number(process.env.JARVIS_TEST_HEAVY_JOBS || 4)));
+
+async function runPool(queue, concurrency, onDone, heavyCap = concurrency) {
+  const pending = [...queue];
+  let active = 0;
+  let activeHeavy = 0;
+  await new Promise((resolve) => {
+    function pump() {
+      if (pending.length === 0 && active === 0) return resolve();
+      while (active < concurrency && pending.length > 0) {
+        const pickIdx = pending.findIndex((it) => !it.heavy || activeHeavy < heavyCap);
+        if (pickIdx === -1) break;
+        const [item] = pending.splice(pickIdx, 1);
+        active++;
+        if (item.heavy) activeHeavy++;
+        runOne(item.file).then((res) => {
+          active--;
+          if (item.heavy) activeHeavy--;
+          onDone(item, res);
+          pump();
+        });
+      }
     }
-  }
-  const workers = [];
-  const count = Math.min(concurrency, queue.length);
-  for (let i = 0; i < count; i++) workers.push(worker());
-  await Promise.all(workers);
+    pump();
+  });
 }
 
 // --- Main orchestration ---
@@ -261,7 +327,8 @@ for (const file of allFiles) {
     cachedHits++;
     continue;
   }
-  const item = { file, key, entry, estMs: prevTimings[file] || 500 };
+  const cl = depClosureCache.get(path.join(dir, file));
+  const item = { file, key, entry, estMs: prevTimings[file] || 500, heavy: !!cl?.usesSidekick };
   if (isLoadSensitive(file)) tailQueue.push(item);
   else parallelQueue.push(item);
 }
@@ -282,13 +349,13 @@ function handleResult(item, res) {
   }
 }
 
-// Phase 1: parallel pool
+// Phase 1: parallel pool (heavy sidekick-booting tests capped at maxHeavy so boot timers never starve)
 if (parallelQueue.length > 0) {
-  await runPool(parallelQueue, jobs, handleResult);
+  await runPool(parallelQueue, jobs, handleResult, maxHeavy);
 }
 // Phase 2: isolated tail wave for load-sensitive timing assertions (concurrency=1)
 if (tailQueue.length > 0) {
-  await runPool(tailQueue, 1, handleResult);
+  await runPool(tailQueue, 1, handleResult, 1);
 }
 
 // Persist updated LPT timings
