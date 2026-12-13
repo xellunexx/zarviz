@@ -2576,10 +2576,18 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   let hatching = agentish;
   const hatchOff = () => { if (hatching) { hatching = false; ui({ kind: 'agents', e: { type: 'hatch_off' } }); } };
   // Voice: the socket opens now, while the model thinks; sentences are spoken as soon as each is ready.
-  const voice = VOICE_ON() ? speech.start() : (speech.stop(), null);
+  let voice = VOICE_ON() ? speech.start() : (speech.stop(), null);
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
-  const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
+  const ensureVoice = () => {
+    if (!VOICE_ON() || controller.signal.aborted || voiceBusy) return null;
+    if (voice?.alive) return voice;
+    voice = speech.start();
+    turnVoice = voice;
+    if (voice && intro) guideVoices.add(voice.id);
+    return voice;
+  };
+  const spoken = VOICE_ON() ? new SpeechText((t) => ensureVoice()?.say(t), speech.localOpts?.()) : null;
   if (voice && retrying?.requestText) voice.say(retrying.text);
   let stalled = false, watch = null, learnAfter = false, activityTick = null, activityTurn = null, activityClosed = false, speakingOpen = false, activityStartedAt = 0, stallNotice = null;
   // The request's number, read again in the finally (the skill pass): declared out here so a request that fails
@@ -2652,9 +2660,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const longCall = longCallWatch({
       onShow: (kb, ms) => { logLine('long_call', { turn, kb, ms }); activityStream.emit({ turn, phase: 'tool', state: 'running', text: `Writing a long command (${kb} KB)` }); },
       onSpeak: () => {
-        if (!busy || turnVoice !== voice) return;
+        if (!busy || (turnVoice && turnVoice !== voice)) return;
         const line = 'This is taking long; say stop if you want me to stop.';
-        say(line, 'concerned'); voiceOnly(line, voice);
+        say(line, 'concerned'); ensureVoice(); voiceOnly(line, voice);
       },
     });
     const doneWriting = () => { clearTimeout(writing); writing = null; longCall.reset(); };
@@ -2684,7 +2692,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       onWaiting: (ms) => {
         const waiting = ms === modelWaitAmberMs() ? `Still waiting for ${modelName(config.model)} (${Math.round(ms / 1000)} s)` : `No answer from ${modelName(config.model)} for ${ms === MODEL_WAIT_SPEAK_MS ? 'a minute' : `${Math.round(ms / 1000)} seconds`}`;
         activityStream.stalled(turn, waiting, ms);
-        if (ms === modelWaitSpeakMs()) { say(waiting, 'concerned'); voiceOnly(waiting, voice); }
+        if (ms === modelWaitSpeakMs()) { say(waiting, 'concerned'); ensureVoice(); voiceOnly(waiting, voice); }
       },
       onStall: () => {
         stalled = true;
@@ -2741,6 +2749,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         // falls back to the estimate of our history after the request instead.
         if (seen && !agent?.ownsContext) lastInput = { session: session?.id, tokens: seen, measured: true };
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
+        if (agent?.lingering || use.calls > 1) syncSession();
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
       else if (e.type === 'thinking_delta') {
@@ -2756,7 +2765,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         spoken?.flush();
         longCall.delta(e.chars ?? 0);
         // Still writing a tool call after a second with nothing said (a drawing on a slow model): a short beat (never over an open mic).
-        writing ??= setTimeout(() => { if (busy && !voiceBusy && turnVoice === voice) voice?.beat(); }, 1000); // not after the request ended
+        writing ??= setTimeout(() => { if (busy && !voiceBusy && (!turnVoice || turnVoice === voice)) ensureVoice()?.beat(); }, 1000); // not after the request ended
       }
       else if (e.type === 'tool_call_start') {
         thinkingOpen = false; answered = false;
@@ -2764,7 +2773,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         doneWriting();
         spoken?.flush(); // a beat before a tool is said now, not after the tool
         releaseBeat(true);
-        if (SLOW_TOOLS.has(e.name) && !voiceBusy) voice?.beat(); // nothing said yet: "One sec." so it's never silent (never over an open mic)
+        if (SLOW_TOOLS.has(e.name) && !voiceBusy) ensureVoice()?.beat(); // nothing said yet: "One sec." so it's never silent (never over an open mic)
         use.tools++;
         noteTool(e.name);
         logLine('tool', toolLog({ turn, id: e.toolCallId, name: e.name, args: e.args }));
@@ -2785,7 +2794,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
         ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolCallId, isError: e.isError } });
       }
-      else if (e.type === 'server_tool_call' && (spoken?.flush(), releaseBeat(true), voice?.beat(), true)) { ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim('web_search', {}) } }); activity.start(e.id, 'web_search', {}); panel(); }
+      else if (e.type === 'server_tool_call' && (spoken?.flush(), releaseBeat(true), ensureVoice()?.beat(), true)) { ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim('web_search', {}) } }); activity.start(e.id, 'web_search', {}); panel(); }
       else if (e.type === 'server_tool_result') { ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolUseId ?? e.id, isError: false } }); activity.end(e.toolUseId ?? e.id, false); panel(); }
       else if (e.type === 'error') throw e.error;
     }
@@ -3990,8 +3999,9 @@ async function typeToAsk({ interrupt = false, value = '' } = {}) {
   if (VOICE_ON()) speech.prewarm(); // the reply may be spoken: its socket opens while they type
   frontSoon = { at: Date.now(), p: whereNow() }; // and the front window, as for talking
   const ctl = barAsk = new AbortController();
-  const text = await ask({ placeholder: 'Ask me anything…', bar: true, ...(value ? { value } : {}) }, ctl.signal);
+  const ans = await ask({ placeholder: 'Ask me anything…', bar: true, ...(value ? { value } : {}) }, ctl.signal);
   if (barAsk === ctl) barAsk = null;
+  const text = typeof ans === 'string' ? ans : (typeof ans?.text === 'string' ? ans.text : '');
   // Typed text is the same lane as speech: while a job runs it is answered alongside, noted or queued,
   // and only a trusted Interrupt now press may cut the job (sidelane.mjs).
   void interrupt;
@@ -4369,7 +4379,7 @@ function steerJob(content, text, byVoice) {
   return ok;
 }
 // What they hear about it: once, truthfully ("at my next step"), never a spoken answer to every remark (sidelane.mjs).
-const steerSaid = steerAck((heard, text, { silent, key } = {}) => aside(heard, text, { silent, key }));
+const steerSaid = steerAck((heard, text, { silent, key } = {}) => aside(heard, text, { silent: silent || agent?.lingering === true, key }));
 // A whole message that is only "stop" ("cancel", "спри"…) is the Stop button, said or typed. Steered in, the engine
 // would only see it at its next step, which a long model call may not reach for minutes. Like the button it works at
 // any moment: while a request waits behind a warm-up or a retry (not busy yet), or while Jarvis is only speaking. It is
@@ -4471,7 +4481,7 @@ async function onSpoken(text, area) {
 // aside with the same key updates that pin (a steer, then the same steer taken) instead of adding another.
 function aside(heard, text, { silent = false, key = '' } = {}) {
   ui({ kind: 'aside', heard: String(heard ?? ''), text: String(text ?? ''), ...(key ? { key: String(key) } : {}) });
-  if (!silent && config.replies === 'voice' && speech.on && !voiceBusy) { try { const v = speech.start(); v.say(text); v.end(); } catch (e) { console.error('aside voice', e); } }
+  if (!silent && config.replies === 'voice' && speech.on && !voiceBusy) { try { const v = speech.start(); v.say(text); v.end(); if (turnVoice && !turnVoice.alive) turnVoice = null; } catch (e) { console.error('aside voice', e); } }
 }
 // Something said would interrupt the running job: only the operator can let it. At most ONE interrupt prompt may be
 // open at a time (a newer one replaces the unanswered earlier one rather than stacking in askQueued). No answer in

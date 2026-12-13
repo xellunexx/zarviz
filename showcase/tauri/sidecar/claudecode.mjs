@@ -571,7 +571,7 @@ async function* claudeCodeLoop(messages, o) {
     while (unrecorded.length && unrecorded[0].at <= upTo) { const { text } = unrecorded.shift(); messages.push({ role: 'user', content: text }); taken.push(text); }
     return taken;
   };
-  if (o.steerBox) o.steerBox.steer = steer;
+  if (o.steerBox) { o.steerBox.steer = steer; o.steerBox.lingering = false; }
   const begin = async (s) => {
     const fresh = {};
     run = s ?? { link: fresh, ...(o.own ? ownOptions(o, o.resume, fresh) : sdkOptions(o, o.resume, fresh)) };
@@ -653,14 +653,19 @@ async function* claudeCodeLoop(messages, o) {
         if (ev) yield ev;
         if (message.subtype === 'task_notification' && wasBg) {
           lastBgNoticeAt = item.at;
-          if (afterResult) waitAfterResult(true);
+          if (afterResult) {
+            if (o.steerBox) o.steerBox.lingering = openBg();
+            waitAfterResult(true);
+          }
         }
         continue;
       }
       const isTurnStart = topLevel(message) && message.type === 'system' && message.subtype === 'init';
       if (isTurnStart) { turnStartAt = item.at; for (const content of recordSteers(item.at)) yield { type: 'steering_message', content }; }
       if (afterResult && topLevel(message) && (isTurnStart || message.type === 'assistant' || message.type === 'stream_event')) {
-        afterResult = false; stopLinger(); // the follow-up turn has started: its result decides again
+        afterResult = false;
+        if (o.steerBox) o.steerBox.lingering = false;
+        stopLinger(); // the follow-up turn has started: its result decides again
       }
       if (message.type !== 'result') {
         yield* mapper.handle(message);
@@ -690,6 +695,7 @@ async function* claudeCodeLoop(messages, o) {
       prevResultAt = item.at;
       if (openBg() || steerPending || noticePending) {
         afterResult = true;
+        if (o.steerBox) o.steerBox.lingering = openBg() && !unrecorded.length;
         waitAfterResult(noticePending);
         continue;
       }
@@ -699,7 +705,10 @@ async function* claudeCodeLoop(messages, o) {
     finished = true;
   } finally {
     steerOpen = false;
-    if (o.steerBox?.steer === steer) o.steerBox.steer = null;
+    if (o.steerBox) {
+      if (o.steerBox.steer === steer) o.steerBox.steer = null;
+      o.steerBox.lingering = false;
+    }
     if (!finished && o.steerBox) o.steerBox.carry = [...steered]; // a failed attempt: a retry sends them again
     // A failed attempt still keeps what it was told in the transcript, after closing any tool call left open (a fresh
     // retry drops this attempt's messages and sends the carried steers instead).
@@ -769,13 +778,14 @@ export function resumeId(state, messages) {
  */
 export class ClaudeCodeAgent {
   #running = false;
-  #steerBox = { steer: null, carry: [] };
+  #steerBox = { steer: null, carry: [], lingering: false };
+  #liveTail = null;
   constructor(options) {
     this.options = options;
     this.resume = options.resume ?? null;
     this.messages = [...(options.system ? [{ role: 'system', content: options.system }] : []), ...(options.priorMessages ?? [])];
   }
-  getMessages() { return [...this.messages]; }
+  getMessages() { return this.#liveTail ? [...this.messages, ...this.#liveTail()] : [...this.messages]; }
   /** keepWarm only: start a Claude Code process now for the next prompt, so it doesn't wait for one to start. */
   warm() {
     if (!this.options.keepWarm || this.#running) return;
@@ -783,6 +793,7 @@ export class ClaudeCodeAgent {
   }
   setSignal(signal) { this.options = { ...this.options, signal }; }
   get running() { return this.#running; }
+  get lingering() { return this.#running && this.#steerBox.lingering === true; }
   /** Ultracode for the next prompt(s): Claude Code's agents and workflows on this route (chatToolPolicy). */
   setUltracode(on) { this.options = { ...this.options, ultracode: !!on }; }
   /** A message for the turn that is running, taken in at its next step. msg: text or { content }. → true when the
@@ -817,6 +828,7 @@ export class ClaudeCodeAgent {
     // The live block and trimming apply to what's sent, not to the saved history.
     const loopMsgs = [...(o.transformContext ? await o.transformContext(this.messages, {}) : this.messages)];
     const base = loopMsgs.length;
+    this.#liveTail = () => loopMsgs.slice(base);
     let sessionId = resume;
     // Resumed: how many of the last messages the session doesn't have yet (the new prompt; resumeId checked they're all
     // the user's).
@@ -847,6 +859,7 @@ export class ClaudeCodeAgent {
         yield step.value;
       }
     } finally {
+      this.#liveTail = null;
       this.messages.push(...loopMsgs.slice(base));
       if (sessionId) {
         const history = this.messages.filter((m) => m.role !== 'system');

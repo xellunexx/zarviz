@@ -234,6 +234,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     };
     const me = {
       id,
+      get alive() { return !done; },
       say(s) { if (done) return; said.push(s); v.say(s); },
       beat() { return false; },
       end() { if (!done) v.end(); },
@@ -313,6 +314,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     };
     const me = {
       id,
+      get alive() { return !done; },
       say(s) { if (done) return; mark(s); said.push(s); v.say(s); },
       /** Something slow is starting: a short beat, unless it's already said something. */
       beat() {
